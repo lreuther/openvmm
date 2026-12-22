@@ -7,6 +7,8 @@ default-members = ["openvmm/openvmm"]
 members = [
   # openvmm
   "openvmm/openvmm",
+  # Temporary: remove once a workspace member depends on this crate.
+  "openvmm/migration/migration_transport_defs",
   # openvmm_vhost
   "openvmm_vhost/openvmm_vhost",
   # repo tooling

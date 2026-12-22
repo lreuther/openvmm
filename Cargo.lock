@@ -5043,6 +5043,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "migration_transport_defs"
+version = "0.0.0"
+dependencies = [
+ "mesh",
+ "migration_transport_protocol",
+ "socket2",
+ "test_with_tracing",
+]
+
+[[package]]
 name = "migration_transport_protocol"
 version = "0.0.0"
 dependencies = [
