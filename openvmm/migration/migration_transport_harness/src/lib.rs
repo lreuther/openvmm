@@ -5,19 +5,24 @@
 
 #![forbid(unsafe_code)]
 
-use anyhow::Context;
 use migration_transport::ConnectionPolicy;
 use migration_transport::InstanceConfig;
 use migration_transport::SetupError;
 use migration_transport::TransportInstance;
 use migration_transport::backend::Backend;
-use migration_transport_defs::tcp::TcpStreamTerms;
+use migration_transport_defs::tcp::ConnectionToken;
+use migration_transport_defs::tcp::TcpConnectionSet;
+use migration_transport_defs::tcp::TcpStreamLimits;
 use migration_transport_loopback::LoopbackBackend;
 use migration_transport_loopback::LoopbackConfig;
 use migration_transport_tcp::TcpBackend;
+use migration_transport_tcp::establish::EstablishError;
+use migration_transport_tcp::establish::MigrationListener;
+use migration_transport_tcp::establish::connect_instance;
+use pal_async::driver::SpawnDriver;
 use std::net::Ipv4Addr;
-use std::net::TcpListener;
-use std::net::TcpStream;
+use std::sync::Arc;
+use thiserror::Error;
 
 async fn establish(
     source: (impl Backend, InstanceConfig),
@@ -39,30 +44,39 @@ pub async fn establish_loopback(
     establish((a, source), (b, destination)).await
 }
 
+/// An error while a TCP transport is set up.
+#[derive(Debug, Error)]
+pub enum TcpSetupError {
+    /// The connections could not be established.
+    #[error("failed to establish the connections")]
+    Establish(#[from] EstablishError),
+    /// The transport could not be set up.
+    #[error("failed to set up the transport")]
+    Setup(#[from] SetupError),
+}
+
 /// Connects a source and a destination in this process over local TCP
 /// connections.
 pub async fn establish_tcp(
+    driver: Arc<dyn SpawnDriver>,
     connections: u32,
+    limits: &TcpStreamLimits,
     source: InstanceConfig,
     destination: InstanceConfig,
-) -> anyhow::Result<(TransportInstance, TransportInstance)> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("failed to listen")?;
-    let address = listener.local_addr()?;
-    let (mut a, mut b) = (Vec::new(), Vec::new());
-    for _ in 0..connections {
-        a.push(
-            TcpStream::connect(address)
-                .context("failed to connect")?
-                .into(),
-        );
-        b.push(listener.accept().context("failed to accept")?.0.into());
-    }
-    let backend = |sockets| {
-        let terms = TcpStreamTerms {
-            send_backlog: None,
-            receive_backlog: None,
-        };
-        TcpBackend::new(sockets, terms, ConnectionPolicy::Shared)
+) -> Result<(TransportInstance, TransportInstance), TcpSetupError> {
+    let address = (Ipv4Addr::LOCALHOST, 0).into();
+    let listener = MigrationListener::bind(driver.clone(), address, limits)?;
+    let token = ConnectionToken([0; 16]);
+    let (a, b) = futures::try_join!(
+        connect_instance(&*driver, listener.local_addr(), token, connections, limits),
+        listener.accept_instance(token, connections),
+    )?;
+    let backend = |connections: TcpConnectionSet| {
+        TcpBackend::new(
+            connections.sockets,
+            connections.terms,
+            ConnectionPolicy::Shared,
+        )
     };
     Ok(establish((backend(a), source), (backend(b), destination)).await?)
 }

@@ -14,13 +14,19 @@ migration_transport_protocol.workspace = true
 guestmem.workspace = true
 
 inspect = { workspace = true, features = ["std"] }
+mesh.workspace = true
 pal_async.workspace = true
 pal_event.workspace = true
+tracelimit.workspace = true
 
 async-trait.workspace = true
+bitfield-struct.workspace = true
 futures.workspace = true
+parking_lot.workspace = true
 smallvec.workspace = true
-socket2.workspace = true
+socket2 = { workspace = true, features = ["all"] }
+thiserror.workspace = true
+tracing.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]

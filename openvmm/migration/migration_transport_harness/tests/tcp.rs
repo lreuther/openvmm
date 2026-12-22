@@ -15,24 +15,36 @@ use migration_transport::SendOptions;
 use migration_transport::Signal;
 use migration_transport::TransportError;
 use migration_transport::TransportInstance;
+use migration_transport_defs::tcp::TcpStreamLimits;
 use migration_transport_harness::establish_tcp;
+use pal_async::DefaultDriver;
 use pal_async::async_test;
+use std::sync::Arc;
 use test_with_tracing::test;
 
 const SIZE: usize = 256 * 1024;
 
-async fn establish(connections: u32) -> (TransportInstance, TransportInstance) {
+async fn establish(
+    driver: DefaultDriver,
+    connections: u32,
+) -> (TransportInstance, TransportInstance) {
     let config = |role| InstanceConfig::new(role, "test");
-    establish_tcp(connections, config(Role::Source), config(Role::Destination))
-        .await
-        .unwrap()
+    establish_tcp(
+        Arc::new(driver),
+        connections,
+        &TcpStreamLimits::default(),
+        config(Role::Source),
+        config(Role::Destination),
+    )
+    .await
+    .unwrap()
 }
 
 /// Messages in both directions, over all connections, with an orderly end.
 #[async_test]
-async fn transfers_messages_and_closes() {
+async fn transfers_messages_and_closes(driver: DefaultDriver) {
     const MESSAGES: u32 = 200;
-    let nodes = establish(3).await;
+    let nodes = establish(driver, 3).await;
     let key = ChannelKey::new("channel").unwrap();
     let mut config = ChannelConfig {
         receive: ReceiveConfig::window(8, SIZE as u32),
@@ -70,8 +82,8 @@ async fn transfers_messages_and_closes() {
 
 /// A node that disappears without a goodbye is an error for its peer.
 #[async_test]
-async fn lost_peer_fails_the_instance() {
-    let (a, b) = establish(2).await;
+async fn lost_peer_fails_the_instance(driver: DefaultDriver) {
+    let (a, b) = establish(driver, 2).await;
     let mut signals = b.signals();
     drop(a);
     assert!(matches!(signals.recv().await, Some(Signal::Failed { .. })));

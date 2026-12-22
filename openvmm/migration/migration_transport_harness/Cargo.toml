@@ -12,11 +12,12 @@ migration_transport_defs.workspace = true
 migration_transport_loopback.workspace = true
 migration_transport_tcp.workspace = true
 
-anyhow.workspace = true
+pal_async.workspace = true
+
 futures.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-pal_async.workspace = true
 test_with_tracing.workspace = true
 
 [lints]

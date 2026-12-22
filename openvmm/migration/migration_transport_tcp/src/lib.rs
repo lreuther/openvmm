@@ -5,16 +5,21 @@
 //!
 //! [`TcpBackend`] transfers frames over one or more connected sockets. It
 //! depends on nothing but the sockets, so it also works in a process that must
-//! not create connections itself.
+//! not create connections itself. The module [`establish`] contains the
+//! functions that create the connections.
 
 #![forbid(unsafe_code)]
 
+pub mod establish;
 mod io;
 mod pace;
+mod provider;
 mod reader;
 #[cfg(test)]
 mod test_support;
 mod writer;
+
+pub use provider::TcpBackendProvider;
 
 use async_trait::async_trait;
 use io::TcpIo;
