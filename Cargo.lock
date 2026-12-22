@@ -5050,6 +5050,7 @@ dependencies = [
  "futures",
  "guestmem",
  "inspect",
+ "inspect_counters",
  "linkme",
  "mesh",
  "migration_transport_defs",
@@ -5064,6 +5065,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "migration_transport_conformance"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "guestmem",
+ "migration_transport",
+ "migration_transport_protocol",
+ "pal_async",
+ "parking_lot",
+ "zerocopy",
+]
+
+[[package]]
 name = "migration_transport_defs"
 version = "0.0.0"
 dependencies = [
@@ -5071,6 +5085,25 @@ dependencies = [
  "migration_transport_protocol",
  "socket2",
  "test_with_tracing",
+]
+
+[[package]]
+name = "migration_transport_loopback"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "guestmem",
+ "inspect",
+ "mesh",
+ "migration_transport",
+ "migration_transport_conformance",
+ "migration_transport_defs",
+ "migration_transport_protocol",
+ "pal_async",
+ "parking_lot",
+ "test_with_tracing",
+ "zerocopy",
 ]
 
 [[package]]

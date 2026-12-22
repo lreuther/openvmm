@@ -28,6 +28,7 @@ mod config;
 mod error;
 mod message;
 pub mod registry;
+pub mod send_queue;
 mod wake;
 
 pub use config::AckPolicy;
