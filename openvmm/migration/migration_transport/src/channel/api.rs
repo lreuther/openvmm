@@ -176,11 +176,12 @@ impl ChannelSender {
         if let Some(error) = channel.state.lock().send.closed() {
             return Err(error.clone());
         }
-        let response = responses
-            .acquire()
-            .await
-            .map_err(|_| channel.send_error())?;
-        let mut response = Returned::new(channel, response);
+        let mut response = ResponseGuard {
+            channel,
+            buffer: None,
+        };
+        let buffer = responses.acquire().await;
+        response.buffer = Some(buffer.map_err(|_| channel.send_error())?);
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
@@ -241,6 +242,11 @@ impl ChannelShared {
         let cutoff = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
+            if state.is_silent()
+                && let Some(error) = state.send.closed()
+            {
+                return Err(error.clone());
+            }
             if state.send_close == SendClose::Open {
                 state.send_close = SendClose::Finishing;
                 state.send.close(TransportError::ChannelClosed, &mut wakes);
@@ -455,6 +461,9 @@ impl ReceivedMessage {
         let payload = channel
             .prepare(message, channel.peer().terminal_pool.as_ref())
             .await?;
+        if channel.state.lock().is_silent() {
+            return Err(channel.send_error());
+        }
         if self.buffer.take().is_some() {
             channel.send_response(self.sequence, payload);
         }
@@ -605,26 +614,19 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-/// A response buffer that is not in use yet.
-struct Returned<'a> {
+/// The response buffer of a request that is not sent yet.
+///
+/// Create it before the wait for the buffer: a wait that ends early can also
+/// return a buffer, and the channel can only be released when all are back.
+struct ResponseGuard<'a> {
     channel: &'a ChannelShared,
     buffer: Option<PoolBuffer>,
 }
 
-impl<'a> Returned<'a> {
-    fn new(channel: &'a ChannelShared, buffer: PoolBuffer) -> Self {
-        Self {
-            channel,
-            buffer: Some(buffer),
-        }
-    }
-}
-
-impl Drop for Returned<'_> {
+impl Drop for ResponseGuard<'_> {
     fn drop(&mut self) {
-        if self.buffer.take().is_some() {
-            self.channel.check_unbound();
-        }
+        self.buffer = None;
+        self.channel.check_unbound();
     }
 }
 

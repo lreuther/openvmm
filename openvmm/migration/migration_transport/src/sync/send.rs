@@ -174,6 +174,11 @@ impl<B> SendState<B> {
         self.closed.as_ref()
     }
 
+    /// Returns the number of requests without a terminal frame.
+    pub fn requests(&self) -> usize {
+        self.requests.len()
+    }
+
     pub fn has_requests(&self) -> bool {
         !self.requests.is_empty()
     }
@@ -644,6 +649,17 @@ impl<B> SendState<B> {
         self.wake_closed(wakes);
         wakes.extend(self.in_flight.iter_mut().filter_map(|m| m.waker.take()));
         wakes.extend(self.target_waiters.iter().map(|(_, w)| w.waker.clone()));
+    }
+
+    /// Ends all requests for their callers. The peer can still answer them.
+    pub fn abort_requests(&mut self, error: &TransportError, wakes: &mut WakeList) {
+        for (&sequence, request) in &mut self.requests {
+            if !std::mem::replace(&mut request.abandoned, true) {
+                let outcome = Outcome::Failed(error.clone());
+                self.outcomes.insert(sequence, outcome);
+                wakes.extend(request.waker.take());
+            }
+        }
     }
 
     /// Ends all requests with an error.

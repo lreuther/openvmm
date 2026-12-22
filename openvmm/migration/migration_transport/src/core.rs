@@ -29,6 +29,7 @@ use crate::buffer::BufferPool;
 use crate::buffer::BufferUsage;
 use crate::buffer::HeapMemory;
 use crate::channel::ChannelShared;
+use crate::channel::abort;
 use crate::channel::table;
 use crate::channel::table::ChannelTable;
 use crate::control::Content;
@@ -132,7 +133,7 @@ impl Core {
         // The first frame of the peer can arrive as soon as the backend starts,
         // and this node answers it. Its own first frame must be ahead of that.
         let control = ControlQueue::new(config.limits.max_control_calls);
-        control.send_internal(&ControlMessage::Hello {
+        control.send_setup(&ControlMessage::Hello {
             min_version: VERSIONS.0,
             max_version: VERSIONS.1,
             role: config.role.into(),
@@ -292,18 +293,19 @@ impl Core {
 
     /// Queues `GOODBYE` if the instance is closing and all channels are gone.
     pub fn try_goodbye(&self) {
-        let is_empty = self.table.lock().is_empty();
-        let begin = self.update(|state| {
-            let begin = is_empty && state.closing && state.phase == Phase::Active;
-            if begin {
-                state.phase = Phase::Closing;
+        {
+            let mut wakes = WakeList::new();
+            // Nothing can use the table between the check and the frame.
+            let mut table = self.table.lock();
+            let mut state = self.state.lock();
+            if !state.closing || state.phase != Phase::Active || !table.begin_goodbye() {
+                return;
             }
-            begin
-        });
-        if begin {
+            state.phase = Phase::Closing;
+            wakes.extend(state.wakers.drain(..));
             self.control.send_internal(&ControlMessage::Goodbye);
-            self.update(|state| state.goodbye_queued = true);
         }
+        self.update(|state| state.goodbye_queued = true);
     }
 
     /// Waits until the backend is shut down.
@@ -399,7 +401,14 @@ impl Core {
                         .map_err(|violation| violation.on(id))?;
                 }
             }
+            ControlMessage::Abort { code, text } => abort::on_abort(self, code, text)?,
+            ControlMessage::AbortCut { last, entries } => {
+                abort::on_abort_cut(self, last, entries)?;
+            }
             ControlMessage::Goodbye => {
+                // The peer has no more channels, so it reports nothing.
+                abort::peer_reported(self);
+                table::on_goodbye(self);
                 self.update(|state| state.goodbye_received = true);
                 self.begin_close();
             }
@@ -426,7 +435,7 @@ impl Core {
                     .expect("the capabilities of this node are valid");
                 let message = ControlMessage::parse(FrameType::CAPABILITIES, &payload[..len])
                     .expect("the capabilities of this node are valid");
-                self.control.send_internal(&message);
+                self.control.send_setup(&message);
             }
             Err(error) => self.fail_setup(error),
         }

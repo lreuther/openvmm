@@ -3,6 +3,7 @@
 
 //! The public interface of an instance.
 
+use crate::AbortReason;
 use crate::Channel;
 use crate::ChannelConfig;
 use crate::ChannelId;
@@ -22,6 +23,7 @@ use crate::backend::Backend;
 use crate::backend::BackendContext;
 use crate::backend::BackendDescription;
 use crate::backend::IoLimits;
+use crate::channel::abort;
 use crate::channel::generation;
 use crate::channel::table;
 use crate::control::RESERVED_BUFFERS;
@@ -178,6 +180,30 @@ impl TransportInstance {
         config: ChannelConfig,
     ) -> Result<Channel, ChannelOpenError> {
         table::open(&self.core, key, config).await
+    }
+
+    /// Aborts the transfer on both nodes.
+    ///
+    /// All channels with the scope
+    /// [`AbortScope::Affected`](crate::AbortScope::Affected) end, and their
+    /// operations fail with [`TransportError::Aborted`]. The other channels and
+    /// signals keep working, for example to agree on the recovery. Only channels
+    /// with the scope [`AbortScope::Exempt`](crate::AbortScope::Exempt) can be
+    /// opened from now on.
+    ///
+    /// The peer gets [`Signal::PeerAbort`](crate::Signal::PeerAbort). Has no
+    /// effect if a node has aborted the transfer before.
+    pub fn abort(&self, reason: AbortReason) {
+        abort::abort(&self.core, reason, false);
+    }
+
+    /// Waits until an abort is complete on both nodes: no data of the aborted
+    /// channels is in flight, and neither node sends or processes any.
+    ///
+    /// Waits for an abort if there was none. Also returns when the instance
+    /// ends.
+    pub async fn quiesced(&self) {
+        abort::quiesced(&self.core).await;
     }
 
     /// Declares that generations of `channel` start only after the previous

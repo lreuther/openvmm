@@ -355,6 +355,12 @@ impl<B> ReceiveState<B> {
         Ok(())
     }
 
+    /// Returns the number of messages that the peer sent, if it closed the
+    /// direction.
+    pub fn transmitted(&self) -> Option<u64> {
+        self.transmitted
+    }
+
     /// Returns whether the peer closed the direction.
     pub fn is_closed(&self) -> bool {
         self.transmitted.is_some()

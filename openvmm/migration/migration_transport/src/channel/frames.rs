@@ -193,7 +193,7 @@ impl ChannelShared {
     fn send_terminal(self: &Arc<Self>, frame_type: FrameType, request: u64, payload: Payload) {
         {
             let mut state = self.state.lock();
-            if state.failed {
+            if state.is_silent() {
                 return;
             }
             state.tokens += 1;
@@ -330,11 +330,15 @@ impl ChannelShared {
             let (status, _) = buffer
                 .split_first_chunk()
                 .expect("response buffers have room for a status");
-            Outcome::Status(u32::from_le_bytes(*status))
+            let status = u32::from_le_bytes(*status);
+            // The channel can only be released when all buffers are back.
+            drop(buffer);
+            Outcome::Status(status)
         };
         {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
+            state.received_terminals += 1;
             state
                 .send
                 .end_request(header.reply_to.get(), outcome, &mut wakes);

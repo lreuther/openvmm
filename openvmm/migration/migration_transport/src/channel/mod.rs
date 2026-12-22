@@ -3,6 +3,7 @@
 
 //! Channels.
 
+pub(crate) mod abort;
 mod api;
 mod frames;
 pub(crate) mod generation;
@@ -39,6 +40,7 @@ use crate::sync::receive::ReceiveState;
 use crate::sync::send::Outcome;
 use crate::sync::send::SendState;
 use crate::wake::WakeList;
+use abort::ChannelAbort;
 use migration_transport_protocol::control::CloseMode;
 use migration_transport_protocol::control::ControlMessage;
 use pal_async::timer::Instant;
@@ -88,6 +90,10 @@ struct ChannelState {
     tokens: u64,
     /// The number of requests of the peer without a terminal frame.
     peer_requests: u64,
+    /// The number of terminal frames that arrived.
+    received_terminals: u64,
+    /// Set when the channel is aborted. Nothing is sent any more.
+    abort: Option<ChannelAbort>,
     /// The instance failed. Nothing is sent any more.
     failed: bool,
     /// The channel is removed from the table.
@@ -104,6 +110,31 @@ enum SendClose {
     Resetting,
     /// `CHANNEL_CLOSE` is queued.
     Closed,
+}
+
+impl ChannelState {
+    /// Returns whether the channel sends no more frames.
+    fn is_silent(&self) -> bool {
+        self.failed || self.abort.is_some()
+    }
+
+    /// Returns whether no more frames can arrive or be sent.
+    fn is_done(&self) -> bool {
+        let is_closed = self.send_close == SendClose::Closed && self.receive.is_drained();
+        is_closed
+            && self.tokens == 0
+            && match &self.abort {
+                None => !self.send.has_requests() && self.peer_requests == 0,
+                // Requests end without an answer, but the answers that the peer
+                // sent must have arrived. If the peer does not report the
+                // channel, it has answered all requests.
+                Some(abort) => {
+                    abort.reported
+                        && (!self.send.has_requests()
+                            || abort.peer_terminals == Some(self.received_terminals))
+                }
+            }
+    }
 }
 
 impl ChannelShared {
@@ -133,6 +164,8 @@ impl ChannelShared {
                 is_reset: false,
                 tokens: 0,
                 peer_requests: 0,
+                received_terminals: 0,
+                abort: None,
                 failed: false,
                 retired: false,
                 unbound: false,
@@ -227,6 +260,9 @@ impl ChannelShared {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.send.on_error(sequence, code, &mut wakes)?;
+            if state.abort.is_some() {
+                return Ok(());
+            }
         }
         self.close_send_pool();
         self.core.signals.send(Signal::ChannelRejected {
@@ -270,7 +306,9 @@ impl ChannelShared {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.send.fail(error, &mut wakes);
-            if state.failed || !matches!(state.send_close, SendClose::Open | SendClose::Finishing) {
+            if state.is_silent()
+                || !matches!(state.send_close, SendClose::Open | SendClose::Finishing)
+            {
                 return;
             }
             state.send_close = SendClose::Resetting;
@@ -288,7 +326,8 @@ impl ChannelShared {
     fn send_close_frame(self: &Arc<Self>, mode: CloseMode, frames_transmitted: u64) {
         {
             let mut state = self.state.lock();
-            if state.failed {
+            // The report of an abort replaces the close.
+            if state.is_silent() {
                 return;
             }
             state.send_close = SendClose::Closed;
@@ -336,18 +375,17 @@ impl ChannelShared {
     fn check_retired(self: &Arc<Self>) {
         let _dependencies;
         {
+            let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            let is_done = state.send_close == SendClose::Closed
-                && state.receive.is_drained()
-                && !state.send.has_requests()
-                && state.peer_requests == 0
-                && state.tokens == 0;
-            if !is_done || state.retired || state.failed {
+            if !state.is_done() || state.retired || state.failed {
                 drop(state);
                 return self.check_unbound();
             }
             state.retired = true;
             _dependencies = std::mem::take(&mut state.dependencies);
+            // Returns the buffers for answers that the peer did not send.
+            let error = TransportError::ChannelReset;
+            state.send.fail_requests(&error, &mut wakes);
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);
@@ -401,6 +439,11 @@ impl ChannelShared {
             state.receive.end(error.clone(), &mut wakes)
         };
         drop(undelivered);
+        self.close_pools();
+    }
+
+    /// Fails all operations that wait for a buffer.
+    fn close_pools(&self) {
         self.close_send_pool();
         let terminal_pool = self.peer.get().and_then(|peer| peer.terminal_pool.as_ref());
         for pool in terminal_pool.into_iter().chain(&self.response_pool) {
@@ -415,7 +458,7 @@ impl ChannelShared {
         let time = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            if state.failed || state.retired {
+            if state.is_silent() || state.retired {
                 return;
             }
             state
@@ -432,7 +475,7 @@ impl ChannelShared {
         let undelivered = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            if state.failed || state.receive.is_closed() || state.receive.mark_rejected() {
+            if state.is_silent() || state.receive.is_closed() || state.receive.mark_rejected() {
                 return;
             }
             self.core
@@ -472,7 +515,7 @@ impl ChannelShared {
     /// Returns the watermark to report to the peer.
     pub fn take_ack(&self) -> Option<(ChannelId, u64)> {
         let mut state = self.state.lock();
-        if state.failed || state.retired {
+        if state.is_silent() || state.retired {
             return None;
         }
         Some((self.id, state.receive.take_ack()?))

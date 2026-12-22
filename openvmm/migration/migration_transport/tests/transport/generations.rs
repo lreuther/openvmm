@@ -394,6 +394,8 @@ async fn generations_change_while_threads_send(driver: DefaultDriver) {
                 link.sender.flush().await.unwrap();
             }
             link.sender.begin_generation(generation).await.unwrap();
+            let options = SendOptions::default();
+            let _ticket = link.sender.send(Message::new(), &options).await.unwrap();
         }
         link.sender.finish().await.unwrap();
     };
@@ -407,12 +409,12 @@ async fn generations_change_while_threads_send(driver: DefaultDriver) {
         (count, last)
     };
     let ((), (received, last)) = within(&driver, async { futures::join!(change, receive) }).await;
-    let mut sent = 0;
+    let mut sent = GENERATIONS;
     for task in tasks {
         sent += task.await;
     }
     assert_eq!(received, sent);
-    assert!((1..=GENERATIONS).contains(&last));
+    assert_eq!(last, GENERATIONS);
     drop(link);
     shut_down(&driver, nodes).await;
 }

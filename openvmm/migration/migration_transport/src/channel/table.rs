@@ -11,6 +11,7 @@ use super::Channel;
 use super::ChannelShared;
 use super::PeerSide;
 use super::SendClose;
+use super::abort::AbortState;
 use crate::ChannelConfig;
 use crate::ChannelId;
 use crate::ChannelKey;
@@ -35,6 +36,7 @@ use crate::sync::receive::Arrival;
 use crate::wake::WakeList;
 use crate::wake::register;
 use migration_transport_protocol::DESTINATION_CHANNEL_BIT;
+use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::ChannelAgreement;
 use migration_transport_protocol::control::CloseMode;
 use migration_transport_protocol::control::ControlMessage;
@@ -50,13 +52,13 @@ use std::task::Waker;
 
 /// The channels of an instance.
 pub(crate) struct ChannelTable {
-    channels: HashMap<ChannelId, Arc<ChannelShared>>,
+    pub(super) channels: HashMap<ChannelId, Arc<ChannelShared>>,
     /// The keys that this node has open.
-    keys: HashMap<ChannelKey, KeyState>,
+    pub(super) keys: HashMap<ChannelKey, KeyState>,
     /// The proposals of this node that the peer has not answered.
-    proposals: HashMap<ChannelId, Proposal>,
+    pub(super) proposals: HashMap<ChannelId, Proposal>,
     /// The proposals of the peer whose keys this node has not opened.
-    pending: HashMap<ChannelKey, PeerProposal>,
+    pub(super) pending: HashMap<ChannelKey, PeerProposal>,
     /// The bit that is set in the IDs of this node.
     local_bit: u32,
     last_local: u32,
@@ -65,33 +67,42 @@ pub(crate) struct ChannelTable {
     /// The error for new channels.
     closed: Option<TransportError>,
     empty_waiters: Vec<Waker>,
+    /// Set when the transfer is aborted.
+    pub(super) abort: Option<AbortState>,
+    pub(super) quiesced_waiters: Vec<Waker>,
+    /// `GOODBYE` is queued. No other control frame can follow.
+    pub(super) goodbye: bool,
+    /// The backend is shut down.
+    pub(super) ended: bool,
 }
 
-enum KeyState {
+pub(super) enum KeyState {
     Opening(Arc<OpenRequest>),
     Open(ChannelId),
 }
 
-enum Proposal {
+pub(super) enum Proposal {
     Waiting(Arc<OpenRequest>),
     /// The user cancelled the open. The peer can still answer.
     Withdrawn,
+    /// The transfer was aborted. The peer can still answer.
+    Aborted,
     /// The proposal of the peer for the same key won. The peer rejects this
     /// one.
     Crossed,
 }
 
 #[derive(Copy, Clone)]
-struct PeerProposal {
-    id: ChannelId,
+pub(super) struct PeerProposal {
+    pub id: ChannelId,
     receive: ReceiveParameters,
-    agreement: ChannelAgreement,
+    pub agreement: ChannelAgreement,
 }
 
 /// A call of `open_channel` that waits for the peer.
-struct OpenRequest {
+pub(super) struct OpenRequest {
     key: ChannelKey,
-    config: ChannelConfig,
+    pub config: ChannelConfig,
     pools: LocalPools,
     result: Mutex<OpenResult>,
 }
@@ -103,7 +114,7 @@ struct OpenResult {
 }
 
 impl OpenRequest {
-    fn complete(&self, result: Result<Channel, ChannelOpenError>) {
+    pub fn complete(&self, result: Result<Channel, ChannelOpenError>) {
         let mut wakes = WakeList::new();
         let mut state = self.result.lock();
         state.result = Some(result);
@@ -134,7 +145,23 @@ impl ChannelTable {
             memory: 0,
             closed: None,
             empty_waiters: Vec::new(),
+            abort: None,
+            quiesced_waiters: Vec::new(),
+            goodbye: false,
+            ended: false,
         }
+    }
+
+    /// Returns whether the instance failed.
+    pub(super) fn is_failed(&self) -> bool {
+        matches!(self.closed, Some(TransportError::Failed(_)))
+    }
+
+    /// Returns whether `GOODBYE` can follow, and records that it does.
+    pub fn begin_goodbye(&mut self) -> bool {
+        let is_reporting = self.abort.as_ref().is_some_and(AbortState::is_reporting);
+        self.goodbye = self.is_empty() && !is_reporting;
+        self.goodbye
     }
 
     /// Returns a channel, or `None` if it does not exist any more.
@@ -175,11 +202,11 @@ impl ChannelTable {
     pub(super) fn remove(&mut self, id: ChannelId) -> Vec<Waker> {
         self.channels.remove(&id);
         self.proposals.remove(&id);
+        let mut wakers = self.abort_retired(id);
         if self.channels.is_empty() {
-            std::mem::take(&mut self.empty_waiters)
-        } else {
-            Vec::new()
+            wakers.append(&mut self.empty_waiters);
         }
+        wakers
     }
 
     fn reserve_memory(
@@ -340,6 +367,11 @@ pub(crate) async fn open(
     let request = {
         let mut table = core.table.lock();
         if let Some(error) = &table.closed {
+            return Err(error.clone().into());
+        }
+        if config.abort_scope == AbortScope::Affected
+            && let Some(error) = table.abort_error()
+        {
             return Err(error.clone().into());
         }
         if table.keys.contains_key(key) {
@@ -598,7 +630,7 @@ impl ChannelShared {
     fn withdraw(&self) -> Vec<Arrival<PoolBuffer>> {
         let mut wakes = WakeList::new();
         let mut state = self.state.lock();
-        if state.failed {
+        if state.is_silent() {
             return Vec::new();
         }
         state.send.fail(TransportError::ChannelReset, &mut wakes);
@@ -620,7 +652,9 @@ impl ChannelShared {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.send.fail(TransportError::ChannelReset, &mut wakes);
-            state.send_close = SendClose::Closed;
+            if state.abort.is_none() {
+                state.send_close = SendClose::Closed;
+            }
             if !state.receive.is_closed() {
                 let _ = state.receive.close(CloseMode::Reset, 0, &mut wakes);
             }
@@ -654,6 +688,18 @@ pub(crate) fn on_open(
         return Err(invalid());
     }
     table.last_peer = index;
+    let limit = core.config.limits.max_pending_opens;
+    if table.abort_proposal(id, agreement.abort_scope, limit)? {
+        // This node sends nothing after `GOODBYE`. The peer ends then, too.
+        if !table.goodbye {
+            core.control.send_internal(&ControlMessage::ChannelClose {
+                channel: id.0,
+                mode: CloseMode::Reset,
+                frames_transmitted: 0,
+            });
+        }
+        return Ok(());
+    }
     let request = match table.keys.get(&key) {
         Some(KeyState::Open(_)) => return Err(invalid()),
         Some(KeyState::Opening(request)) => request.clone(),
@@ -661,7 +707,7 @@ pub(crate) fn on_open(
             if table.pending.contains_key(&key) {
                 return Err(invalid());
             }
-            if table.pending.len() >= core.config.limits.max_pending_opens as usize {
+            if table.pending.len() >= limit as usize {
                 return Err(ProtocolError::LimitExceeded("channel proposals"));
             }
             table.pending.insert(key, proposal);
@@ -723,8 +769,8 @@ pub(crate) fn on_accept(
     let mut table = core.table.lock();
     let request = match table.proposals.get(&id) {
         Some(Proposal::Waiting(request)) => request.clone(),
-        // The peer answers the withdrawal, too.
-        Some(Proposal::Withdrawn) => return Ok(()),
+        // The peer answers the withdrawal or the abort, too.
+        Some(Proposal::Withdrawn | Proposal::Aborted) => return Ok(()),
         _ => return Err(invalid()),
     };
     if peer_agreement != agreement(&request.config) {
@@ -756,7 +802,7 @@ pub(crate) fn on_reject(
     let request = match table.proposals.remove(&id) {
         Some(Proposal::Crossed) if is_crossed => return Ok(()),
         Some(Proposal::Waiting(request)) if !is_crossed => Some(request),
-        Some(Proposal::Withdrawn) => None,
+        Some(Proposal::Withdrawn | Proposal::Aborted) => None,
         _ => return invalid(),
     };
     let channel = table.get(id).map_err(|violation| violation.on(id))?;
@@ -794,21 +840,66 @@ pub(crate) fn on_close(
                 return Err(violation(ChannelViolation::InvalidState));
             }
             table.pending.remove(&key);
-            core.control.send_internal(&ControlMessage::ChannelClose {
-                channel: id.0,
-                mode: CloseMode::Reset,
-                frames_transmitted: 0,
-            });
+            // `GOODBYE` has already answered all proposals.
+            if !table.goodbye {
+                core.control.send_internal(&ControlMessage::ChannelClose {
+                    channel: id.0,
+                    mode: CloseMode::Reset,
+                    frames_transmitted: 0,
+                });
+            }
             return Ok(());
         }
-        if matches!(table.proposals.get(&id), Some(Proposal::Waiting(_))) {
-            return Err(violation(ChannelViolation::InvalidState));
+        // The peer withdrew a proposal, which this node then aborted.
+        if let Some(wakers) = table.abort_unopened_closed(id) {
+            drop(table);
+            wakers.into_iter().for_each(Waker::wake);
+            return if (mode, transmitted) == (CloseMode::Reset, 0) {
+                Ok(())
+            } else {
+                Err(violation(ChannelViolation::InvalidState))
+            };
+        }
+        match table.proposals.get(&id) {
+            Some(Proposal::Waiting(_)) => {
+                return Err(violation(ChannelViolation::InvalidState));
+            }
+            // The peer has aborted, so it does not reject the proposal.
+            Some(Proposal::Crossed) => {
+                table.proposals.remove(&id);
+                return Ok(());
+            }
+            _ => {}
         }
         table.lookup(id).map_err(violation)?
     };
     match channel {
         Some(channel) => channel.on_close(mode, transmitted).map_err(violation),
         None => Ok(()),
+    }
+}
+
+/// Processes `GOODBYE`. The peer has no channels, and answers no proposals.
+pub(crate) fn on_goodbye(core: &Core) {
+    let mut channels = Vec::new();
+    let mut requests = Vec::new();
+    {
+        let mut table = core.table.lock();
+        let table = &mut *table;
+        table.close(TransportError::ChannelClosed);
+        for (id, proposal) in table.proposals.drain() {
+            if let Proposal::Waiting(request) = proposal {
+                table.keys.remove(&request.key);
+                requests.push(request);
+            }
+            channels.extend(table.channels.get(&id).cloned());
+        }
+    }
+    for channel in channels {
+        channel.terminate();
+    }
+    for request in requests {
+        request.complete(Err(TransportError::ChannelClosed.into()));
     }
 }
 
@@ -840,15 +931,17 @@ pub(crate) fn fail(core: &Core, error: &TransportError) {
 
 /// Releases all channels after the backend is shut down.
 pub(crate) fn clear(core: &Core) {
-    let (channels, wakers) = {
+    let (channels, wakers, quiesced) = {
         let mut table = core.table.lock();
+        table.ended = true;
         (
             std::mem::take(&mut table.channels),
             std::mem::take(&mut table.empty_waiters),
+            std::mem::take(&mut table.quiesced_waiters),
         )
     };
     drop(channels);
-    wakers.into_iter().for_each(Waker::wake);
+    wakers.into_iter().chain(quiesced).for_each(Waker::wake);
 }
 
 /// Closes all channels gracefully, and waits until the peer did the same.

@@ -243,6 +243,38 @@ async fn cancelled_open_is_withdrawn(driver: DefaultDriver) {
     shut_down(&driver, nodes).await;
 }
 
+/// The peer never answers a proposal if it shuts down.
+#[async_test]
+async fn shutdown_of_the_peer_ends_pending_opens(driver: DefaultDriver) {
+    for steps in 0..40 {
+        for cancel in [false, true] {
+            let nodes = within(&driver, establish(&driver, &LoopbackConfig::default())).await;
+            let key = key("channel");
+            let mut open = Box::pin(nodes.0.open_channel(&key, ChannelConfig::default()));
+            assert!(open.as_mut().now_or_never().is_none());
+            for _ in 0..steps {
+                yield_now().await;
+            }
+            let mut shutdown = pin!(nodes.1.shutdown());
+            assert!(shutdown.as_mut().now_or_never().is_none());
+            if cancel {
+                drop(open);
+            } else {
+                let result = within(&driver, open).await;
+                assert!(matches!(
+                    result,
+                    Err(ChannelOpenError::Transport(TransportError::ChannelClosed))
+                ));
+            }
+            let (a, b) = within(&driver, async {
+                futures::join!(nodes.0.shutdown(), shutdown)
+            })
+            .await;
+            assert!(a.is_ok() && b.is_ok(), "{steps} steps: {a:?} {b:?}");
+        }
+    }
+}
+
 #[async_test]
 async fn messages_to_a_withdrawn_channel_are_answered(driver: DefaultDriver) {
     let nodes = within(&driver, establish(&driver, &LoopbackConfig::default())).await;

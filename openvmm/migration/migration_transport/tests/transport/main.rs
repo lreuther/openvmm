@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod abort;
 mod channel;
 mod generations;
 mod instance;
