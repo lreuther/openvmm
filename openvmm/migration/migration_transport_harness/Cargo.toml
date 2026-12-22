@@ -8,9 +8,16 @@ rust-version.workspace = true
 
 [dependencies]
 migration_transport.workspace = true
+migration_transport_defs.workspace = true
 migration_transport_loopback.workspace = true
+migration_transport_tcp.workspace = true
 
+anyhow.workspace = true
 futures.workspace = true
+
+[dev-dependencies]
+pal_async.workspace = true
+test_with_tracing.workspace = true
 
 [lints]
 workspace = true

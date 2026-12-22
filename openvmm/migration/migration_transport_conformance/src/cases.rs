@@ -425,10 +425,12 @@ pub async fn flush_delivers_queued_frames(
         a.send(A, FrameClass::Bulk, sequence, &payload);
     }
     a.send_control(1);
-    a.shutdown(true).await;
+    // The shutdown can wait for the peer to close its end, too.
+    futures::join!(a.shutdown(true), async {
+        b.wait(|state| state.received.len() as u64 == FRAMES + 1)
+            .await;
+        b.shutdown(true).await;
+    });
     a.state(|state| assert!(state.completed.iter().all(|(_, transmitted)| *transmitted)));
-    b.wait(|state| state.received.len() as u64 == FRAMES + 1)
-        .await;
-    b.shutdown(false).await;
     b.state(|state| assert!(state.failures.is_empty()));
 }

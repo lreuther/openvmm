@@ -5093,9 +5093,14 @@ dependencies = [
 name = "migration_transport_harness"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "futures",
  "migration_transport",
+ "migration_transport_defs",
  "migration_transport_loopback",
+ "migration_transport_tcp",
+ "pal_async",
+ "test_with_tracing",
 ]
 
 [[package]]
@@ -5125,6 +5130,27 @@ dependencies = [
  "open_enum",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "zerocopy",
+]
+
+[[package]]
+name = "migration_transport_tcp"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "guestmem",
+ "inspect",
+ "migration_transport",
+ "migration_transport_conformance",
+ "migration_transport_defs",
+ "migration_transport_protocol",
+ "pal_async",
+ "pal_event",
+ "smallvec",
+ "socket2",
+ "test_with_tracing",
+ "unix_socket",
  "zerocopy",
 ]
 
