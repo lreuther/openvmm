@@ -3,40 +3,15 @@
 
 //! Results of a run.
 
+use crate::Distribution;
+use crate::LatencyReport;
+use crate::NodeReport;
 use crate::TransportOptions;
-use crate::Usage;
 use crate::WorkloadOptions;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
 use std::fmt::Display;
-
-/// The measurement of one node.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NodeReport {
-    /// The duration of the transfer, in seconds. The source counts until the
-    /// destination has processed everything.
-    pub seconds: f64,
-    /// The number of messages with data.
-    pub messages: u64,
-    /// The number of bytes of guest memory.
-    pub data_bytes: u64,
-    /// What the process of the node used during the transfer. `None` if the
-    /// platform is not supported.
-    pub usage: Option<Usage>,
-}
-
-impl NodeReport {
-    /// Returns the rate of the data, in Gb/s.
-    pub fn goodput(&self) -> f64 {
-        self.data_bytes as f64 * 8.0 / 1e9 / self.seconds
-    }
-
-    /// Returns the CPU time per 10^9 bytes of data, in seconds.
-    pub fn cpu_per_gb(&self) -> Option<f64> {
-        Some(self.usage.as_ref()?.process.total() / (self.data_bytes as f64 / 1e9))
-    }
-}
 
 /// The result of a run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,12 +27,26 @@ pub struct RunReport {
     pub workload: WorkloadOptions,
     /// The data that arrived per second, in Gb/s.
     pub goodput_gbps: f64,
+    /// The latency of requests, if the workload measures it.
+    pub latency: Option<LatencyReport>,
     /// Whether the destination compared the data.
     pub verified: bool,
     /// The measurement of the source.
     pub source: NodeReport,
     /// The measurement of the destination.
     pub destination: NodeReport,
+}
+
+fn write_times(f: &mut fmt::Formatter<'_>, name: &str, times: &Distribution) -> fmt::Result {
+    if times.count == 0 {
+        return Ok(());
+    }
+    writeln!(
+        f,
+        "round trips of {name}: median {:.0} us, 99% {:.0} us, 99.9% {:.0} us, \
+         maximum {:.0} us ({} samples)",
+        times.p50, times.p99, times.p99_9, times.max, times.count,
+    )
 }
 
 impl Display for RunReport {
@@ -71,6 +60,36 @@ impl Display for RunReport {
             self.source.seconds,
             if self.verified { ", verified" } else { "" },
         )?;
+        write_times(
+            f,
+            "control frames",
+            &self.source.transport.control_round_trips,
+        )?;
+        if let Some(latency) = &self.latency {
+            write_times(f, "requests, idle", &latency.idle)?;
+            write_times(f, "requests, loaded", &latency.loaded)?;
+        }
+        let transport = &self.source.transport;
+        if let Some((outbound, inbound)) = transport
+            .outbound_delay_bound
+            .zip(transport.inbound_delay_bound)
+        {
+            writeln!(
+                f,
+                "bound for control frames: {outbound} bytes to the destination, \
+                 {inbound} bytes to the source"
+            )?;
+        }
+        if transport.connections.len() > 1 {
+            let sent = transport.connections.iter().map(|c| c.bytes_sent);
+            let total = sent.clone().sum::<u64>() as f64;
+            let shares = sent.map(|sent| format!("{:.1}%", sent as f64 / total * 100.0));
+            writeln!(
+                f,
+                "share of each connection: {}",
+                shares.collect::<Vec<_>>().join(", ")
+            )?;
+        }
         let nodes = if self.shared_process {
             vec![("both nodes", &self.source)]
         } else {

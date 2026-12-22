@@ -15,7 +15,10 @@ use mesh_process::Mesh;
 use mesh_process::ProcessConfig;
 use migration_transport::ConnectionPolicy;
 use migration_transport::InstanceConfig;
+use migration_transport::LatencyProbes;
 use migration_transport::Role;
+use migration_transport::ServiceGuarantee;
+use migration_transport::ServiceGuarantees;
 use migration_transport::TransportInstance;
 use migration_transport::backend::Backend;
 use migration_transport::registry::BackendParams;
@@ -42,6 +45,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Identifies the runs of the harness. There is one run at a time per listener.
 const TOKEN: ConnectionToken = ConnectionToken(*b"openvmm-harness\0");
@@ -92,7 +96,33 @@ pub struct TransportOptions {
     /// needs root
     #[clap(long, value_name = "LOCK_FILE")]
     pub raise_system_limits: Option<PathBuf>,
+
+    /// The processors for the threads of the connections, one per connection
+    #[clap(long, value_delimiter = ',')]
+    pub processors: Vec<u32>,
+
+    /// The largest number of bytes that can be ahead of a control frame. The
+    /// run fails if the other options do not guarantee this
+    #[clap(long)]
+    pub control_delay_limit: Option<ByteSize>,
+
+    /// The time between two measurements of the round trip of a control frame,
+    /// in milliseconds, or 0 for no measurement
+    #[clap(long, default_value_t = PROBE_INTERVAL_MS)]
+    pub probe_interval_ms: u64,
+
+    /// The rate that the network and the nodes guarantee, in Mb/s. The run fails
+    /// if a control frame takes longer than this rate allows
+    #[clap(long)]
+    pub service_rate_mbps: Option<u64>,
+
+    /// The latency that the network and the nodes guarantee in addition, in
+    /// microseconds
+    #[clap(long, default_value_t = 0, requires = "service_rate_mbps")]
+    pub service_latency_us: u64,
 }
+
+const PROBE_INTERVAL_MS: u64 = 10;
 
 impl Default for TransportOptions {
     fn default() -> Self {
@@ -104,6 +134,11 @@ impl Default for TransportOptions {
             notsent_lowat: None,
             gso_size: None,
             raise_system_limits: None,
+            processors: Vec::new(),
+            control_delay_limit: None,
+            probe_interval_ms: PROBE_INTERVAL_MS,
+            service_rate_mbps: None,
+            service_latency_us: 0,
         }
     }
 }
@@ -136,6 +171,23 @@ impl TransportOptions {
         Ok(limits)
     }
 
+    fn latency_probes(&self) -> Option<LatencyProbes> {
+        let service = self.service_rate_mbps.map(|rate| {
+            let guarantee = ServiceGuarantee {
+                rate: rate * 1_000_000 / 8,
+                latency: Duration::from_micros(self.service_latency_us),
+            };
+            ServiceGuarantees {
+                outbound: guarantee,
+                inbound: guarantee,
+            }
+        });
+        (self.probe_interval_ms != 0).then(|| LatencyProbes {
+            interval: Duration::from_millis(self.probe_interval_ms),
+            service,
+        })
+    }
+
     /// Creates a backend like the process that runs a VM does.
     async fn create_backend(
         &self,
@@ -165,6 +217,9 @@ impl TransportOptions {
         config.limits.max_connections = self.connections;
         // The user chooses the buffers, so the budget must not limit them.
         config.limits.memory_budget = u64::MAX;
+        config.limits.control_delay_limit = self.control_delay_limit.map(|limit| limit.0);
+        config.thread_placement.connections = self.processors.iter().map(|&p| vec![p]).collect();
+        config.latency_probes = self.latency_probes();
         TransportInstance::establish(backend, config)
             .await
             .context("failed to establish the transport")
@@ -321,6 +376,7 @@ fn report(
         workload: workload.clone(),
         goodput_gbps: outcome.source.goodput(),
         verified: !workload.discard,
+        latency: outcome.latency,
         source: outcome.source,
         destination: outcome.destination,
     }

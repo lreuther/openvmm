@@ -10,6 +10,7 @@ use migration_transport_harness::ByteSize;
 use migration_transport_harness::Fill;
 use migration_transport_harness::RunReport;
 use migration_transport_harness::TransportOptions;
+use migration_transport_harness::WorkloadKind;
 use migration_transport_harness::WorkloadOptions;
 use migration_transport_harness::run_connector;
 use migration_transport_harness::run_listener;
@@ -84,6 +85,43 @@ async fn scattered_memory_over_several_channels_and_connections(driver: DefaultD
         assert!(report.verified);
         check(&report);
     }
+}
+
+/// Control frames and requests are measured under load.
+#[async_test]
+async fn latency_under_load(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::Latency,
+        ..memory(64 * MIB)
+    };
+    let transport = TransportOptions {
+        probe_interval_ms: 1,
+        control_delay_limit: Some(ByteSize(16 * MIB)),
+        // Every computer is faster than that.
+        service_rate_mbps: Some(10),
+        ..connections(2)
+    };
+    let report = run_loopback(Arc::new(driver), BackendKind::Tcp, &transport, &workload)
+        .await
+        .unwrap();
+    check(&report);
+    let latency = report.latency.unwrap();
+    assert!(latency.idle.count > 0 && latency.loaded.count > 0);
+    let source = &report.source.transport;
+    assert!(source.control_round_trips.count > 0);
+    assert!(source.outbound_delay_bound.unwrap() <= 16 * MIB);
+    let sent: u64 = source.connections.iter().map(|c| c.bytes_sent).sum();
+    assert!(sent > report.source.data_bytes);
+
+    // No computer is that fast.
+    let transport = TransportOptions {
+        service_rate_mbps: Some(1_000_000_000_000),
+        ..transport
+    };
+    let (_thread, driver) = pal_async::DefaultPool::spawn_on_thread("test");
+    let result = run_loopback(Arc::new(driver), BackendKind::Tcp, &transport, &workload).await;
+    let error = format!("{:#}", result.err().unwrap());
+    assert!(error.contains("exceeded the bounds"), "{error}");
 }
 
 /// The destination is another process, which gets its sockets through mesh.
