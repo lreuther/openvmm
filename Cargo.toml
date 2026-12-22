@@ -8,7 +8,7 @@ members = [
   # openvmm
   "openvmm/openvmm",
   # Temporary: remove once a workspace member depends on this crate.
-  "openvmm/migration/migration_transport_defs",
+  "openvmm/migration/migration_transport",
   # openvmm_vhost
   "openvmm_vhost/openvmm_vhost",
   # repo tooling
@@ -116,6 +116,7 @@ openvmm_resources = { path = "openvmm/openvmm_resources" }
 openvmm_ttrpc_vmservice = { path = "openvmm/openvmm_ttrpc_vmservice" }
 hypervisor_resources = { path = "openvmm/hypervisor_resources" }
 membacking = { path = "openvmm/membacking" }
+migration_transport_defs = { path = "openvmm/migration/migration_transport_defs" }
 migration_transport_protocol = { path = "openvmm/migration/migration_transport_protocol" }
 vhost_user_backend = { path = "openvmm_vhost/vhost_user_backend" }
 vhost_user_frontend = { path = "vm/devices/virtio/vhost_user_frontend" }

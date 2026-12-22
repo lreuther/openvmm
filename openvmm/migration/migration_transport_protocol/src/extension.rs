@@ -185,6 +185,14 @@ impl ExtensionBytes {
     }
 }
 
+impl std::fmt::Debug for ExtensionBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ExtensionBytes")
+            .field(&self.as_bytes())
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

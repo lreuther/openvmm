@@ -5043,6 +5043,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "migration_transport"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "guestmem",
+ "inspect",
+ "linkme",
+ "mesh",
+ "migration_transport_defs",
+ "migration_transport_protocol",
+ "pal_async",
+ "parking_lot",
+ "smallvec",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracing",
+ "zerocopy",
+]
+
+[[package]]
 name = "migration_transport_defs"
 version = "0.0.0"
 dependencies = [
