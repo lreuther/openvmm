@@ -6,6 +6,7 @@
 use crate::ChannelViolation;
 use crate::TransportError;
 use crate::wake::WakeList;
+use inspect::Inspect;
 use migration_transport_protocol::control::CloseMode;
 use pal_async::timer::Instant;
 use std::collections::VecDeque;
@@ -110,6 +111,37 @@ pub(crate) struct ReceiveState<B> {
     credit_exhausted: bool,
     /// When the oldest unreported message was processed.
     pending_since: Option<Instant>,
+}
+
+impl<B> Inspect for ReceiveState<B> {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let count = |status| {
+            self.slots
+                .iter()
+                .filter(|slot| slot.status == status)
+                .count()
+        };
+        let waiting = self
+            .slots
+            .iter()
+            .filter(|slot| slot.early.is_some())
+            .count();
+        req.respond()
+            .field("window", self.rule.window)
+            .field("in_order", self.rule.in_order)
+            .field("highest_received", self.highest)
+            .field("missing", self.gap())
+            .field("processed_through", self.processed_through)
+            .field("acknowledged_through", self.reported_through)
+            .field("arriving", count(SlotStatus::Reserved))
+            // Not delivered, or not acknowledged by the user.
+            .field("unprocessed", count(SlotStatus::Arrived))
+            .field("undelivered", self.ready.len() + waiting)
+            .field("processed_early", count(SlotStatus::Processed))
+            .field("generation", self.processed_generation)
+            .field("expected_frames", self.transmitted)
+            .field("ended", self.ended.as_ref().map(inspect::AsDisplay));
+    }
 }
 
 impl<B> ReceiveState<B> {

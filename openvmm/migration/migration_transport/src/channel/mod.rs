@@ -43,6 +43,7 @@ use crate::sync::send::Outcome;
 use crate::sync::send::SendState;
 use crate::wake::WakeList;
 use abort::ChannelAbort;
+use inspect::Inspect;
 use migration_transport_protocol::control::CloseMode;
 use migration_transport_protocol::control::ControlMessage;
 use pal_async::timer::Instant;
@@ -107,7 +108,7 @@ struct ChannelState {
     unbound: bool,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 enum SendClose {
     Open,
     /// The user closed the direction, and messages are still in flight.
@@ -140,6 +141,40 @@ impl ChannelState {
                             || abort.peer_terminals == Some(self.received_terminals))
                 }
             }
+    }
+}
+
+impl Inspect for ChannelShared {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let pending = self.pending_generation();
+        let peer = self.peer.get();
+        let available = |pool: Option<&BufferPool>| pool.map(BufferPool::available);
+        let mut resp = req.respond();
+        resp.field("key", self.key.as_str())
+            .field("class", inspect::AsDebug(self.config.class))
+            .field("abort_scope", inspect::AsDebug(self.config.abort_scope))
+            .field("counters", &self.counters)
+            .field("pending_generation", pending)
+            .field(
+                "available_buffers",
+                inspect::adhoc(|req| {
+                    req.respond()
+                        .field(
+                            "send",
+                            available(peer.and_then(|peer| peer.send_pool.as_ref())),
+                        )
+                        .field("receive", available(self.receive_pool.as_ref()))
+                        .field("response", available(self.response_pool.as_ref()));
+                }),
+            );
+        let state = self.state.lock();
+        resp.field("send", &state.send)
+            .field("receive", &state.receive)
+            .field("send_close", state.send_close)
+            .field("is_reset", state.is_reset)
+            .field("is_aborted", state.abort.is_some())
+            .field("frames_in_backend", state.tokens)
+            .field("unanswered_requests", state.peer_requests);
     }
 }
 

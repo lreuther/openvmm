@@ -143,6 +143,15 @@ impl ControlQueue {
         }
     }
 
+    /// Returns the number of queued frames.
+    pub fn len(&self) -> usize {
+        let state = self.state.lock();
+        let is_not_internal = |turn: &&Turn| !matches!(turn, Turn::Internal);
+        state.urgent.iter().map(VecDeque::len).sum::<usize>()
+            + state.turns.iter().filter(is_not_internal).count()
+            + state.internal.len()
+    }
+
     /// Sets the backend that new frames are announced to.
     pub fn set_io(&self, io: Arc<dyn BackendIo>) {
         let _ = self.io.set(io);

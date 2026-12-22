@@ -8,6 +8,7 @@ use crate::ChannelViolation;
 use crate::TransportError;
 use crate::wake::WakeList;
 use crate::wake::register;
+use inspect::Inspect;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -131,6 +132,48 @@ pub(crate) struct SendState<B> {
     closed: Option<TransportError>,
     /// Set when messages can be lost.
     failure: Option<TransportError>,
+}
+
+impl<B> Inspect for SendState<B> {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.respond()
+            .field("window", self.window)
+            .field("sent_through", self.committed)
+            .field("on_wire_through", self.on_wire_through)
+            .field("processed_through", self.processed_through)
+            .field("reserved_credits", self.reserved)
+            .field("waiting_sends", self.waiters.len())
+            .field("waiting_operations", self.target_waiters.len())
+            .field("open_requests", self.requests.len())
+            .field("generation", self.generation)
+            .field("is_generation_open", self.is_generation_open())
+            // A closed channel has ended all generations.
+            .field(
+                "ended_generation",
+                self.ended.filter(|&ended| ended != u64::MAX),
+            )
+            .field(
+                "requested_generation_end",
+                self.generation_request.map(|request| request.end_through),
+            )
+            .field("closed", self.closed.as_ref().map(inspect::AsDisplay))
+            .field("failure", self.failure.as_ref().map(inspect::AsDisplay));
+    }
+}
+
+/// How far a generation is.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
+#[inspect(tag = "state")]
+pub(crate) enum GenerationProgress {
+    /// The user has not ended it.
+    NotEnded,
+    /// It is ended, but the peer has not processed all its messages.
+    InFlight {
+        messages: u64,
+        requests: usize,
+    },
+    Complete,
+    Failed,
 }
 
 impl<B> SendState<B> {
@@ -415,6 +458,32 @@ impl<B> SendState<B> {
                         .is_none_or(|entry| self.is_complete(entry.cutoff))
             }
         }
+    }
+
+    /// Returns how far a generation is, including the ones before it.
+    pub fn generation_progress(&self, generation: u64) -> GenerationProgress {
+        if self.failure.is_some() {
+            return GenerationProgress::Failed;
+        }
+        if self.is_reached(Target::Generation(generation)) {
+            return GenerationProgress::Complete;
+        }
+        let entry = |entry: &&EndedGenerations| entry.through >= generation;
+        match self.incomplete.iter().find(entry) {
+            None => GenerationProgress::NotEnded,
+            Some(entry) => {
+                let last = entry.cutoff.sequence;
+                GenerationProgress::InFlight {
+                    messages: last.saturating_sub(self.processed_through),
+                    requests: self.requests.range(..=last).count(),
+                }
+            }
+        }
+    }
+
+    /// Returns the generation that is about to start.
+    pub fn pending_generation(&self) -> Option<u64> {
+        self.barrier.as_ref().map(|barrier| barrier.generation)
     }
 
     fn wake_reached(&mut self, wakes: &mut WakeList) {

@@ -8,9 +8,11 @@ use super::ChannelShared;
 use crate::ChannelId;
 use crate::TransportError;
 use crate::core::Core;
+use crate::sync::send::GenerationProgress;
 use crate::sync::send::GenerationRequest;
 use crate::sync::send::Target;
 use crate::wake::WakeList;
+use inspect::Inspect;
 use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Debug;
@@ -151,6 +153,50 @@ impl ChannelSender {
             channel: self.channel().clone(),
             last: None,
         }
+    }
+}
+
+/// A generation that is about to start, for `Inspect`.
+#[derive(Inspect)]
+pub(super) struct PendingGeneration {
+    generation: u64,
+    /// The dependencies that hold it back.
+    #[inspect(with = "|x| inspect::iter_by_key(x.iter().map(|(id, reason)| (id, reason)))")]
+    waits_for: Vec<(ChannelId, Blocker)>,
+}
+
+#[derive(Inspect)]
+struct Blocker {
+    key: String,
+    /// The generation that the channel must complete.
+    generation: u64,
+    #[inspect(flatten)]
+    progress: GenerationProgress,
+}
+
+impl ChannelShared {
+    pub(super) fn pending_generation(&self) -> Option<PendingGeneration> {
+        let (generation, dependencies) = {
+            let state = self.state.lock();
+            (state.send.pending_generation()?, state.dependencies.clone())
+        };
+        // The locks of two channels are never held at the same time.
+        let waits_for = dependencies.iter().filter_map(|dependency| {
+            let previous = generation - 1;
+            let progress = dependency.state.lock().send.generation_progress(previous);
+            (progress != GenerationProgress::Complete).then(|| {
+                let blocker = Blocker {
+                    key: dependency.key.to_string(),
+                    generation: previous,
+                    progress,
+                };
+                (dependency.id, blocker)
+            })
+        });
+        Some(PendingGeneration {
+            generation,
+            waits_for: waits_for.collect(),
+        })
     }
 }
 

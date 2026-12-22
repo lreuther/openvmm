@@ -49,6 +49,10 @@ impl MonitorSettings {
         }))
     }
 
+    pub fn get(&self) -> FailureDetection {
+        self.0.lock().detection
+    }
+
     pub fn set(&self, detection: FailureDetection) {
         let mut wakes = WakeList::new();
         let mut state = self.0.lock();

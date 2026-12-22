@@ -15,6 +15,7 @@ use crate::ChannelId;
 use crate::ConnectionPolicy;
 use crate::TrafficClass;
 use crate::control::MAX_FRAMES_AHEAD;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::block::BlockSize;
 use migration_transport_protocol::capability::ControlPath;
@@ -29,7 +30,8 @@ const MAX_HEAD: u64 = (FRAME_HEADER_SIZE + MAX_EXTENSION_BYTES) as u64;
 const MAX_CONTROL_FRAME: u64 = MAX_HEAD + MAX_CONTROL_PAYLOAD as u64;
 
 /// The parts of the control delay bound for one direction, in bytes.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
+#[inspect(extra = "ControlDelayBound::inspect_total")]
 #[non_exhaustive]
 pub struct ControlDelayBound {
     /// The connection that carries the control frames.
@@ -75,6 +77,10 @@ impl ControlDelayBound {
     pub fn total_bytes(&self) -> Option<u64> {
         let shared = self.shared_bytes()?;
         Some(shared.saturating_add(self.control_queue + self.control_class_frame))
+    }
+
+    fn inspect_total(&self, resp: &mut inspect::Response<'_>) {
+        resp.field("total", self.total_bytes());
     }
 
     fn shared_bytes(&self) -> Option<u64> {
@@ -127,7 +133,7 @@ impl ControlDelayBound {
 }
 
 /// The control delay bounds of an instance.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 pub struct ControlDelayBounds {
     /// The bound for control frames of this node.
     pub outbound: ControlDelayBound,

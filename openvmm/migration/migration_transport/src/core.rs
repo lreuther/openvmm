@@ -49,6 +49,7 @@ use crate::stats::Rates;
 use crate::wake::WakeList;
 use crate::wake::register;
 use futures::FutureExt;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::capability::Capabilities;
 use migration_transport_protocol::capability::OfferedCapability;
@@ -112,7 +113,7 @@ struct State {
     wakers: Vec<Waker>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 enum Phase {
     Negotiating,
     Active,
@@ -199,6 +200,17 @@ impl Core {
             )
             .detach();
         Ok(())
+    }
+
+    /// Shows the state of the lifecycle.
+    pub fn inspect_lifecycle(&self, req: inspect::Request<'_>) {
+        let state = self.state.lock();
+        req.respond()
+            .field("phase", state.phase)
+            .field("closing", state.closing)
+            .field("goodbye_sent", state.goodbye_queued)
+            .field("goodbye_received", state.goodbye_received)
+            .field("error", state.error.as_ref().map(inspect::AsDisplay));
     }
 
     /// Returns the backend.

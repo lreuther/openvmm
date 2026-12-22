@@ -10,6 +10,7 @@ mod channel;
 mod delay;
 mod failure;
 mod generations;
+mod inspection;
 mod instance;
 mod requests;
 mod stats;

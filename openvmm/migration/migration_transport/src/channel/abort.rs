@@ -34,6 +34,7 @@ use crate::core::Core;
 use crate::sync::receive::Arrival;
 use crate::wake::WakeList;
 use crate::wake::register;
+use inspect::Inspect;
 use migration_transport_protocol::control::AbortCutEntry;
 use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::CloseMode;
@@ -66,6 +67,19 @@ pub(super) struct AbortState {
     /// Aborted proposals of the peer that this node had not opened. The peer
     /// still reports that it sent nothing.
     unopened: HashSet<ChannelId>,
+}
+
+impl Inspect for AbortState {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.respond()
+            .display("reason", &self.error)
+            .field("elapsed", Instant::now().saturating_sub(self.started))
+            .field("is_complete", self.is_quiet())
+            .field("reported", self.reported)
+            .field("peer_reported", self.peer_reported)
+            .field("draining_channels", self.channels.len())
+            .field("unopened_channels", self.unopened.len());
+    }
 }
 
 impl AbortState {

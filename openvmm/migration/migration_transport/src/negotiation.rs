@@ -18,6 +18,7 @@ use crate::backend::CreditOwner;
 use crate::delay;
 use crate::delay::ChannelTerms;
 use crate::delay::ControlDelayBound;
+use inspect::Inspect;
 use migration_transport_protocol::PROTOCOL_VERSION;
 use migration_transport_protocol::block::BlockSize;
 use migration_transport_protocol::capability::Capabilities;
@@ -44,7 +45,7 @@ pub enum Protection {
 }
 
 /// The result of the negotiation. It does not change while the instance exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Inspect)]
 #[non_exhaustive]
 pub struct NegotiatedConfig {
     /// The protocol version.
@@ -52,15 +53,20 @@ pub struct NegotiatedConfig {
     /// The number of connections.
     pub connections: u32,
     /// The block size for compression, or `None` without compression.
+    #[inspect(with = "|x| x.map(|size| size.get())")]
     pub compression: Option<BlockSize>,
     /// The protection.
+    #[inspect(debug)]
     pub protection: Protection,
     /// The order of directly placed guest memory, or `None` if it cannot be
     /// placed.
+    #[inspect(with = "|x| x.map(inspect::AsDebug)")]
     pub direct_placement: Option<PlacementOrdering>,
     /// Whether the backend limits the number of messages in flight.
     pub backend_credits: bool,
+    #[inspect(skip)]
     pub(crate) local_control_path: ControlPath,
+    #[inspect(skip)]
     pub(crate) peer_control_path: ControlPath,
 }
 

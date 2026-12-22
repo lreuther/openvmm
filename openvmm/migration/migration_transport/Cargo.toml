@@ -30,6 +30,7 @@ zerocopy = { workspace = true, features = ["alloc"] }
 [dev-dependencies]
 migration_transport_loopback.workspace = true
 
+inspect = { workspace = true, features = ["initiate"] }
 test_with_tracing.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]

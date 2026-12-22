@@ -31,6 +31,7 @@ mod control;
 mod core;
 mod delay;
 mod error;
+mod inspection;
 mod instance;
 mod message;
 mod metrics;

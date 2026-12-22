@@ -8,6 +8,7 @@ use crate::ServiceGuarantee;
 use crate::buffer::BufferClass;
 use crate::error::ChannelOpenError;
 use guestmem::GuestMemory;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_CHANNEL_KEY_LEN;
 use migration_transport_protocol::block::BlockSize;
 use migration_transport_protocol::capability::ProtectionPolicy;
@@ -31,6 +32,12 @@ pub(crate) const MAX_CONTROL_CLASS_MESSAGE: u32 = 16 * KIB;
 /// Identifies an open channel of an instance.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelId(pub u32);
+
+impl Inspect for ChannelId {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.value(self.to_string());
+    }
+}
 
 impl Debug for ChannelId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -238,7 +245,7 @@ impl Default for InstanceLimits {
 ///
 /// The transport checks several times per timeout, so it detects a failure up to
 /// a quarter of the shortest of these values later.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 pub struct FailureDetection {
     /// The time without received data after which the instance probes the peer.
     pub ping_interval: Duration,

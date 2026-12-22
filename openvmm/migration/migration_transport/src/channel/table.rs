@@ -40,6 +40,7 @@ use crate::delay::ChannelTerms;
 use crate::sync::receive::Arrival;
 use crate::wake::WakeList;
 use crate::wake::register;
+use inspect::Inspect;
 use migration_transport_protocol::DESTINATION_CHANNEL_BIT;
 use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::ChannelAgreement;
@@ -132,6 +133,24 @@ impl OpenRequest {
 struct LocalPools {
     receive: Option<BufferPool>,
     responses: Option<BufferPool>,
+}
+
+impl Inspect for ChannelTable {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let opening = self.keys.iter().filter_map(|(key, state)| match state {
+            KeyState::Opening(_) => Some(key.as_str()),
+            KeyState::Open(_) => None,
+        });
+        let pending = self.pending.keys().map(ChannelKey::as_str);
+        req.respond()
+            .field("buffer_memory", self.memory)
+            // The peer has not opened these keys.
+            .field("opening", inspect::iter_by_index(opening))
+            // This node has not opened these keys.
+            .field("opened_by_peer", inspect::iter_by_index(pending))
+            .field("closed", self.closed.as_ref().map(inspect::AsDisplay))
+            .field("abort", &self.abort);
+    }
 }
 
 impl ChannelTable {

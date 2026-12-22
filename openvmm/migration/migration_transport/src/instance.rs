@@ -36,6 +36,7 @@ use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
 use crate::stats::Rates;
 use futures::FutureExt;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
@@ -304,6 +305,12 @@ impl TransportInstance {
         }
         .instrument(span)
         .await
+    }
+}
+
+impl Inspect for TransportInstance {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        self.core.inspect(req);
     }
 }
 

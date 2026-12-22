@@ -104,6 +104,17 @@ pub struct RoundTrips {
     pub longest: Duration,
 }
 
+impl Inspect for RoundTrips {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.respond()
+            .field("count", self.count)
+            .field("last", self.last)
+            .field("median", self.percentile(50.0))
+            .field("percentile_99", self.percentile(99.0))
+            .field("longest", self.longest);
+    }
+}
+
 impl std::fmt::Debug for RoundTrips {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RoundTrips")
@@ -219,6 +230,15 @@ impl Rates {
     }
 }
 
+impl Inspect for Rates {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let (sent, received) = self.get();
+        req.respond()
+            .field("send_rate", sent)
+            .field("receive_rate", received);
+    }
+}
+
 /// Counts what [`ChannelStats`] reports.
 #[derive(Debug, Default, Inspect)]
 pub(crate) struct ChannelCounters {
@@ -232,7 +252,7 @@ pub(crate) struct ChannelCounters {
     pub generation_wait_ns: SharedCounter,
     pub acks_sent: SharedCounter,
     pub acks_received: SharedCounter,
-    #[inspect(skip)]
+    #[inspect(flatten)]
     pub rates: Rates,
 }
 
