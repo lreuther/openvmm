@@ -1,0 +1,16 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "migration_transport_harness"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport.workspace = true
+migration_transport_loopback.workspace = true
+
+futures.workspace = true
+
+[lints]
+workspace = true

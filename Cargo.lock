@@ -5054,12 +5054,14 @@ dependencies = [
  "linkme",
  "mesh",
  "migration_transport_defs",
+ "migration_transport_loopback",
  "migration_transport_protocol",
  "pal_async",
  "parking_lot",
  "smallvec",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "zerocopy",
 ]
@@ -5085,6 +5087,15 @@ dependencies = [
  "migration_transport_protocol",
  "socket2",
  "test_with_tracing",
+]
+
+[[package]]
+name = "migration_transport_harness"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "migration_transport",
+ "migration_transport_loopback",
 ]
 
 [[package]]

@@ -107,6 +107,19 @@ impl LoopbackIo {
     }
 }
 
+/// Runs the current task again after the other tasks that are ready.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if std::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
+}
+
 /// A sequence of pseudo-random delays.
 struct Jitter(u64);
 
@@ -115,16 +128,9 @@ impl Jitter {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        let mut steps = self.0 % 32;
-        poll_fn(|cx| {
-            if steps == 0 {
-                return Poll::Ready(());
-            }
-            steps -= 1;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        for _ in 0..self.0 % 32 {
+            yield_now().await;
+        }
     }
 }
 
@@ -158,6 +164,8 @@ impl Shared {
                 }
             }
             unit.complete();
+            // Let other connections take frames, as if this one was busy.
+            yield_now().await;
         }
     }
 

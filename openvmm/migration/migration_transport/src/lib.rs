@@ -22,15 +22,29 @@
 //! The peer is not trusted. Invalid data from the peer fails the instance and
 //! never causes a panic.
 
+mod acks;
 pub mod backend;
 pub mod buffer;
+mod channel;
 mod config;
+mod control;
+mod core;
 mod error;
+mod instance;
 mod message;
+mod negotiation;
 pub mod registry;
 pub mod send_queue;
+mod signal;
+mod sync;
 mod wake;
 
+pub use channel::ABANDONED;
+pub use channel::Channel;
+pub use channel::ChannelReceiver;
+pub use channel::ChannelSender;
+pub use channel::ReceivedMessage;
+pub use channel::SendTicket;
 pub use config::AckPolicy;
 pub use config::ChannelConfig;
 pub use config::ChannelId;
@@ -50,6 +64,7 @@ pub use error::FatalError;
 pub use error::ProtocolError;
 pub use error::SetupError;
 pub use error::TransportError;
+pub use instance::TransportInstance;
 pub use message::GuestRange;
 pub use message::Message;
 pub use message::Segment;
@@ -65,3 +80,7 @@ pub use migration_transport_protocol::control::ChannelProtection;
 pub use migration_transport_protocol::control::GuestMemoryMode;
 pub use migration_transport_protocol::control::RejectReason;
 pub use migration_transport_protocol::control::TrafficClass;
+pub use negotiation::NegotiatedConfig;
+pub use negotiation::Protection;
+pub use signal::Signal;
+pub use signal::SignalReceiver;

@@ -24,11 +24,18 @@ pub struct GuestRange {
 /// unspecified content; use [`truncate`](Self::truncate) to send less.
 #[derive(Debug)]
 pub struct SendBuffer {
-    buffer: PoolBuffer,
+    pub(crate) buffer: PoolBuffer,
     len: usize,
 }
 
 impl SendBuffer {
+    pub(crate) fn new(buffer: PoolBuffer) -> Self {
+        Self {
+            len: buffer.len(),
+            buffer,
+        }
+    }
+
     /// Shortens the content to `len` bytes. Does nothing if it is not longer.
     pub fn truncate(&mut self, len: usize) {
         self.len = self.len.min(len);

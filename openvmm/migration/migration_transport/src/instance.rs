@@ -1,0 +1,204 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The public interface of an instance.
+
+use crate::Channel;
+use crate::ChannelConfig;
+use crate::ChannelKey;
+use crate::ChannelOpenError;
+use crate::CompressionPolicy;
+use crate::FatalError;
+use crate::InstanceConfig;
+use crate::NegotiatedConfig;
+use crate::ProtectionPolicy;
+use crate::SetupError;
+use crate::SignalReceiver;
+use crate::Threading;
+use crate::TransportError;
+use crate::backend::Backend;
+use crate::backend::BackendContext;
+use crate::backend::BackendDescription;
+use crate::backend::IoLimits;
+use crate::channel::table;
+use crate::control::RESERVED_BUFFERS;
+use crate::core::Core;
+use crate::core::Sink;
+use crate::negotiation::COALESCING_LIMIT;
+use futures::FutureExt;
+use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
+use migration_transport_protocol::control::ControlMessage;
+use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
+use pal_async::DefaultPool;
+use pal_async::timer::PolledTimer;
+use std::sync::Arc;
+
+/// An instance of the transport, i.e. the connection between the two nodes for
+/// one migration attempt.
+///
+/// Dropping it without a call of [`shutdown`](Self::shutdown) fails the
+/// instance on both nodes.
+pub struct TransportInstance {
+    core: Arc<Core>,
+}
+
+fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(), SetupError> {
+    let limits = &config.limits;
+    let checks = [
+        (
+            (1..=MAX_INSTANCE_ID_LEN).contains(&config.instance_id.len()),
+            "an instance ID has 1 to 128 bytes",
+        ),
+        (
+            (1..=limits.max_connections).contains(&backend.connections),
+            "the backend has too many connections",
+        ),
+        (
+            limits.max_message_size != 0 && limits.max_message_size <= backend.max_frame_payload,
+            "the backend does not support the maximum message size",
+        ),
+        (
+            limits.control_buffers != 0 && limits.max_control_calls != 0,
+            "control buffers and control calls are required",
+        ),
+        (limits.io_chunk != 0, "the I/O size must not be zero"),
+        (
+            config.codec_threads != 0 || config.compression == CompressionPolicy::Off,
+            "compression needs a codec thread",
+        ),
+    ];
+    for (is_valid, message) in checks {
+        if !is_valid {
+            return Err(SetupError::InvalidConfig(message));
+        }
+    }
+    if config.protection == ProtectionPolicy::Software {
+        return Err(SetupError::SoftwareEncryptionUnavailable);
+    }
+    Ok(())
+}
+
+impl TransportInstance {
+    /// Starts a backend and negotiates with the peer.
+    ///
+    /// Both nodes must call this function. The backend comes from the
+    /// [`BackendRegistry`](crate::registry::BackendRegistry).
+    pub async fn establish(
+        backend: Box<dyn Backend>,
+        config: InstanceConfig,
+    ) -> Result<Self, SetupError> {
+        validate(&config, backend.description())?;
+        let driver = match &config.threading {
+            Threading::OnDriver(driver) => driver.clone(),
+            Threading::Dedicated => {
+                // The thread ends when the instance is gone.
+                let (_thread, driver) = DefaultPool::spawn_on_thread("migration-conn-0");
+                Arc::new(driver)
+            }
+        };
+        let limits = &config.limits;
+        let io_limits = IoLimits {
+            io_chunk: limits.io_chunk,
+            coalescing_limit: COALESCING_LIMIT,
+            // The number of control frames that can be ahead of another one.
+            control_burst: limits.control_buffers + RESERVED_BUFFERS + limits.max_control_calls + 2,
+            progress_timeout: config.timeouts.progress,
+        };
+        let core = Core::new(config, backend.description(), driver.clone())
+            .map_err(SetupError::Backend)?;
+        // Ends the instance if the caller drops this future.
+        let instance = Self { core };
+        let config = &instance.core.config;
+        let io = backend
+            .start(BackendContext {
+                sink: Arc::new(Sink(Arc::downgrade(&instance.core))),
+                control_driver: driver,
+                threading: config.threading.clone(),
+                guest_memory: config.guest_memory.clone(),
+                buffer_reservations: config.buffer_reservations.clone(),
+                limits: io_limits,
+            })
+            .await
+            .map_err(SetupError::Backend)?;
+        instance.core.start(io).map_err(SetupError::Backend)?;
+        instance.core.wait_active().await?;
+        tracing::info!(
+            instance_id = config.instance_id,
+            role = ?config.role,
+            negotiated = ?instance.negotiated(),
+            "migration transport is active"
+        );
+        Ok(instance)
+    }
+
+    /// Returns the negotiated configuration.
+    pub fn negotiated(&self) -> &NegotiatedConfig {
+        self.core.negotiated()
+    }
+
+    /// Returns a receiver for the signals of the instance.
+    pub fn signals(&self) -> SignalReceiver {
+        SignalReceiver(self.core.signals.clone())
+    }
+
+    /// Sends a signal to the peer. It does not wait for data.
+    ///
+    /// Fails with [`TransportError::ResourceExhausted`] if too many control
+    /// frames are queued. The peer drops signals that it does not receive fast
+    /// enough.
+    pub fn send_signal(&self, code: u32, payload: &[u8]) -> Result<(), TransportError> {
+        if payload.len() > MAX_SIGNAL_PAYLOAD {
+            return Err(TransportError::MessageTooLarge {
+                size: payload.len() as u64,
+                limit: MAX_SIGNAL_PAYLOAD as u64,
+            });
+        }
+        self.core.check_active()?;
+        let permit = self
+            .core
+            .control
+            .try_admit()
+            .ok_or(TransportError::ResourceExhausted("queued control frames"))?;
+        self.core
+            .control
+            .send_call(permit, &ControlMessage::Signal { code, payload });
+        Ok(())
+    }
+
+    /// Opens a channel.
+    ///
+    /// Completes when the peer has opened a channel with the same key. If the
+    /// future is dropped, the open is withdrawn.
+    pub async fn open_channel(
+        &self,
+        key: &ChannelKey,
+        config: ChannelConfig,
+    ) -> Result<Channel, ChannelOpenError> {
+        table::open(&self.core, key, config).await
+    }
+
+    /// Ends the instance gracefully.
+    ///
+    /// Closes the sending direction of all channels, and waits until the peer
+    /// has closed the other direction. Completes when the peer has ended the
+    /// instance, too. An instance also ends when the peer calls this function.
+    pub async fn shutdown(self) -> Result<(), TransportError> {
+        table::finish_all(&self.core).await;
+        self.core.begin_close();
+        let timeout = self.core.config.timeouts.shutdown;
+        let mut timer = PolledTimer::new(&*self.core.driver);
+        futures::select_biased! {
+            result = self.core.wait_closed().fuse() => return result,
+            _ = timer.sleep(timeout).fuse() => {}
+        }
+        self.core.fail(FatalError::ShutdownTimeout(timeout));
+        self.core.wait_closed().await
+    }
+}
+
+impl Drop for TransportInstance {
+    fn drop(&mut self) {
+        // Has no effect after a shutdown.
+        self.core.fail(FatalError::Dropped);
+    }
+}

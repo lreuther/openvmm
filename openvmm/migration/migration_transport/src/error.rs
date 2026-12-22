@@ -215,6 +215,15 @@ pub enum ChannelViolation {
     InvalidCount(u64),
 }
 
+impl ChannelViolation {
+    pub(crate) fn on(self, channel: ChannelId) -> ProtocolError {
+        ProtocolError::Channel {
+            channel,
+            violation: self,
+        }
+    }
+}
+
 /// An error during the setup of an instance.
 #[derive(Debug, Error)]
 #[non_exhaustive]
