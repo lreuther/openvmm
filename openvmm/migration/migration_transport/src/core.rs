@@ -32,6 +32,7 @@ use crate::channel::ChannelShared;
 use crate::channel::abort;
 use crate::channel::table;
 use crate::channel::table::ChannelTable;
+use crate::codec::Codec;
 use crate::control::Content;
 use crate::control::ControlPools;
 use crate::control::ControlQueue;
@@ -90,6 +91,8 @@ pub(crate) struct Core {
     pub monitor: MonitorSettings,
     pub probes: Probes,
     pub connection_rates: Vec<Rates>,
+    /// Set if the nodes negotiated compression.
+    pub codec: OnceLock<Arc<Codec>>,
     io: OnceLock<Arc<dyn BackendIo>>,
     offer: Vec<OfferedCapability>,
     /// Buffers into which a stream backend reads control frames.
@@ -167,6 +170,7 @@ impl Core {
             monitor: MonitorSettings::new(config.timeouts.failure_detection),
             probes: Probes::default(),
             connection_rates: (0..backend.connections).map(|_| Rates::default()).collect(),
+            codec: OnceLock::new(),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
             control_receive,
@@ -275,12 +279,19 @@ impl Core {
 
     /// Returns an error unless operations can start.
     pub fn check_active(&self) -> Result<(), TransportError> {
-        let state = self.state.lock();
-        match (&state.error, state.phase) {
-            (Some(error), _) => Err(TransportError::Failed(error.clone())),
-            (None, Phase::Active) => Ok(()),
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        match self.state.lock().phase {
+            Phase::Active => Ok(()),
             _ => Err(TransportError::ChannelClosed),
         }
+    }
+
+    /// Returns the error that ended the instance.
+    pub fn failure(&self) -> Option<TransportError> {
+        let state = self.state.lock();
+        state.error.clone().map(TransportError::Failed)
     }
 
     /// Ends the instance with an error. Only the first error counts.
@@ -312,6 +323,10 @@ impl Core {
         });
         self.control.close();
         table::fail(self, &TransportError::Failed(error));
+        // Operations that wait for the codec find the error in their channel.
+        if let Some(codec) = self.codec.get() {
+            codec.close();
+        }
     }
 
     /// Ends the setup with an error. The peer still gets the frames that it
@@ -485,6 +500,10 @@ impl Core {
             Ok(config) => {
                 // Later frames can depend on the result, so it is ready before
                 // the reader continues.
+                if let Some(block_size) = config.compression {
+                    let codec = Codec::new(&self.config, block_size, config.connections);
+                    let _ = self.codec.set(Arc::new(codec));
+                }
                 let _ = self.negotiated.set(config);
                 self.update(|state| state.phase = Phase::Active);
             }
@@ -518,11 +537,24 @@ impl Core {
             }
             FrameKind::Message | FrameKind::Terminal => {
                 let (id, channel) = self.channel_of(header)?;
-                match kind {
+                let target = match kind {
                     FrameKind::Terminal => channel.terminal_target(header),
                     _ => channel.message_target(header),
                 }
-                .map_err(|violation| violation.on(id))
+                .map_err(|violation| violation.on(id))?;
+                match (target, self.codec.get()) {
+                    (InboundTarget::Buffer(buffer), Some(codec)) if header.flags().compressed() => {
+                        let memory = self.io().memory();
+                        match codec.staging_target(memory, connection, header, buffer) {
+                            Ok(target) => Ok(InboundTarget::Staged(target)),
+                            Err(error) => {
+                                self.fail(error.into());
+                                Ok(InboundTarget::Discard)
+                            }
+                        }
+                    }
+                    (target, _) => Ok(target),
+                }
             }
         }
     }
@@ -542,17 +574,24 @@ impl Core {
             header, payload, ..
         } = frame;
         match header.frame_type.kind() {
-            Some(FrameKind::Message) => {
-                let (id, channel) = self.channel_of(&header)?;
-                channel
-                    .on_message(&header, payload)
-                    .map_err(|violation| violation.on(id))
-            }
-            Some(FrameKind::Terminal) => {
-                let (id, channel) = self.channel_of(&header)?;
-                channel
-                    .on_terminal(&header, payload)
-                    .map_err(|violation| violation.on(id))
+            Some(FrameKind::Message | FrameKind::Terminal) => {
+                let (_, channel) = self.channel_of(&header)?;
+                match payload {
+                    InboundPayload::Staged(payload) => {
+                        let core = self.clone();
+                        let codec = self.codec.get().ok_or(ProtocolError::Decompression)?;
+                        codec.decompress(payload, move |result| {
+                            let payload = result.map(InboundPayload::Buffer);
+                            if let Err(error) =
+                                payload.and_then(|payload| channel.on_frame(&header, payload))
+                            {
+                                core.fail(error.into());
+                            }
+                        });
+                        Ok(())
+                    }
+                    payload => channel.on_frame(&header, payload),
+                }
             }
             _ => {
                 let InboundPayload::Buffer(buffer) = &payload else {
@@ -629,6 +668,11 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) 
     });
     let stop = core.wait(|state| state.stop).await;
     monitor.cancel().await;
+    // All channels are gone, or their operations failed.
+    if let Some(codec) = core.codec.get() {
+        codec.close();
+        codec.stopped().await;
+    }
     // From now on, a backend with registered memory takes buffers back without
     // using its connections.
     pools.disable_release_hooks();

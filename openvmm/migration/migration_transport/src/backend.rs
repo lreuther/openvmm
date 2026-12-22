@@ -32,6 +32,8 @@ use crate::buffer::BufferClass;
 use crate::buffer::BufferMemory;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
+pub use crate::codec::StagedPayload;
+pub use crate::codec::StagingTarget;
 use crate::threads;
 use async_trait::async_trait;
 use guestmem::GuestMemory;
@@ -476,6 +478,8 @@ pub enum InboundTarget {
     Buffer(PoolBuffer),
     /// The backend skips the payload.
     Discard,
+    /// The memory for a compressed payload.
+    Staged(StagingTarget),
 }
 
 /// The payload of a received frame.
@@ -486,6 +490,8 @@ pub enum InboundPayload {
     Buffer(PoolBuffer),
     /// The payload was skipped.
     Discarded,
+    /// A compressed payload.
+    Staged(StagedPayload),
 }
 
 /// A received frame.

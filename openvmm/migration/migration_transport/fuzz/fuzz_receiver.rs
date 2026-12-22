@@ -16,6 +16,8 @@ use migration_transport::Channel;
 use migration_transport::ChannelConfig;
 use migration_transport::ChannelKey;
 use migration_transport::ChannelSender;
+use migration_transport::CompressionOverride;
+use migration_transport::CompressionPolicy;
 use migration_transport::ConnectionPolicy;
 use migration_transport::InstanceConfig;
 use migration_transport::Message;
@@ -29,6 +31,9 @@ use migration_transport_loopback::LoopbackBackend;
 use migration_transport_loopback::LoopbackConfig;
 use migration_transport_loopback::RawPeer;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
+use migration_transport_protocol::block::BlockEntry;
+use migration_transport_protocol::block::BlockSize;
+use migration_transport_protocol::block::CompressionHeader;
 use migration_transport_protocol::capability::Capability;
 use migration_transport_protocol::capability::ControlPath;
 use migration_transport_protocol::capability::OfferedCapability;
@@ -45,6 +50,7 @@ use migration_transport_protocol::control::ReceiveParameters;
 use migration_transport_protocol::control::RejectReason;
 use migration_transport_protocol::control::TrafficClass;
 use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::header::FrameFlags;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::FrameType;
 use pal_async::DefaultDriver;
@@ -66,6 +72,8 @@ const BUFFER_SIZE: u32 = 64;
 struct Input<'a> {
     /// Sends arbitrary bytes instead of a valid start of the protocol.
     skip_setup: bool,
+    /// Both nodes offer compression.
+    compression: bool,
     actions: Vec<Action<'a>>,
 }
 
@@ -94,6 +102,16 @@ enum Action<'a> {
         header: [u8; 64],
         extensions: &'a [u8],
         payload: &'a [u8],
+    },
+    /// A frame with one compressed block.
+    Compressed {
+        connection: bool,
+        id: Id,
+        is_request: bool,
+        sequence: Small,
+        len: Small,
+        kind: Small,
+        encoded: &'a [u8],
     },
     /// A control frame with the right sequence number.
     Control {
@@ -238,12 +256,15 @@ impl Peer {
         }
     }
 
-    fn setup(&mut self) {
+    fn setup(&mut self, compression: bool) {
         self.send(&ControlMessage::Hello {
             min_version: 1,
             max_version: 1,
             role: migration_transport_protocol::Role::Destination,
             instance_id: "fuzz",
+        });
+        let compression = compression.then_some(Capability::CompressionLz4 {
+            block_size: BlockSize::MIN,
         });
         let capabilities = [
             Capability::Generations,
@@ -260,11 +281,15 @@ impl Peer {
                 coalescing_limit: 0,
                 connection_policy: ConnectionPolicy::Shared,
             }),
-        ]
-        .map(|capability| OfferedCapability {
-            capability,
-            required: true,
-        });
+        ];
+        let capabilities: Vec<_> = compression
+            .into_iter()
+            .chain(capabilities)
+            .map(|capability| OfferedCapability {
+                capability,
+                required: true,
+            })
+            .collect();
         let mut payload = [0; MAX_CONTROL_PAYLOAD];
         let len = encode_capabilities(&capabilities, &mut payload).unwrap();
         self.send_control(FrameType::CAPABILITIES, &payload[..len]);
@@ -410,6 +435,40 @@ impl Peer {
                 self.raw
                     .send(connection, &header, &ExtensionBytes::new(), &payload);
             }
+            Action::Compressed {
+                connection,
+                id,
+                is_request,
+                sequence,
+                len,
+                kind,
+                encoded,
+            } => {
+                let len = u32::from(len.0) * 16;
+                let head = CompressionHeader::new(len, BlockSize::MIN);
+                let entry = BlockEntry {
+                    kind: kind.0,
+                    reserved: [0; 3],
+                    encoded_len: (encoded.len() as u32).into(),
+                };
+                let payload = [head.as_bytes(), entry.as_bytes(), encoded].concat();
+                let header = FrameHeader {
+                    frame_type: if *is_request {
+                        FrameType::REQUEST
+                    } else {
+                        FrameType::DATA
+                    },
+                    flags: FrameFlags::new().with_compressed(true).into_bits().into(),
+                    channel_id: id.get().into(),
+                    payload_len: (payload.len() as u32).into(),
+                    content_len: len.into(),
+                    sequence: u64::from(sequence.0).into(),
+                    ..FrameHeader::new_zeroed()
+                };
+                let connection = (*connection).into();
+                self.raw
+                    .send(connection, &header, &ExtensionBytes::new(), &payload);
+            }
             Action::User(_) => unreachable!(),
         }
     }
@@ -475,7 +534,8 @@ fn act(
             driver.spawn("send", async move {
                 let content = vec![2; usize::from(len.0) * 16];
                 let message = Message::new().copy(&content);
-                if let Ok(ticket) = sender.send(message, &SendOptions::default()).await {
+                let options = SendOptions::default().with_compression(CompressionOverride::On);
+                if let Ok(ticket) = sender.send(message, &options).await {
                     let _ = ticket.completed().await;
                 }
             })
@@ -555,6 +615,13 @@ async fn run_case(driver: DefaultDriver, input: Input<'_>) {
     config.limits.max_pending_opens = 3;
     config.limits.max_message_size = 96;
     config.limits.memory_budget = 1024 * 1024;
+    if input.compression {
+        config.limits.codec_pool_bytes = 64 * 1024;
+        config.compression = CompressionPolicy::Lz4 {
+            block_size: BlockSize::MIN,
+            required: true,
+        };
+    }
 
     let mut actions = input.actions.iter();
     if input.skip_setup {
@@ -566,7 +633,7 @@ async fn run_case(driver: DefaultDriver, input: Input<'_>) {
         // The negotiation does not end otherwise.
         peer.raw.close();
     } else {
-        peer.setup();
+        peer.setup(input.compression);
     }
     let Ok(instance) = TransportInstance::establish(Box::new(backend), config).await else {
         return;

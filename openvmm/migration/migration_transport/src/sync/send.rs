@@ -654,6 +654,16 @@ impl<B> SendState<B> {
         Poll::Pending
     }
 
+    /// Waits until no more messages are accepted.
+    pub fn poll_closed(&mut self, waker: &Waker) -> Poll<TransportError> {
+        if let Some(error) = &self.closed {
+            return Poll::Ready(error.clone());
+        }
+        // These wakers are also called when the direction closes.
+        register(&mut self.request_waiters, waker);
+        Poll::Pending
+    }
+
     /// Returns whether no barrier can wait for this channel any more.
     pub fn is_finished(&self) -> bool {
         self.ended == Some(u64::MAX) && self.incomplete.is_empty() && self.failure.is_none()

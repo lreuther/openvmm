@@ -236,6 +236,18 @@ impl Shared {
                 InboundPayload::Buffer(buffer)
             }
             InboundTarget::Discard => InboundPayload::Discarded,
+            InboundTarget::Staged(mut target) => {
+                let prefix = target.prefix();
+                let (head, mut rest) = payload.split_at(prefix.len());
+                prefix.copy_from_slice(head);
+                let mut staged = target.acquire().await?;
+                for buffer in staged.buffers() {
+                    let (content, tail) = rest.split_at(buffer.len());
+                    buffer.copy_from_slice(content);
+                    rest = tail;
+                }
+                InboundPayload::Staged(staged)
+            }
             _ => return Err(BackendError::Unsupported("inbound target")),
         };
         self.sink.inbound(

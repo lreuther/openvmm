@@ -26,7 +26,8 @@ impl Inspect for Core {
             .field("control_delay_bounds", table::delay_bounds(self))
             .field("backend", &**self.io())
             .field("rates", inspect::iter_by_index(&self.connection_rates))
-            .field("queued_control_frames", self.control.len());
+            .field("queued_control_frames", self.control.len())
+            .field("codec", self.codec.get());
         if config.latency_probes.is_some() {
             resp.field("control_round_trips", self.probes.round_trips())
                 .counter("control_delay_exceeded", self.probes.exceeded());

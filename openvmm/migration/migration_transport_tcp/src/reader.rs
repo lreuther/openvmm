@@ -12,13 +12,18 @@ use migration_transport::buffer::AlignedBuffer;
 use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FRAME_HEADER_SIZE;
 use migration_transport_protocol::header::FrameHeader;
+use smallvec::SmallVec;
 use std::future::poll_fn;
+use std::io::IoSliceMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use zerocopy::FromBytes;
 
 /// The number of bytes that the reader holds unparsed.
 pub(crate) const READ_AHEAD: usize = 64 * 1024;
+
+/// The maximum number of buffers per system call. All platforms accept more.
+const MAX_SLICES: usize = 256;
 
 /// Payloads up to this size are always copied out of the read-ahead buffer.
 const SMALL_PAYLOAD: usize = 4096;
@@ -77,18 +82,50 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 
     /// Reads a payload into `target`.
     pub async fn read_payload(&mut self, target: &mut [u8]) -> Result<(), BackendError> {
-        if target.len() <= SMALL_PAYLOAD {
-            self.require(target.len()).await?;
+        self.read_payload_parts(&mut [target]).await
+    }
+
+    /// Reads a payload into several buffers. Their content is not defined
+    /// afterwards.
+    pub async fn read_payload_parts(
+        &mut self,
+        targets: &mut [&mut [u8]],
+    ) -> Result<(), BackendError> {
+        let len: usize = targets.iter().map(|target| target.len()).sum();
+        if len <= SMALL_PAYLOAD {
+            self.require(len).await?;
         }
-        let buffered = target.len().min(self.end - self.start);
-        let (copied, mut rest) = target.split_at_mut(buffered);
-        copied.copy_from_slice(self.take(buffered));
-        while !rest.is_empty() {
-            let len = rest.len().min(self.pace.limit());
-            let n = self.read_stream(&mut rest[..len]).await?;
-            rest = &mut rest[n..];
+        for target in &mut *targets {
+            let buffered = target.len().min(self.end - self.start);
+            let (copied, rest) = std::mem::take(target).split_at_mut(buffered);
+            copied.copy_from_slice(self.take(buffered));
+            *target = rest;
         }
-        Ok(())
+        let mut first = 0;
+        loop {
+            // Skip the buffers that are full.
+            first += targets[first..].iter().take_while(|t| t.is_empty()).count();
+            if first == targets.len() {
+                return Ok(());
+            }
+            let mut left = self.pace.limit();
+            let mut slices: SmallVec<[IoSliceMut<'_>; 16]> = targets[first..]
+                .iter_mut()
+                .take(MAX_SLICES)
+                .map_while(|target| {
+                    let len = target.len().min(left);
+                    left -= len;
+                    (len != 0).then(|| IoSliceMut::new(&mut target[..len]))
+                })
+                .collect();
+            let mut n = self.read_stream(&mut slices).await?;
+            drop(slices);
+            for target in &mut targets[first..] {
+                let len = target.len().min(n);
+                *target = &mut std::mem::take(target)[len..];
+                n -= len;
+            }
+        }
     }
 
     /// Skips a payload.
@@ -133,6 +170,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             }
             let limit = self.pace.limit().min(READ_AHEAD - self.end);
             let target = &mut self.buffer.as_mut_bytes()[self.end..][..limit];
+            let target = &mut [IoSliceMut::new(target)];
             let result =
                 read_some(&mut self.stream, target, &self.counters, self.connection).await?;
             match result {
@@ -147,8 +185,8 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Ok(true)
     }
 
-    async fn read_stream(&mut self, target: &mut [u8]) -> Result<usize, BackendError> {
-        let (n, blocked) = read_some(&mut self.stream, target, &self.counters, self.connection)
+    async fn read_stream(&mut self, targets: &mut [IoSliceMut<'_>]) -> Result<usize, BackendError> {
+        let (n, blocked) = read_some(&mut self.stream, targets, &self.counters, self.connection)
             .await?
             .ok_or_else(|| self.closed())?;
         self.pace.transferred(n, blocked).await;
@@ -164,13 +202,13 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
 /// had to wait, or `None` at the end of the stream.
 async fn read_some(
     stream: &mut (impl AsyncRead + Unpin),
-    target: &mut [u8],
+    targets: &mut [IoSliceMut<'_>],
     counters: &ConnectionCounters,
     connection: u32,
 ) -> Result<Option<(usize, bool)>, BackendError> {
     let mut blocked = false;
     let n = poll_fn(|cx| {
-        let result = Pin::new(&mut *stream).poll_read(cx, target);
+        let result = Pin::new(&mut *stream).poll_read_vectored(cx, targets);
         blocked |= result.is_pending();
         result
     })

@@ -12,16 +12,20 @@
 use arbitrary::Arbitrary;
 use futures::FutureExt;
 use migration_transport::AbortReason;
+use migration_transport::BlockSize;
 use migration_transport::Channel;
 use migration_transport::ChannelConfig;
 use migration_transport::ChannelKey;
 use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
+use migration_transport::CompressionOverride;
+use migration_transport::CompressionPolicy;
 use migration_transport::InstanceConfig;
 use migration_transport::Message;
 use migration_transport::ReceiveConfig;
 use migration_transport::ReceivedMessage;
 use migration_transport::Role;
+use migration_transport::SendConfig;
 use migration_transport::SendOptions;
 use migration_transport::Threading;
 use migration_transport::TransportError;
@@ -55,6 +59,7 @@ struct Input {
     #[arbitrary(with = |u: &mut arbitrary::Unstructured<'_>| u.int_in_range(1..=3))]
     connections: u32,
     jitter: Option<u8>,
+    compression: bool,
     windows: [Window; LINKS],
     /// The dependencies between the channels of each node.
     dependencies: Vec<(LinkId, Vec<LinkId>)>,
@@ -353,6 +358,15 @@ async fn run_case(driver: DefaultDriver, input: Input) {
     let config = |role| {
         let mut config = InstanceConfig::new(role, "fuzz");
         config.threading = Threading::OnDriver(Arc::new(driver.clone()));
+        if input.compression {
+            // One message at a time can have memory.
+            config.limits.max_message_size = BlockSize::MIN.get();
+            config.limits.codec_pool_bytes = 40 * 1024;
+            config.compression = CompressionPolicy::Lz4 {
+                block_size: BlockSize::MIN,
+                required: true,
+            };
+        }
         config
     };
     let (a, b) = futures::try_join!(
@@ -374,6 +388,10 @@ async fn run_case(driver: DefaultDriver, input: Input) {
             receive.ack.max_delay = Duration::ZERO;
             ChannelConfig {
                 receive,
+                send: SendConfig {
+                    compression: CompressionOverride::On,
+                    ..SendConfig::buffers(8)
+                },
                 ..Default::default()
             }
         };

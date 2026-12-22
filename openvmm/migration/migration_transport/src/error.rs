@@ -150,6 +150,9 @@ pub enum ProtocolError {
     /// A compressed payload is invalid.
     #[error("invalid compressed payload")]
     Block(#[from] BlockError),
+    /// A compressed block cannot be decoded.
+    #[error("invalid compressed block")]
+    Decompression,
     /// A frame type is not allowed in the current state of the instance.
     #[error("unexpected frame of type {0:?}")]
     UnexpectedFrame(FrameType),

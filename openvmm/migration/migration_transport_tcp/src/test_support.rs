@@ -9,6 +9,7 @@ use futures::AsyncRead;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::FrameType;
 use std::io;
+use std::io::IoSliceMut;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -90,11 +91,26 @@ impl AsyncRead for Script {
         cx: &mut Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
+        self.poll_read_vectored(cx, &mut [IoSliceMut::new(buf)])
+    }
+
+    fn poll_read_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffers: &mut [IoSliceMut<'_>],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let rest = this.data.len() - this.position;
         std::task::ready!(this.poll_ready(cx));
-        let n = this.next_size(buf.len()).min(rest);
-        buf[..n].copy_from_slice(&this.data[this.position..][..n]);
+        let n = this
+            .next_size(buffers.iter().map(|buffer| buffer.len()).sum())
+            .min(rest);
+        let mut content = &this.data[this.position..][..n];
+        for buffer in buffers {
+            let (now, later) = content.split_at(buffer.len().min(content.len()));
+            buffer[..now.len()].copy_from_slice(now);
+            content = later;
+        }
         this.position += n;
         Poll::Ready(Ok(n))
     }

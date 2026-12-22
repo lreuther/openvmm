@@ -5,6 +5,8 @@
 
 use super::ChannelShared;
 use super::SendClose;
+use super::frames::Admitted;
+use super::frames::Payload;
 use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelStats;
@@ -20,12 +22,14 @@ use crate::sync::send::Cutoff;
 use crate::sync::send::Outcome;
 use crate::sync::send::Target;
 use crate::wake::WakeList;
+use futures::future::Either;
 use inspect_counters::SharedCounter;
 use migration_transport_protocol::control::CloseMode;
 use pal_async::timer::Instant;
 use std::fmt;
 use std::fmt::Debug;
 use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -159,11 +163,12 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let commit = channel.admit(&mut None).await?;
-        channel.send_message(commit, false, payload, options);
+        let admitted = channel.admit(&mut None, &payload, options).await?;
+        let sequence = admitted.0.sequence;
+        channel.send_message(admitted, false, payload, options);
         Ok(SendTicket {
             channel: channel.clone(),
-            sequence: commit.sequence,
+            sequence,
         })
     }
 
@@ -199,9 +204,11 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let commit = channel.admit(&mut response.buffer).await?;
-        channel.send_message(commit, true, payload, options);
-        let sequence = commit.sequence;
+        let admitted = channel
+            .admit(&mut response.buffer, &payload, options)
+            .await?;
+        let sequence = admitted.0.sequence;
+        channel.send_message(admitted, true, payload, options);
 
         let request = PendingRequest { channel, sequence };
         let outcome =
@@ -242,11 +249,26 @@ impl ChannelSender {
 impl ChannelShared {
     /// Waits until a message can be sent, and assigns its place in the sequence
     /// of the channel. Takes `response` if it returns a value.
-    async fn admit(&self, response: &mut Option<PoolBuffer>) -> Result<Commit, TransportError> {
+    async fn admit(
+        &self,
+        response: &mut Option<PoolBuffer>,
+        payload: &Payload,
+        options: &SendOptions,
+    ) -> Result<Admitted, TransportError> {
         loop {
             let credit = Admission::new(self).await?;
+            // All channels share the slots, so they are taken last. A connection
+            // that makes no progress can hold them for a long time.
+            let slots = {
+                let slots = pin!(self.acquire_slots(payload, options));
+                let closed = poll_fn(|cx| self.state.lock().send.poll_closed(cx.waker()));
+                match futures::future::select(slots, closed).await {
+                    Either::Left((slots, _)) => slots?,
+                    Either::Right((error, _)) => return Err(error),
+                }
+            };
             if let Some(commit) = credit.commit(response)? {
-                return Ok(commit);
+                return Ok((commit, slots));
             }
         }
     }
@@ -469,7 +491,7 @@ impl ReceivedMessage {
     pub async fn respond(
         mut self,
         message: Message<'_>,
-        _options: &SendOptions,
+        options: &SendOptions,
     ) -> Result<(), TransportError> {
         if self.kind != MessageKind::Request {
             return Err(TransportError::InvalidArgument(
@@ -480,11 +502,12 @@ impl ReceivedMessage {
         let payload = channel
             .prepare(message, channel.peer().terminal_pool.as_ref())
             .await?;
+        let slots = channel.acquire_slots(&payload, options).await?;
         if channel.state.lock().is_silent() {
             return Err(channel.send_error());
         }
         if self.buffer.take().is_some() {
-            channel.send_response(self.sequence, payload);
+            channel.send_response(self.sequence, payload, slots);
         }
         channel.check_unbound();
         Ok(())

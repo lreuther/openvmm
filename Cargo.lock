@@ -2879,6 +2879,7 @@ dependencies = [
  "arbitrary",
  "futures",
  "libfuzzer-sys",
+ "lz4_flex",
  "migration_transport",
  "migration_transport_loopback",
  "migration_transport_protocol",
@@ -4732,6 +4733,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "make_imc_hive"
 version = "0.0.0"
 dependencies = [
@@ -5070,6 +5077,7 @@ dependencies = [
  "inspect_counters",
  "linkme",
  "loom",
+ "lz4_flex",
  "mesh",
  "migration_transport_defs",
  "migration_transport_loopback",

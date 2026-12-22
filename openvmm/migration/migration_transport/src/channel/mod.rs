@@ -260,11 +260,10 @@ impl ChannelShared {
     /// Returns the error of the sending direction, for an operation that failed
     /// because the direction ended.
     fn send_error(&self) -> TransportError {
-        self.state
-            .lock()
-            .send
-            .closed()
-            .cloned()
+        let error = self.state.lock().send.closed().cloned();
+        // The channel can learn of a failure later than the caller.
+        error
+            .or_else(|| self.core.failure())
             .unwrap_or(TransportError::ChannelClosed)
     }
 

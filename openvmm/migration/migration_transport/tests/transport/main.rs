@@ -7,6 +7,7 @@
 
 mod abort;
 mod channel;
+mod compression;
 mod delay;
 mod failure;
 mod generations;

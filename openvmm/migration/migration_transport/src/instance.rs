@@ -30,6 +30,7 @@ use crate::backend::IoLimits;
 use crate::channel::abort;
 use crate::channel::generation;
 use crate::channel::table;
+use crate::codec;
 use crate::control::MAX_FRAMES_AHEAD;
 use crate::core::Core;
 use crate::core::Sink;
@@ -91,6 +92,9 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
         .failure_detection
         .validate()
         .map_err(SetupError::InvalidConfig)?;
+    if let CompressionPolicy::Lz4 { block_size, .. } = config.compression {
+        codec::validate(config, block_size).map_err(SetupError::InvalidConfig)?;
+    }
     for (is_valid, message) in checks {
         if !is_valid {
             return Err(SetupError::InvalidConfig(message));
@@ -180,6 +184,7 @@ impl TransportInstance {
             control_delay_bounds: table::delay_bounds(core),
             control_round_trips: core.probes.round_trips(),
             control_delay_exceeded: core.probes.exceeded(),
+            compression: core.codec.get().map(|codec| codec.stats()),
         }
     }
 
