@@ -82,6 +82,8 @@ pub(crate) struct ReceiveState<B> {
     arriving: u64,
     /// The number of frames that were received.
     received: u64,
+    /// The highest sequence number of a frame that was received.
+    highest: u64,
     /// Messages to deliver, in the order of their arrival. Not used for
     /// in-order delivery.
     ready: VecDeque<Arrival<B>>,
@@ -118,6 +120,7 @@ impl<B> ReceiveState<B> {
             slots,
             arriving: 0,
             received: 0,
+            highest: 0,
             ready: VecDeque::new(),
             next_in_order: 1,
             unsettled: None,
@@ -183,6 +186,18 @@ impl<B> ReceiveState<B> {
         Ok(())
     }
 
+    /// Returns the first message that was not received although a later one was.
+    pub fn gap(&self) -> Option<u64> {
+        if self.received == self.highest {
+            return None;
+        }
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| matches!(slot.status, SlotStatus::Free | SlotStatus::Reserved))?;
+        Some(self.processed_through + 1 + index as u64)
+    }
+
     /// Returns whether the payload of new messages is discarded.
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
@@ -195,6 +210,7 @@ impl<B> ReceiveState<B> {
         slot.status = SlotStatus::Arrived;
         self.arriving -= 1;
         self.received += 1;
+        self.highest = self.highest.max(sequence);
         self.credit_exhausted |= credit_exhausted;
     }
 

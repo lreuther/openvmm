@@ -929,6 +929,37 @@ pub(crate) fn fail(core: &Core, error: &TransportError) {
     }
 }
 
+/// Returns the first missing message of each channel that has received later
+/// ones.
+pub(crate) fn gaps(core: &Core) -> Vec<(ChannelId, u64)> {
+    let channels = core.table.lock().channels();
+    channels
+        .iter()
+        .filter_map(|channel| {
+            let state = channel.state.lock();
+            // The abort has its own timeout.
+            let sequence = state.receive.gap().filter(|_| state.abort.is_none())?;
+            Some((channel.id, sequence))
+        })
+        .collect()
+}
+
+/// Stops calls of the backend when buffers are returned.
+pub(crate) fn disable_release_hooks(core: &Core) {
+    for channel in core.table.lock().channels() {
+        let peer = channel.peer.get();
+        [
+            channel.receive_pool.as_ref(),
+            channel.response_pool.as_ref(),
+            peer.and_then(|peer| peer.send_pool.as_ref()),
+            peer.and_then(|peer| peer.terminal_pool.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .for_each(BufferPool::disable_release_hook);
+    }
+}
+
 /// Releases all channels after the backend is shut down.
 pub(crate) fn clear(core: &Core) {
     let (channels, wakers, quiesced) = {

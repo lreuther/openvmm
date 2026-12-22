@@ -209,6 +209,44 @@ impl Default for InstanceLimits {
     }
 }
 
+/// How an instance detects that the peer or a connection does not work any more.
+///
+/// The transport checks several times per timeout, so it detects a failure up to
+/// a quarter of the shortest of these values later.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct FailureDetection {
+    /// The time without received data after which the instance probes the peer.
+    pub ping_interval: Duration,
+    /// The time without received data after which the instance fails. It must be
+    /// longer than `ping_interval`.
+    pub liveness: Duration,
+    /// The time without progress of a connection that has data to send, or of a
+    /// gap in a channel, after which the instance fails.
+    pub progress: Duration,
+}
+
+impl FailureDetection {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.ping_interval.is_zero() || self.progress.is_zero() {
+            return Err("timeouts must not be zero");
+        }
+        if self.liveness <= self.ping_interval {
+            return Err("the liveness timeout must be longer than the ping interval");
+        }
+        Ok(())
+    }
+}
+
+impl Default for FailureDetection {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(5),
+            liveness: Duration::from_secs(15),
+            progress: Duration::from_secs(15),
+        }
+    }
+}
+
 /// Timeouts of an instance.
 ///
 /// Operations of channels have no timeout. A caller applies one with
@@ -217,13 +255,8 @@ impl Default for InstanceLimits {
 pub struct InstanceTimeouts {
     /// The maximum duration of the negotiation.
     pub negotiation: Duration,
-    /// The time without received data after which the instance probes the peer.
-    pub ping_interval: Duration,
-    /// The time without received data after which the instance fails.
-    pub liveness: Duration,
-    /// The time without progress of a connection that has data to send, or of a
-    /// gap in a channel, after which the instance fails.
-    pub progress: Duration,
+    /// The initial settings to detect failures.
+    pub failure_detection: FailureDetection,
     /// The maximum duration of the abort procedure.
     pub abort: Duration,
     /// The maximum duration of a graceful shutdown after all channels are
@@ -240,9 +273,7 @@ impl Default for InstanceTimeouts {
     fn default() -> Self {
         Self {
             negotiation: Duration::from_secs(15),
-            ping_interval: Duration::from_secs(5),
-            liveness: Duration::from_secs(15),
-            progress: Duration::from_secs(15),
+            failure_detection: FailureDetection::default(),
             abort: Duration::from_secs(5),
             shutdown: Duration::from_secs(5),
             latency_probe_interval: None,

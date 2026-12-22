@@ -11,6 +11,7 @@ use crate::ChannelKey;
 use crate::ChannelOpenError;
 use crate::CompressionPolicy;
 use crate::DependencyError;
+use crate::FailureDetection;
 use crate::FatalError;
 use crate::InstanceConfig;
 use crate::NegotiatedConfig;
@@ -72,6 +73,11 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
             "compression needs a codec thread",
         ),
     ];
+    config
+        .timeouts
+        .failure_detection
+        .validate()
+        .map_err(SetupError::InvalidConfig)?;
     for (is_valid, message) in checks {
         if !is_valid {
             return Err(SetupError::InvalidConfig(message));
@@ -107,7 +113,6 @@ impl TransportInstance {
             coalescing_limit: COALESCING_LIMIT,
             // The number of control frames that can be ahead of another one.
             control_burst: limits.control_buffers + RESERVED_BUFFERS + limits.max_control_calls + 2,
-            progress_timeout: config.timeouts.progress,
         };
         let core = Core::new(config, backend.description(), driver.clone())
             .map_err(SetupError::Backend)?;
@@ -180,6 +185,18 @@ impl TransportInstance {
         config: ChannelConfig,
     ) -> Result<Channel, ChannelOpenError> {
         table::open(&self.core, key, config).await
+    }
+
+    /// Changes how the instance detects failures, for example to detect them
+    /// earlier while the VM does not run.
+    ///
+    /// The settings apply only to this node.
+    pub fn set_failure_detection(&self, detection: FailureDetection) -> Result<(), TransportError> {
+        detection
+            .validate()
+            .map_err(TransportError::InvalidArgument)?;
+        self.core.monitor.set(detection);
+        Ok(())
     }
 
     /// Aborts the transfer on both nodes.

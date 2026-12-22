@@ -429,8 +429,13 @@ pub async fn flush_delivers_queued_frames(
     futures::join!(a.shutdown(true), async {
         b.wait(|state| state.received.len() as u64 == FRAMES + 1)
             .await;
+        b.wait(|state| state.closed.len() == 2).await;
         b.shutdown(true).await;
     });
     a.state(|state| assert!(state.completed.iter().all(|(_, transmitted)| *transmitted)));
-    b.state(|state| assert!(state.failures.is_empty()));
+    b.state(|state| {
+        assert!(state.failures.is_empty());
+        state.closed.sort();
+        assert_eq!(state.closed, [0, 1]);
+    });
 }

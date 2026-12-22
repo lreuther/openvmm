@@ -7,6 +7,7 @@
 
 mod abort;
 mod channel;
+mod failure;
 mod generations;
 mod instance;
 mod requests;

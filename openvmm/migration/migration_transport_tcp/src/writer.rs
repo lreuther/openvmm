@@ -13,16 +13,13 @@ use migration_transport::backend::ConnectionCounters;
 use migration_transport::backend::OutboundFrame;
 use migration_transport::backend::Piece;
 use migration_transport::buffer::AlignedBuffer;
-use pal_async::driver::Driver;
 use pal_async::timer::Instant;
-use pal_async::timer::PolledTimer;
 use smallvec::SmallVec;
 use std::future::poll_fn;
 use std::io::IoSlice;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 use zerocopy::IntoBytes;
 
 /// The number of bytes of guest memory that are copied at a time. The copy and
@@ -40,8 +37,6 @@ pub(crate) struct FrameWriter<W> {
     /// Holds copies of guest memory. Allocated when it is needed.
     copy: Option<AlignedBuffer>,
     pace: Pace,
-    timer: PolledTimer,
-    progress_timeout: Duration,
     counters: Arc<ConnectionCounters>,
 }
 
@@ -70,10 +65,8 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     pub fn new(
         stream: W,
         connection: u32,
-        driver: &(impl ?Sized + Driver),
         guest_memory: Option<GuestMemory>,
         pace: Pace,
-        progress_timeout: Duration,
         counters: Arc<ConnectionCounters>,
     ) -> Self {
         Self {
@@ -82,8 +75,6 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             guest_memory,
             copy: None,
             pace,
-            timer: PolledTimer::new(driver),
-            progress_timeout,
             counters,
         }
     }
@@ -141,15 +132,9 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
 
             let mut remaining = &mut slices[..];
             while !remaining.is_empty() {
-                let (n, blocked) = write_some(
-                    &mut self.stream,
-                    remaining,
-                    &mut self.timer,
-                    self.progress_timeout,
-                    &self.counters,
-                    self.connection,
-                )
-                .await?;
+                let (n, blocked) =
+                    write_some(&mut self.stream, remaining, &self.counters, self.connection)
+                        .await?;
                 IoSlice::advance_slices(&mut remaining, n);
                 self.pace.transferred(n, blocked).await;
             }
@@ -179,30 +164,25 @@ fn has_guest_memory(frame: &OutboundFrame) -> bool {
 async fn write_some(
     stream: &mut (impl AsyncWrite + Unpin),
     slices: &[IoSlice<'_>],
-    timer: &mut PolledTimer,
-    timeout: Duration,
     counters: &ConnectionCounters,
     connection: u32,
 ) -> Result<(usize, bool), BackendError> {
     let mut blocked_since = None;
     let result = poll_fn(|cx| {
-        if let Poll::Ready(result) = Pin::new(&mut *stream).poll_write_vectored(cx, slices) {
-            return Poll::Ready(result.map_err(|error| BackendError::Io { connection, error }));
+        let result = Pin::new(&mut *stream).poll_write_vectored(cx, slices);
+        if result.is_pending() && blocked_since.is_none() {
+            blocked_since = Some(Instant::now());
+            counters.is_blocked.store(true, Ordering::Relaxed);
         }
-        let start = *blocked_since.get_or_insert_with(Instant::now);
-        timer.poll_until(cx, start + timeout).map(|_| {
-            Err(BackendError::ProgressTimeout {
-                connection,
-                timeout,
-            })
-        })
+        result
     })
     .await;
     if let Some(start) = blocked_since {
         let blocked = Instant::now().saturating_sub(start);
         counters.write_blocked_ns.add(blocked.as_nanos() as u64);
+        counters.is_blocked.store(false, Ordering::Relaxed);
     }
-    let n = result?;
+    let n = result.map_err(|error| BackendError::Io { connection, error })?;
     if n == 0 {
         return Err(BackendError::ConnectionClosed(connection));
     }
@@ -217,6 +197,7 @@ mod tests {
     use crate::test_support::Script;
     use crate::test_support::content;
     use crate::test_support::header;
+    use futures::FutureExt;
     use migration_transport::backend::CompletionToken;
     use migration_transport::backend::FrameClass;
     use migration_transport::buffer::BufferClass;
@@ -264,10 +245,8 @@ mod tests {
         FrameWriter::new(
             stream,
             2,
-            driver,
             Some(guest_memory.clone()),
             Pace::new(driver, chunk).unwrap(),
-            Duration::from_millis(50),
             Default::default(),
         )
     }
@@ -338,17 +317,17 @@ mod tests {
     }
 
     #[async_test]
-    async fn blocked_connection_fails_after_the_timeout(driver: DefaultDriver) {
+    async fn blocked_connection_is_reported(driver: DefaultDriver) {
         let guest_memory = GuestMemory::empty();
         let mut stream = Script::new(&[], &[usize::MAX]);
         stream.blocked = true;
         let mut writer = writer(&driver, stream, &guest_memory, 1024 * 1024);
-        let result = writer.write(&[frame(&[1], vec![])]).await;
-        assert!(matches!(
-            result,
-            Err(BackendError::ProgressTimeout { connection: 2, .. })
-        ));
-        assert!(writer.counters.stats().write_blocked >= Duration::from_millis(50));
+        let counters = writer.counters.clone();
+        let frames = [frame(&[1], vec![])];
+        assert!(!counters.stats().is_blocked);
+        let mut write = Box::pin(writer.write(&frames));
+        assert!((&mut write).now_or_never().is_none());
+        assert!(counters.stats().is_blocked);
     }
 
     #[async_test]

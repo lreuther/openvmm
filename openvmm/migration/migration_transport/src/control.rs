@@ -370,6 +370,18 @@ impl ControlPools {
             pong: pool(1)?,
         })
     }
+
+    pub fn disable_release_hooks(&self) {
+        for pool in [
+            &self.shared,
+            &self.abort,
+            &self.abort_cut,
+            &self.ping,
+            &self.pong,
+        ] {
+            pool.disable_release_hook();
+        }
+    }
 }
 
 #[cfg(test)]

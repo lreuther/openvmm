@@ -36,6 +36,8 @@ use crate::control::Content;
 use crate::control::ControlPools;
 use crate::control::ControlQueue;
 use crate::control::RESERVED_BUFFERS;
+use crate::monitor;
+use crate::monitor::MonitorSettings;
 use crate::negotiation;
 use crate::negotiation::PeerHello;
 use crate::negotiation::VERSIONS;
@@ -76,6 +78,7 @@ pub(crate) struct Core {
     pub signals: Arc<SignalQueue>,
     pub table: Mutex<ChannelTable>,
     pub acks: AckList,
+    pub monitor: MonitorSettings,
     io: OnceLock<Arc<dyn BackendIo>>,
     offer: Vec<OfferedCapability>,
     /// Buffers into which a stream backend reads control frames.
@@ -144,6 +147,7 @@ impl Core {
             signals: Default::default(),
             table: Mutex::new(ChannelTable::new(config.role)),
             acks: AckList::default(),
+            monitor: MonitorSettings::new(config.timeouts.failure_detection),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
             control_receive,
@@ -171,7 +175,10 @@ impl Core {
         self.control.set_io(io.clone());
         let _ = self.io.set(io.clone());
         self.driver
-            .spawn("migration-lifecycle", run(self.clone(), io, pools))
+            .spawn(
+                "migration-lifecycle",
+                run(self.clone(), io, Arc::new(pools)),
+            )
             .detach();
         Ok(())
     }
@@ -549,16 +556,30 @@ impl Core {
 }
 
 /// Runs an instance until it ends, and shuts the backend down.
-async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
+async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) {
     let mut sender = core.driver.spawn(
         "migration-control",
-        send_control_frames(core.clone(), io.clone(), pools),
+        send_control_frames(core.clone(), io.clone(), pools.clone()),
     );
     let ack_timer = core.driver.spawn("migration-acks", {
         let core = core.clone();
         async move { core.acks.run_timer(&core).await }
     });
+    let monitor = core.driver.spawn("migration-monitor", {
+        let (core, io) = (core.clone(), io.clone());
+        async move {
+            // The negotiation has its own timeout.
+            core.wait(|state| (state.phase != Phase::Negotiating).then_some(()))
+                .await;
+            monitor::run(&core, &*io).await;
+        }
+    });
     let stop = core.wait(|state| state.stop).await;
+    monitor.cancel().await;
+    // From now on, a backend with registered memory takes buffers back without
+    // using its connections.
+    pools.disable_release_hooks();
+    table::disable_release_hooks(&core);
     if stop == Stop::Flush {
         core.control.finish();
         let mut timer = PolledTimer::new(&*core.driver);
@@ -588,7 +609,7 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
 }
 
 /// Sends the queued control frames in order.
-async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
+async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) {
     let mut sequence = 0u64;
     while let Some((entry, mut buffer)) = core.control.next(&pools).await {
         if entry.frame_type == FrameType::GOODBYE {
@@ -669,6 +690,16 @@ impl BackendSink for Sink {
     ) {
         if let Some(core) = self.0.upgrade() {
             core.completed(token, result);
+        }
+    }
+
+    fn closed(&self, connection: u32) {
+        // `GOODBYE` is the last frame of the first connection.
+        if let Some(core) = self.0.upgrade()
+            && connection == 0
+            && !core.state.lock().goodbye_received
+        {
+            core.fail(BackendError::ConnectionClosed(connection).into());
         }
     }
 

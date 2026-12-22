@@ -148,8 +148,10 @@ impl Shared {
                 let result = match self.wire_frame(frame) {
                     Ok(wire) => {
                         let len = wire.len();
-                        link.send(wire, self.io_chunk)
-                            .await
+                        counters.is_blocked.store(true, Ordering::Relaxed);
+                        let result = link.send(wire, self.io_chunk).await;
+                        counters.is_blocked.store(false, Ordering::Relaxed);
+                        result
                             .map(|()| len)
                             .map_err(|_| BackendError::ConnectionClosed(connection))
                     }
@@ -206,7 +208,9 @@ impl Shared {
             }
             match self.receive(connection, link).await {
                 Ok(true) => {}
-                Ok(false) if self.close_expected.load(Ordering::Relaxed) => return,
+                Ok(false) if self.close_expected.load(Ordering::Relaxed) => {
+                    return self.sink.closed(connection);
+                }
                 Ok(false) => return self.fail(BackendError::ConnectionClosed(connection)),
                 Err(error) => return self.fail(error),
             }

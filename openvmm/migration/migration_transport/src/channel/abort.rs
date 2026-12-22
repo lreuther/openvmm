@@ -41,16 +41,19 @@ use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::MAX_ABORT_CUT_ENTRIES;
 use migration_transport_protocol::control::MAX_ABORT_TEXT;
 use migration_transport_protocol::header::FrameType;
+use pal_async::timer::Instant;
 use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
 use std::task::Waker;
+use std::time::Duration;
 
 /// The progress of an abort. Part of the channel table.
 pub(super) struct AbortState {
     /// The error of all affected operations.
     pub error: TransportError,
+    started: Instant,
     /// This node reported what it sent.
     reported: bool,
     /// The peer sent `ABORT`.
@@ -196,6 +199,7 @@ pub(crate) fn abort(core: &Arc<Core>, reason: AbortReason, by_peer: bool) {
         let is_reporting = !table.goodbye;
         table.abort = Some(AbortState {
             error: error.clone(),
+            started: Instant::now(),
             reported: !is_reporting,
             peer_aborted: false,
             peer_reported: false,
@@ -271,6 +275,15 @@ async fn report(
         channel.on_abort_reported();
     }
     core.try_goodbye();
+}
+
+/// Returns whether an abort takes longer than `timeout`.
+pub(crate) fn is_overdue(core: &Core, timeout: Duration, now: Instant) -> bool {
+    let table = core.table.lock();
+    table
+        .abort
+        .as_ref()
+        .is_some_and(|abort| !abort.is_quiet() && now.saturating_sub(abort.started) >= timeout)
 }
 
 /// Waits until no frame of an aborted channel is in flight on either node, or
