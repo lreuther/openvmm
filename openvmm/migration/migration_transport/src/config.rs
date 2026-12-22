@@ -393,6 +393,10 @@ pub struct ReceiveConfig {
     pub buffer_size: u32,
     /// The number of buffers, i.e. the receive window. With 0, the peer cannot
     /// send messages or requests.
+    ///
+    /// The peer can use the buffer of a message again only after this node
+    /// processed the message and all earlier ones, even if messages are delivered
+    /// in any order.
     pub buffer_count: u32,
     /// The number of buffers for responses to requests of this node. `None` is
     /// 2 for `Control`-class channels and 0 for other channels.

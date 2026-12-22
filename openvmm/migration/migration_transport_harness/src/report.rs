@@ -10,7 +10,6 @@ use crate::TransportOptions;
 use crate::WorkloadOptions;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 
@@ -30,8 +29,6 @@ pub struct RunReport {
     pub goodput_gbps: f64,
     /// The latency of requests, if the workload measures it.
     pub latency: Option<LatencyReport>,
-    /// The duration of the operations that the workload measures, by their name.
-    pub times: BTreeMap<String, Distribution>,
     /// Whether the destination compared the data.
     pub verified: bool,
     /// The measurement of the source.
@@ -72,7 +69,7 @@ impl Display for RunReport {
             write_times(f, "round trips of requests, idle", &latency.idle)?;
             write_times(f, "round trips of requests, loaded", &latency.loaded)?;
         }
-        for (name, times) in &self.times {
+        for (name, times) in self.source.times.iter().chain(&self.destination.times) {
             write_times(f, name, times)?;
         }
         let transport = &self.source.transport;

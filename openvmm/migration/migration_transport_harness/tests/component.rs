@@ -165,10 +165,30 @@ async fn state_of_many_units(driver: DefaultDriver) {
         let report = run_loopback(driver.clone(), backend, &connections(2), &workload)
             .await
             .unwrap();
-        assert_eq!(report.times["state of a unit"].count, 2 * 42);
+        assert_eq!(report.source.times["state of a unit"].count, 2 * 42);
         assert_eq!(report.source.messages, report.destination.messages);
         assert_eq!(report.source.data_bytes, report.destination.data_bytes);
         assert!(report.source.data_bytes > 4 * MIB);
+    }
+}
+
+#[async_test]
+async fn destination_requests_memory(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::Pull,
+        message_size: ByteSize(64 * 1024),
+        range_size: Some(ByteSize(4096)),
+        ..memory(32 * MIB)
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(2), &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        check(&report);
+        let times = &report.destination.times["answers to requests for memory"];
+        assert_eq!(times.count, report.source.messages);
     }
 }
 
@@ -186,7 +206,7 @@ async fn generations_under_load(driver: DefaultDriver) {
             .await
             .unwrap();
         assert!(report.verified);
-        assert_eq!(report.times["start of a generation"].count, 30);
+        assert_eq!(report.source.times["start of a generation"].count, 30);
         assert_eq!(report.source.messages, report.destination.messages);
         assert!(report.source.data_bytes >= 32 * MIB);
     }

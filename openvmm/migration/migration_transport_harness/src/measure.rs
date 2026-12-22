@@ -8,6 +8,7 @@ use migration_transport::RoundTrips;
 use migration_transport::TransportInstance;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -26,12 +27,19 @@ pub struct NodeReport {
     pub usage: Option<Usage>,
     /// The statistics of the transport.
     pub transport: TransportReport,
+    /// The duration of the operations that the workload measures, by their name.
+    pub times: BTreeMap<String, Distribution>,
 }
 
 impl NodeReport {
     /// Returns the rate of the data, in Gb/s.
     pub fn goodput(&self) -> f64 {
         self.data_bytes as f64 * 8.0 / 1e9 / self.seconds
+    }
+
+    pub(crate) fn with_times(mut self, name: &str, times: Vec<Duration>) -> Self {
+        self.times.insert(name.into(), times.into());
+        self
     }
 
     /// Returns the CPU time per 10^9 bytes of data, in seconds.
@@ -201,6 +209,7 @@ impl Measurement {
             messages,
             data_bytes,
             usage,
+            times: BTreeMap::new(),
             transport: TransportReport {
                 connections: connections.collect(),
                 control_round_trips: (&stats.control_round_trips).into(),

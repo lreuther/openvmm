@@ -9,12 +9,12 @@
 mod generations;
 mod latency;
 mod memory;
+mod pull;
 mod state;
 
 pub use latency::LatencyReport;
 
 use crate::ByteSize;
-use crate::Distribution;
 use crate::Fill;
 use crate::NodeReport;
 use anyhow::Context;
@@ -32,7 +32,6 @@ use migration_transport::TrafficClass;
 use migration_transport::TransportInstance;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::BTreeMap;
 
 /// What the source sends.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -43,6 +42,9 @@ pub enum WorkloadKind {
     /// Guest memory, and small requests at the same time. Measures how long the
     /// requests take.
     Latency,
+    /// Guest memory that the destination requests. Measures how long each request
+    /// takes.
+    Pull,
     /// The state of many units at the same time, each with its own channel.
     /// Measures how long each unit takes.
     State,
@@ -198,8 +200,6 @@ pub struct Outcome {
     pub source: NodeReport,
     pub destination: NodeReport,
     pub latency: Option<LatencyReport>,
-    /// The duration of the operations that a workload measures, by their name.
-    pub times: BTreeMap<String, Distribution>,
 }
 
 /// A workload that is ready to run.
@@ -252,7 +252,6 @@ pub async fn drive_source(
         anyhow::bail!("unexpected response");
     };
     let mut latency = None;
-    let mut times = BTreeMap::new();
     let report = match source.options.workload {
         WorkloadKind::Memory => source.memory().run(instance).await?,
         WorkloadKind::Latency => {
@@ -263,14 +262,13 @@ pub async fn drive_source(
         }
         WorkloadKind::State => {
             let (report, units) = state::send(instance, &source.options).await?;
-            times.insert("state of a unit".into(), units.into());
-            report
+            report.with_times("state of a unit", units)
         }
         WorkloadKind::Generations => {
             let (report, starts) = generations::send(instance, source.memory()).await?;
-            times.insert("start of a generation".into(), starts.into());
-            report
+            report.with_times("start of a generation", starts)
         }
+        WorkloadKind::Pull => pull::send(instance, source.memory()).await?,
         WorkloadKind::Faults => unreachable!("there is no source"),
     };
     // The bounds count only if the user states what the network guarantees.
@@ -291,7 +289,6 @@ pub async fn drive_source(
         source: report,
         destination: *destination,
         latency,
-        times,
     })
 }
 
@@ -331,6 +328,10 @@ pub async fn drive_destination(
         }
         WorkloadKind::State => state::receive(instance, &destination.options).await?,
         WorkloadKind::Generations => generations::receive(instance, &destination).await?,
+        WorkloadKind::Pull => {
+            let (report, times) = pull::receive(instance, &destination).await?;
+            report.with_times("answers to requests for memory", times)
+        }
         WorkloadKind::Faults => anyhow::bail!("unexpected workload"),
     };
     let Some((Request::Finish { checksum }, message)) = next_request(&mut receiver).await? else {

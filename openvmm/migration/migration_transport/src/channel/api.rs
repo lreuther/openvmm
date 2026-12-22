@@ -155,6 +155,10 @@ impl ChannelSender {
     /// Waits while the peer has no free receive buffer. The returned ticket
     /// reports when the peer has processed the message.
     ///
+    /// The user of the peer can wait here at the same time. Both nodes must
+    /// therefore continue to receive messages while they wait, or they can block
+    /// each other.
+    ///
     /// If the future is dropped before it completes, nothing is sent.
     pub async fn send(
         &self,

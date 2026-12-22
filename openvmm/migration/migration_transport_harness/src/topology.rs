@@ -478,7 +478,6 @@ fn report(
         goodput_gbps: outcome.source.goodput(),
         verified: !workload.discard,
         latency: outcome.latency,
-        times: outcome.times,
         source: outcome.source,
         destination: outcome.destination,
     }

@@ -46,9 +46,27 @@ struct Head {
 
 #[repr(C)]
 #[derive(Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct Range {
+pub struct Range {
     gpa: U64,
     len: U64,
+}
+
+impl Range {
+    pub fn get(&self) -> GuestRange {
+        GuestRange {
+            gpa: self.gpa.get(),
+            len: self.len.get(),
+        }
+    }
+}
+
+impl From<GuestRange> for Range {
+    fn from(range: GuestRange) -> Self {
+        Self {
+            gpa: range.gpa.into(),
+            len: range.len.into(),
+        }
+    }
 }
 
 /// How the memory is divided into messages.
@@ -219,9 +237,22 @@ impl Source {
         ))
     }
 
+    /// Returns the size of the list of ranges in the largest message.
+    pub fn head_size(&self) -> u32 {
+        self.layout.head_size()
+    }
+
     /// Sends a message.
     pub async fn send(&self, sender: &ChannelSender, message: u64) -> anyhow::Result<()> {
-        let ranges = self.layout.message(message);
+        self.send_ranges(sender, self.layout.message(message)).await
+    }
+
+    /// Sends ranges of the memory in one message.
+    pub async fn send_ranges(
+        &self,
+        sender: &ChannelSender,
+        ranges: impl Iterator<Item = GuestRange> + Clone,
+    ) -> anyhow::Result<()> {
         let mut head = Vec::with_capacity(self.layout.head_size() as usize);
         let range_count = ranges.clone().count() as u64;
         head.extend_from_slice(
@@ -231,11 +262,7 @@ impl Source {
             .as_bytes(),
         );
         for range in ranges.clone() {
-            let range = Range {
-                gpa: range.gpa.into(),
-                len: range.len.into(),
-            };
-            head.extend_from_slice(range.as_bytes());
+            head.extend_from_slice(Range::from(range).as_bytes());
         }
         let message = Message::new().copy(&head).guest_ranges(ranges);
         let _ticket = sender.send(message, &SendOptions::default()).await?;
@@ -354,14 +381,30 @@ impl Destination {
         Ok(bytes)
     }
 
+    /// Returns the ranges of all messages that contain the whole memory.
+    pub fn messages(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = impl Iterator<Item = GuestRange> + use<>> + use<>>
+    {
+        let layout = Layout::new(&self.options)?;
+        Ok((0..layout.messages()).map(move |message| layout.message(message)))
+    }
+
     /// Writes the content of a message to the memory. Returns its size.
     pub fn write(&self, data: &[u8]) -> anyhow::Result<u64> {
+        Ok(self.write_ranges(data)?.1)
+    }
+
+    /// Writes the content of a message to the memory. Returns the address of its
+    /// first range and its size.
+    pub fn write_ranges(&self, data: &[u8]) -> anyhow::Result<(u64, u64)> {
         let invalid = || anyhow::anyhow!("invalid message");
         let (head, data) = Head::read_from_prefix(data).map_err(|_| invalid())?;
         let count = usize::try_from(head.range_count.get())?;
         let (ranges, mut data) =
             <[Range]>::ref_from_prefix_with_elems(data, count).map_err(|_| invalid())?;
         let bytes = data.len() as u64;
+        let first = ranges.first().ok_or_else(invalid)?.gpa.get();
         for range in ranges {
             let len = usize::try_from(range.len.get())?;
             let (content, rest) = data.split_at_checked(len).ok_or_else(invalid)?;
@@ -371,7 +414,7 @@ impl Destination {
             data = rest;
         }
         anyhow::ensure!(data.is_empty(), "invalid message");
-        Ok(bytes)
+        Ok((first, bytes))
     }
 
     /// Compares the memory with the checksum of the source.
