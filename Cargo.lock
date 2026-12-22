@@ -5093,14 +5093,24 @@ dependencies = [
 name = "migration_transport_harness"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
  "futures",
+ "guestmem",
+ "mesh",
  "migration_transport",
  "migration_transport_defs",
  "migration_transport_loopback",
  "migration_transport_tcp",
  "pal_async",
+ "serde",
+ "serde_json",
  "test_with_tracing",
- "thiserror 2.0.16",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.62.0",
+ "zerocopy",
 ]
 
 [[package]]

@@ -12,10 +12,26 @@ migration_transport_defs.workspace = true
 migration_transport_loopback.workspace = true
 migration_transport_tcp.workspace = true
 
+guestmem.workspace = true
+
+mesh.workspace = true
 pal_async.workspace = true
 
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+fs-err.workspace = true
 futures.workspace = true
-thiserror.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+zerocopy.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 test_with_tracing.workspace = true

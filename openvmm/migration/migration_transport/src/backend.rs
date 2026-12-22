@@ -212,8 +212,9 @@ impl BackendContext {
             _ if connection == 0 => self.control_driver.clone(),
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
+                // Linux shows only the first 15 characters.
                 let (_thread, driver) =
-                    DefaultPool::spawn_on_thread(format!("migration-conn-{connection}"));
+                    DefaultPool::spawn_on_thread(format!("migration-net-{connection}"));
                 Arc::new(driver)
             }
         }

@@ -92,7 +92,7 @@ impl TransportInstance {
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
                 // The thread ends when the instance is gone.
-                let (_thread, driver) = DefaultPool::spawn_on_thread("migration-conn-0");
+                let (_thread, driver) = DefaultPool::spawn_on_thread("migration-net-0");
                 Arc::new(driver)
             }
         };

@@ -1,0 +1,281 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Connects the nodes and runs a workload.
+
+use crate::ByteSize;
+use crate::NodeReport;
+use crate::RunReport;
+use crate::WorkloadOptions;
+use crate::workload;
+use anyhow::Context;
+use guestmem::GuestMemory;
+use migration_transport::ConnectionPolicy;
+use migration_transport::InstanceConfig;
+use migration_transport::Role;
+use migration_transport::TransportInstance;
+use migration_transport::backend::Backend;
+use migration_transport::registry::BackendParams;
+use migration_transport::registry::BackendProvider;
+use migration_transport::registry::BackendRegistry;
+use migration_transport_defs::BackendHandle;
+use migration_transport_defs::ProviderPolicy;
+use migration_transport_defs::tcp::ConnectionToken;
+use migration_transport_defs::tcp::TcpStreamLimits;
+use migration_transport_loopback::LoopbackBackend;
+use migration_transport_loopback::LoopbackBackendProvider;
+use migration_transport_loopback::LoopbackConfig;
+use migration_transport_tcp::TcpBackendProvider;
+use migration_transport_tcp::establish::MigrationListener;
+use migration_transport_tcp::establish::connect_instance;
+use pal_async::DefaultPool;
+use pal_async::driver::SpawnDriver;
+use pal_async::task::Spawn;
+use serde::Deserialize;
+use serde::Serialize;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+/// Identifies the runs of the harness. There is one run at a time per listener.
+const TOKEN: ConnectionToken = ConnectionToken(*b"openvmm-harness\0");
+
+/// The backend of a run in one process.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    /// Local TCP connections.
+    Tcp,
+    /// Queues in memory.
+    Memory,
+}
+
+/// The options of the transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, clap::Args)]
+pub struct TransportOptions {
+    /// The number of connections. Equal on both nodes
+    #[clap(long, default_value_t = 1)]
+    pub connections: u32,
+
+    /// Use the first connection only for control frames
+    #[clap(long)]
+    pub dedicated_control: bool,
+
+    /// The size of the receive buffer of each socket, or 0 to let the system
+    /// decide
+    #[clap(long)]
+    pub receive_buffer: Option<ByteSize>,
+
+    /// The size of the send buffer of each socket, or 0 to let the system
+    /// decide
+    #[clap(long)]
+    pub send_buffer: Option<ByteSize>,
+
+    /// The maximum number of unsent bytes in each socket, or 0 for no limit.
+    /// Only for Linux
+    #[clap(long)]
+    pub notsent_lowat: Option<ByteSize>,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        Self {
+            connections: 1,
+            dedicated_control: false,
+            receive_buffer: None,
+            send_buffer: None,
+            notsent_lowat: None,
+        }
+    }
+}
+
+impl TransportOptions {
+    fn connection_policy(&self) -> ConnectionPolicy {
+        if self.dedicated_control {
+            ConnectionPolicy::DedicatedControl
+        } else {
+            ConnectionPolicy::Shared
+        }
+    }
+
+    fn stream_limits(&self) -> anyhow::Result<TcpStreamLimits> {
+        let mut limits = TcpStreamLimits::default();
+        for (option, limit) in [
+            (self.receive_buffer, &mut limits.receive_buffer),
+            (self.send_buffer, &mut limits.send_buffer),
+            (self.notsent_lowat, &mut limits.notsent_lowat),
+        ] {
+            if let Some(size) = option {
+                let size = u32::try_from(size.0).context("the socket limit is too large")?;
+                *limit = (size != 0).then_some(size);
+            }
+        }
+        Ok(limits)
+    }
+
+    /// Creates a backend like the process that runs a VM does.
+    async fn create_backend(
+        &self,
+        role: Role,
+        handle: BackendHandle,
+    ) -> anyhow::Result<Box<dyn Backend>> {
+        let providers: [&'static dyn BackendProvider; 2] =
+            [&TcpBackendProvider, &LoopbackBackendProvider];
+        let policy = ProviderPolicy::allow(providers.map(|provider| provider.id()));
+        let params = BackendParams::new(role).with_connection_policy(self.connection_policy());
+        let backend = BackendRegistry::new(providers)
+            .create(handle, &policy, params)
+            .await
+            .context("failed to create the backend")?;
+        Ok(backend)
+    }
+
+    async fn establish(
+        &self,
+        role: Role,
+        handle: BackendHandle,
+        guest_memory: Option<GuestMemory>,
+    ) -> anyhow::Result<TransportInstance> {
+        let backend = self.create_backend(role, handle).await?;
+        let mut config = InstanceConfig::new(role, "harness");
+        config.guest_memory = guest_memory;
+        config.limits.max_connections = self.connections;
+        // The user chooses the buffers, so the budget must not limit them.
+        config.limits.memory_budget = u64::MAX;
+        TransportInstance::establish(backend, config)
+            .await
+            .context("failed to establish the transport")
+    }
+}
+
+/// Runs both nodes in this process.
+pub async fn run_loopback(
+    driver: Arc<dyn SpawnDriver>,
+    backend: BackendKind,
+    transport: &TransportOptions,
+    options: &WorkloadOptions,
+) -> anyhow::Result<RunReport> {
+    let source = workload::Source::new(options)?;
+    let (a, b) = match backend {
+        BackendKind::Tcp => {
+            let limits = transport.stream_limits()?;
+            let address = (Ipv4Addr::LOCALHOST, 0).into();
+            let listener = MigrationListener::bind(driver.clone(), address, &limits)?;
+            let count = transport.connections;
+            let (a, b) = futures::try_join!(
+                connect_instance(&*driver, listener.local_addr(), TOKEN, count, &limits),
+                listener.accept_instance(TOKEN, count),
+            )?;
+            (a.into(), b.into())
+        }
+        BackendKind::Memory => {
+            let config = LoopbackConfig {
+                connections: transport.connections,
+                connection_policy: transport.connection_policy(),
+                ..Default::default()
+            };
+            let (a, b) = LoopbackBackend::pair(&config);
+            (a.into_handle(), b.into_handle())
+        }
+    };
+    let (a, b) = futures::try_join!(
+        transport.establish(Role::Source, a, Some(source.memory.clone())),
+        transport.establish(Role::Destination, b, None),
+    )?;
+    // Each node has its own thread, like on two hosts.
+    let (_thread, source_driver) = DefaultPool::spawn_on_thread("harness-source");
+    let (_thread, destination_driver) = DefaultPool::spawn_on_thread("harness-dest");
+    let destination = destination_driver.spawn("destination", workload::run_destination(b));
+    let source = source_driver.spawn("source", workload::run_source(a, source));
+    // If a node fails, the other one usually fails, too. Only one of the errors
+    // is the cause.
+    let outcome = match futures::join!(source, destination) {
+        (Ok(outcome), Ok(_)) => outcome,
+        (Err(source), Err(destination)) => {
+            anyhow::bail!("source failed: {source:#}; destination failed: {destination:#}")
+        }
+        (Err(error), Ok(_)) => return Err(error.context("source failed")),
+        (Ok(_), Err(error)) => return Err(error.context("destination failed")),
+    };
+    Ok(RunReport {
+        shared_process: true,
+        ..report("loopback", transport, options, outcome)
+    })
+}
+
+fn report(
+    topology: &str,
+    transport: &TransportOptions,
+    workload: &WorkloadOptions,
+    outcome: workload::Outcome,
+) -> RunReport {
+    RunReport {
+        topology: topology.into(),
+        shared_process: false,
+        transport: transport.clone(),
+        workload: workload.clone(),
+        goodput_gbps: outcome.source.goodput(),
+        verified: !workload.discard,
+        source: outcome.source,
+        destination: outcome.destination,
+    }
+}
+
+/// Runs the destination for `runs` sources that connect to `address`, or
+/// without an end. Calls `listening` with the address before the first run.
+pub async fn run_listener(
+    driver: Arc<dyn SpawnDriver>,
+    address: SocketAddr,
+    transport: &TransportOptions,
+    runs: Option<u32>,
+    listening: impl FnOnce(SocketAddr),
+) -> anyhow::Result<Vec<NodeReport>> {
+    let listener = MigrationListener::bind(driver, address, &transport.stream_limits()?)?;
+    listening(listener.local_addr());
+    let mut reports = Vec::new();
+    while runs.is_none_or(|runs| reports.len() < runs as usize) {
+        let run = async {
+            let connections = listener
+                .accept_instance(TOKEN, transport.connections)
+                .await?;
+            let instance = transport
+                .establish(Role::Destination, connections.into(), None)
+                .await?;
+            workload::run_destination(instance).await
+        };
+        match run.await {
+            Ok(report) => reports.push(report),
+            // Without an end, the next source gets a new chance.
+            Err(error) if runs.is_none() => {
+                tracing::error!(error = &*error as &dyn std::error::Error, "run failed");
+            }
+            Err(error) => return Err(error),
+        }
+        if runs.is_none() {
+            reports.clear();
+        }
+    }
+    Ok(reports)
+}
+
+/// Runs the source and connects to a listener.
+pub async fn run_connector(
+    driver: &dyn SpawnDriver,
+    address: SocketAddr,
+    transport: &TransportOptions,
+    options: &WorkloadOptions,
+) -> anyhow::Result<RunReport> {
+    let source = workload::Source::new(options)?;
+    let limits = transport.stream_limits()?;
+    let connections =
+        connect_instance(driver, address, TOKEN, transport.connections, &limits).await?;
+    let instance = transport
+        .establish(
+            Role::Source,
+            connections.into(),
+            Some(source.memory.clone()),
+        )
+        .await?;
+    let outcome = workload::run_source(instance, source).await?;
+    Ok(report("remote", transport, options, outcome))
+}
