@@ -35,6 +35,7 @@ use crate::backend::PeerReceive;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::core::Core;
+use crate::metrics;
 use crate::stats::ChannelCounters;
 use crate::sync::receive::AckRule;
 use crate::sync::receive::AckTime;
@@ -242,6 +243,26 @@ impl ChannelShared {
             received_out_of_order: state.receive.out_of_order(),
             ..self.counters.stats()
         }
+    }
+
+    /// Emits what happened since the last call.
+    pub fn emit_metrics(&self) {
+        let _entered = self.span.enter();
+        metrics::emit_channel(
+            self.core.config.role,
+            &self.key,
+            self.config.class,
+            &self.counters.reported,
+            || {
+                let mut stats = self.stats();
+                let state = self.state.lock();
+                if state.retired || state.failed {
+                    // The last value of a gauge remains.
+                    stats.outstanding = 0;
+                }
+                stats
+            },
+        );
     }
 
     fn io(&self) -> &Arc<dyn BackendIo> {
@@ -457,6 +478,7 @@ impl ChannelShared {
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);
+        self.emit_metrics();
         tracing::debug!(parent: &self.span, "channel is closed");
         self.core.try_goodbye();
         self.check_unbound();

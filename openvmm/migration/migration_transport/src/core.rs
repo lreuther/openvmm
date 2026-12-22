@@ -91,6 +91,7 @@ pub(crate) struct Core {
     pub monitor: MonitorSettings,
     pub probes: Probes,
     pub connection_rates: Vec<Rates>,
+    pub reported: metrics::Reported,
     /// Set if the nodes negotiated compression.
     pub codec: OnceLock<Arc<Codec>>,
     io: OnceLock<Arc<dyn BackendIo>>,
@@ -170,6 +171,7 @@ impl Core {
             monitor: MonitorSettings::new(config.timeouts.failure_detection),
             probes: Probes::default(),
             connection_rates: (0..backend.connections).map(|_| Rates::default()).collect(),
+            reported: Default::default(),
             codec: OnceLock::new(),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
@@ -701,6 +703,9 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) 
     }
     core.control.close();
     io.shutdown(false).await;
+    if core.negotiated.get().is_some() {
+        metrics::emit(&core, &*io);
+    }
     sender.cancel().await;
     ack_timer.cancel().await;
     core.acks.clear();

@@ -9,6 +9,7 @@
 //! provide the service that the user assumed, or an error in the transport.
 
 use crate::core::Core;
+use crate::metrics;
 use crate::stats::RoundTrips;
 use migration_transport_protocol::control::ControlMessage;
 use pal_async::timer::Instant;
@@ -78,6 +79,7 @@ pub(crate) fn on_pong(core: &Core, nonce: u64) {
     let Some(round_trip) = core.probes.answered(nonce, Instant::now()) else {
         return;
     };
+    metrics::emit_round_trip(core.config.role, round_trip);
     let Some(service) = core.config.latency_probes.and_then(|probes| probes.service) else {
         return;
     };

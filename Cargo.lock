@@ -5091,6 +5091,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
+ "tracing-subscriber",
  "zerocopy",
 ]
 

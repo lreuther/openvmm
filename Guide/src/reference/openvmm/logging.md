@@ -18,6 +18,14 @@ type; see the associated documentation for more details.
 By default, OpenVMM does not log span enter/exit events. To enable them, set
 `OPENVMM_LOG_SPANS=1`.
 
+### Metrics
+
+Some components emit metrics as periodic trace events. Currently, this is only
+the live migration transport, with the target `migration_transport::metrics` and
+the level `debug`. OpenVMM does not write these events to stderr by default, even
+if `OPENVMM_LOG` enables them for other outputs. To see them, set
+`OPENVMM_LOG_METRICS=1`.
+
 ### Rate limiting
 
 Trace events that can be triggered repeatedly by guest interactions are

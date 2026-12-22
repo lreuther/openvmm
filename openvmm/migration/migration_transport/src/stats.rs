@@ -275,6 +275,9 @@ pub(crate) struct ChannelCounters {
     pub acks_received: SharedCounter,
     #[inspect(flatten)]
     pub rates: Rates,
+    /// The values in the last metrics event.
+    #[inspect(skip)]
+    pub reported: Mutex<ChannelStats>,
 }
 
 impl ChannelCounters {
