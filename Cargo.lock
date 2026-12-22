@@ -2873,6 +2873,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_migration_transport_core"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "futures",
+ "libfuzzer-sys",
+ "migration_transport",
+ "migration_transport_loopback",
+ "migration_transport_protocol",
+ "pal_async",
+ "parking_lot",
+ "xtask_fuzz",
+ "zerocopy",
+]
+
+[[package]]
 name = "fuzz_nvme_driver"
 version = "0.0.0"
 dependencies = [

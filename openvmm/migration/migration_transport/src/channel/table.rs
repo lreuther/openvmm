@@ -874,13 +874,17 @@ pub(crate) fn on_reject(
     let invalid = || Err(ChannelViolation::InvalidProposal.on(id));
     let mut table = core.table.lock();
     let is_crossed = reason == RejectReason::Crossed;
-    let request = match table.proposals.remove(&id) {
-        Some(Proposal::Crossed) if is_crossed => return Ok(()),
-        Some(Proposal::Waiting(request)) if !is_crossed => Some(request),
+    let request = match table.proposals.get(&id) {
+        Some(Proposal::Crossed) if is_crossed => {
+            table.proposals.remove(&id);
+            return Ok(());
+        }
+        Some(Proposal::Waiting(request)) if !is_crossed => Some(request.clone()),
         Some(Proposal::Withdrawn | Proposal::Aborted) => None,
         _ => return invalid(),
     };
     let channel = table.get(id).map_err(|violation| violation.on(id))?;
+    table.proposals.remove(&id);
     if let Some(request) = &request {
         table.keys.remove(&request.key);
     }
@@ -985,15 +989,15 @@ pub(crate) fn fail(core: &Core, error: &TransportError) {
         // A graceful close can already have set another error.
         table.closed = Some(error.clone());
         table.pending.clear();
+        table.proposals.clear();
         let requests: Vec<_> = table
-            .proposals
+            .keys
             .drain()
-            .filter_map(|(_, proposal)| match proposal {
-                Proposal::Waiting(request) => Some(request),
-                _ => None,
+            .filter_map(|(_, state)| match state {
+                KeyState::Opening(request) => Some(request),
+                KeyState::Open(_) => None,
             })
             .collect();
-        table.keys.clear();
         (table.channels(), requests)
     };
     for channel in channels {

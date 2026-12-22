@@ -234,6 +234,11 @@ impl<B> ReceiveState<B> {
     }
 
     fn next_arrival(&mut self) -> Option<Arrival<B>> {
+        // Requests that arrive after the end are answered without a delivery, so
+        // the watermark can pass the next message.
+        if self.is_ended() {
+            return None;
+        }
         if !self.rule.in_order {
             return self.ready.pop_front();
         }
@@ -578,6 +583,11 @@ mod tests {
             ));
             // The consumer can still finish the message that it has.
             channel.process(1, false, 0);
+            // A request that arrives later is answered without a delivery.
+            channel.arrive(2).unwrap();
+            channel.process(2, false, 0);
+            channel.process(3, false, 0);
+            assert!(channel.0.poll_receive(Waker::noop()).is_ready());
         }
     }
 

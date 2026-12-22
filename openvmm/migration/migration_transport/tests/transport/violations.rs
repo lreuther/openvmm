@@ -15,6 +15,7 @@ use migration_transport::ProtocolError;
 use migration_transport::Role;
 use migration_transport::SendOptions;
 use migration_transport::Signal;
+use migration_transport::TransportError;
 use migration_transport::TransportInstance;
 use migration_transport_loopback::LoopbackConfig;
 use migration_transport_protocol::control::AbortScope;
@@ -441,4 +442,42 @@ async fn peer_can_reject_a_proposal(driver: DefaultDriver) {
         panic!("unexpected signal")
     };
     assert!(violation(ChannelViolation::Unknown)(&error));
+}
+
+/// An open ends even if the answer of the peer is invalid.
+#[async_test]
+async fn invalid_answer_ends_the_open(driver: DefaultDriver) {
+    let accept = ControlMessage::ChannelAccept {
+        channel: 1,
+        receive: RECEIVE,
+        agreement: ChannelAgreement {
+            class: TrafficClass::Control,
+            ..AGREEMENT
+        },
+    };
+    let reject = ControlMessage::ChannelReject {
+        channel: 1,
+        reason: RejectReason::Crossed,
+    };
+    let close = ControlMessage::ChannelClose {
+        channel: 1,
+        mode: CloseMode::Reset,
+        frames_transmitted: 0,
+    };
+    for answer in [accept, reject, close] {
+        let (instance, peer) =
+            establish_with_peer(&driver, config(&driver, Role::Source), &capabilities(1)).await;
+        let instance = instance.unwrap();
+        let name = key("channel");
+        let open = instance.open_channel(&name, local_config());
+        let answer = async {
+            peer.receive_type(FrameType::CHANNEL_OPEN).await;
+            peer.send(&answer);
+        };
+        let (result, ()) = within(&driver, async { futures::join!(open, answer) }).await;
+        assert!(matches!(
+            result,
+            Err(ChannelOpenError::Transport(TransportError::Failed(_)))
+        ));
+    }
 }
