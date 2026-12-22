@@ -291,7 +291,7 @@ pub async fn run_loopback(
         }
     };
     let (a, b) = futures::try_join!(
-        transport.establish(Role::Source, a, Some(source.memory.clone())),
+        transport.establish(Role::Source, a, source.guest_memory()),
         transport.establish(Role::Destination, b, None),
     )?;
     // Each node has its own thread, like on two hosts.
@@ -361,7 +361,7 @@ pub async fn run_local(
     };
     mesh.launch_host(process, init).await?;
     let source = async {
-        let guest_memory = Some(source.memory.clone());
+        let guest_memory = source.guest_memory();
         let instance = transport.establish(Role::Source, a, guest_memory).await?;
         workload::run_source(instance, source).await
     };
@@ -421,6 +421,7 @@ fn report(
         goodput_gbps: outcome.source.goodput(),
         verified: !workload.discard,
         latency: outcome.latency,
+        times: outcome.times,
         source: outcome.source,
         destination: outcome.destination,
     }
@@ -475,11 +476,7 @@ pub async fn run_connector(
     let connections =
         connect_instance(driver, address, TOKEN, transport.connections, &limits).await?;
     let instance = transport
-        .establish(
-            Role::Source,
-            connections.into(),
-            Some(source.memory.clone()),
-        )
+        .establish(Role::Source, connections.into(), source.guest_memory())
         .await?;
     let outcome = workload::run_source(instance, source).await?;
     Ok(report("remote", transport, options, outcome))

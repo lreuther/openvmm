@@ -6,16 +6,19 @@
 //! The source describes the workload in its first request, so the destination
 //! needs no options.
 
+mod generations;
 mod latency;
 mod memory;
+mod state;
 
 pub use latency::LatencyReport;
-pub use memory::Source;
 
 use crate::ByteSize;
+use crate::Distribution;
 use crate::Fill;
 use crate::NodeReport;
 use anyhow::Context;
+use guestmem::GuestMemory;
 use migration_transport::Channel;
 use migration_transport::ChannelConfig;
 use migration_transport::ChannelKey;
@@ -29,6 +32,7 @@ use migration_transport::TrafficClass;
 use migration_transport::TransportInstance;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 /// What the source sends.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -39,6 +43,12 @@ pub enum WorkloadKind {
     /// Guest memory, and small requests at the same time. Measures how long the
     /// requests take.
     Latency,
+    /// The state of many units at the same time, each with its own channel.
+    /// Measures how long each unit takes.
+    State,
+    /// Guest memory, and a state whose generations depend on it. Measures how
+    /// long the start of a generation takes.
+    Generations,
 }
 
 /// The options of a workload.
@@ -52,7 +62,7 @@ pub struct WorkloadOptions {
     #[clap(long, default_value = "1GiB")]
     pub size: ByteSize,
 
-    /// How often to send the whole memory
+    /// How often to send the whole memory, or the state of all units
     #[clap(long, default_value_t = 1)]
     pub passes: u32,
 
@@ -78,15 +88,28 @@ pub struct WorkloadOptions {
     pub channels: u32,
 
     /// The number of threads per channel that write to the memory of the
-    /// destination
+    /// destination. The workload "generations" uses one
     #[clap(long, default_value_t = 1)]
     pub writers: u32,
+
+    /// The number of units of the workload "state"
+    #[clap(long, default_value_t = UNITS)]
+    pub units: u32,
+
+    /// The number of generations of the workload "generations"
+    #[clap(long, default_value_t = GENERATIONS)]
+    pub generations: u32,
 
     /// Do not write the data to the memory of the destination, and do not
     /// compare it
     #[clap(long)]
     pub discard: bool,
 }
+
+/// The number of units with state in a typical VM.
+const UNITS: u32 = 42;
+
+const GENERATIONS: u32 = 100;
 
 impl Default for WorkloadOptions {
     fn default() -> Self {
@@ -100,6 +123,8 @@ impl Default for WorkloadOptions {
             range_size: None,
             channels: 1,
             writers: 1,
+            units: UNITS,
+            generations: GENERATIONS,
             discard: false,
         }
     }
@@ -170,6 +195,39 @@ pub struct Outcome {
     pub source: NodeReport,
     pub destination: NodeReport,
     pub latency: Option<LatencyReport>,
+    /// The duration of the operations that a workload measures, by their name.
+    pub times: BTreeMap<String, Distribution>,
+}
+
+/// A workload that is ready to run.
+pub struct Source {
+    pub options: WorkloadOptions,
+    /// `None` if the workload uses no guest memory.
+    memory: Option<memory::Source>,
+}
+
+impl Source {
+    /// Prepares a workload.
+    pub fn new(options: &WorkloadOptions) -> anyhow::Result<Self> {
+        anyhow::ensure!(options.passes != 0, "the number of passes must not be zero");
+        let memory = match options.workload {
+            WorkloadKind::State => None,
+            _ => Some(memory::Source::new(options)?),
+        };
+        Ok(Self {
+            options: options.clone(),
+            memory,
+        })
+    }
+
+    /// Returns the memory that the transport must use.
+    pub fn guest_memory(&self) -> Option<GuestMemory> {
+        self.memory.as_ref().map(|source| source.memory.clone())
+    }
+
+    fn memory(&self) -> &memory::Source {
+        self.memory.as_ref().expect("the workload uses memory")
+    }
 }
 
 /// Runs a workload on the source.
@@ -179,14 +237,26 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     let Response::Ready = call(&sender, &start).await? else {
         anyhow::bail!("unexpected response");
     };
-    let probe = match source.options.workload {
-        WorkloadKind::Memory => None,
-        WorkloadKind::Latency => Some(latency::Probe::start(&instance).await?),
-    };
-    let report = source.run(&instance).await?;
-    let latency = match probe {
-        Some(probe) => Some(probe.finish().await?),
-        None => None,
+    let mut latency = None;
+    let mut times = BTreeMap::new();
+    let report = match source.options.workload {
+        WorkloadKind::Memory => source.memory().run(&instance).await?,
+        WorkloadKind::Latency => {
+            let probe = latency::Probe::start(&instance).await?;
+            let report = source.memory().run(&instance).await?;
+            latency = Some(probe.finish().await?);
+            report
+        }
+        WorkloadKind::State => {
+            let (report, units) = state::send(&instance, &source.options).await?;
+            times.insert("state of a unit".into(), units.into());
+            report
+        }
+        WorkloadKind::Generations => {
+            let (report, starts) = generations::send(&instance, source.memory()).await?;
+            times.insert("start of a generation".into(), starts.into());
+            report
+        }
     };
     // The bounds count only if the user states what the network guarantees.
     anyhow::ensure!(
@@ -195,7 +265,7 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
         report.transport.control_delay_exceeded
     );
     let finish = Request::Finish {
-        checksum: source.checksum,
+        checksum: source.memory.as_ref().and_then(|source| source.checksum),
     };
     let Response::Report(destination) = call(&sender, &finish).await? else {
         anyhow::bail!("unexpected response");
@@ -207,6 +277,7 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
         source: report,
         destination: *destination,
         latency,
+        times,
     })
 }
 
@@ -216,6 +287,7 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
     let Some((Request::Start(options), message)) = next_request(&mut receiver).await? else {
         anyhow::bail!("unexpected request");
     };
+    let workload = options.workload;
     let destination = match memory::Destination::new(options) {
         Ok(destination) => destination,
         Err(error) => {
@@ -223,16 +295,18 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
             return Err(error);
         }
     };
-    let workload = destination.options.workload;
     respond(message, &Response::Ready).await?;
-    let responder = match workload {
-        WorkloadKind::Memory => None,
-        WorkloadKind::Latency => Some(latency::respond(&instance).await?),
+    let report = match workload {
+        WorkloadKind::Memory => destination.run(&instance).await?,
+        WorkloadKind::Latency => {
+            let responder = latency::respond(&instance).await?;
+            let report = destination.run(&instance).await?;
+            responder.await?;
+            report
+        }
+        WorkloadKind::State => state::receive(&instance, &destination.options).await?,
+        WorkloadKind::Generations => generations::receive(&instance, &destination).await?,
     };
-    let report = destination.run(&instance).await?;
-    if let Some(responder) = responder {
-        responder.await?;
-    }
     let Some((Request::Finish { checksum }, message)) = next_request(&mut receiver).await? else {
         anyhow::bail!("unexpected request");
     };

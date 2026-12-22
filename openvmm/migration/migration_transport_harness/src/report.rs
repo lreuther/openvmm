@@ -10,6 +10,7 @@ use crate::TransportOptions;
 use crate::WorkloadOptions;
 use serde::Deserialize;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 
@@ -29,6 +30,8 @@ pub struct RunReport {
     pub goodput_gbps: f64,
     /// The latency of requests, if the workload measures it.
     pub latency: Option<LatencyReport>,
+    /// The duration of the operations that the workload measures, by their name.
+    pub times: BTreeMap<String, Distribution>,
     /// Whether the destination compared the data.
     pub verified: bool,
     /// The measurement of the source.
@@ -43,7 +46,7 @@ fn write_times(f: &mut fmt::Formatter<'_>, name: &str, times: &Distribution) -> 
     }
     writeln!(
         f,
-        "round trips of {name}: median {:.0} us, 99% {:.0} us, 99.9% {:.0} us, \
+        "{name}: median {:.0} us, 99% {:.0} us, 99.9% {:.0} us, \
          maximum {:.0} us ({} samples)",
         times.p50, times.p99, times.p99_9, times.max, times.count,
     )
@@ -62,12 +65,15 @@ impl Display for RunReport {
         )?;
         write_times(
             f,
-            "control frames",
+            "round trips of control frames",
             &self.source.transport.control_round_trips,
         )?;
         if let Some(latency) = &self.latency {
-            write_times(f, "requests, idle", &latency.idle)?;
-            write_times(f, "requests, loaded", &latency.loaded)?;
+            write_times(f, "round trips of requests, idle", &latency.idle)?;
+            write_times(f, "round trips of requests, loaded", &latency.loaded)?;
+        }
+        for (name, times) in &self.times {
+            write_times(f, name, times)?;
         }
         let transport = &self.source.transport;
         if let Some((outbound, inbound)) = transport

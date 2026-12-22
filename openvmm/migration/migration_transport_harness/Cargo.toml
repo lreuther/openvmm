@@ -22,6 +22,7 @@ anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 fs-err.workspace = true
 futures.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 tracing.workspace = true

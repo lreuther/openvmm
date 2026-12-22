@@ -150,6 +150,45 @@ async fn latency_under_load(driver: DefaultDriver) {
     assert!(error.contains("exceeded the bounds"), "{error}");
 }
 
+#[async_test]
+async fn state_of_many_units(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::State,
+        passes: 2,
+        ..Default::default()
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(2), &workload)
+            .await
+            .unwrap();
+        assert_eq!(report.times["state of a unit"].count, 2 * 42);
+        assert_eq!(report.source.messages, report.destination.messages);
+        assert_eq!(report.source.data_bytes, report.destination.data_bytes);
+        assert!(report.source.data_bytes > 4 * MIB);
+    }
+}
+
+/// The destination checks that no state arrives before its guest memory.
+#[async_test]
+async fn generations_under_load(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::Generations,
+        generations: 30,
+        ..memory(32 * MIB)
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(3), &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        assert_eq!(report.times["start of a generation"].count, 30);
+        assert_eq!(report.source.messages, report.destination.messages);
+        assert!(report.source.data_bytes >= 32 * MIB);
+    }
+}
+
 /// The destination is another process, which gets its sockets through mesh.
 #[async_test]
 async fn memory_between_two_processes(driver: DefaultDriver) {
