@@ -5,9 +5,11 @@
 
 use crate::Channel;
 use crate::ChannelConfig;
+use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelOpenError;
 use crate::CompressionPolicy;
+use crate::DependencyError;
 use crate::FatalError;
 use crate::InstanceConfig;
 use crate::NegotiatedConfig;
@@ -20,6 +22,7 @@ use crate::backend::Backend;
 use crate::backend::BackendContext;
 use crate::backend::BackendDescription;
 use crate::backend::IoLimits;
+use crate::channel::generation;
 use crate::channel::table;
 use crate::control::RESERVED_BUFFERS;
 use crate::core::Core;
@@ -175,6 +178,22 @@ impl TransportInstance {
         config: ChannelConfig,
     ) -> Result<Channel, ChannelOpenError> {
         table::open(&self.core, key, config).await
+    }
+
+    /// Declares that generations of `channel` start only after the previous
+    /// generation of each channel in `on` is complete. Replaces earlier
+    /// dependencies of `channel`.
+    ///
+    /// The dependencies relate the directions in which this node sends. They
+    /// can change only while no
+    /// [`begin_generation`](crate::ChannelSender::begin_generation) of `channel`
+    /// is pending.
+    pub fn set_generation_dependencies(
+        &self,
+        channel: ChannelId,
+        on: &[ChannelId],
+    ) -> Result<(), DependencyError> {
+        generation::set_dependencies(&self.core, channel, on)
     }
 
     /// Ends the instance gracefully.

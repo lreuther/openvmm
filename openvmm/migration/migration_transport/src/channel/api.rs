@@ -5,7 +5,6 @@
 
 use super::ChannelShared;
 use super::SendClose;
-use super::frames::Payload;
 use crate::ChannelId;
 use crate::ChannelKey;
 use crate::Message;
@@ -15,8 +14,10 @@ use crate::TransportError;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::sync::receive::Arrival;
+use crate::sync::send::Commit;
 use crate::sync::send::Cutoff;
 use crate::sync::send::Outcome;
+use crate::sync::send::Target;
 use crate::wake::WakeList;
 use migration_transport_protocol::control::CloseMode;
 use std::fmt;
@@ -100,7 +101,7 @@ impl Debug for ChannelSender {
 }
 
 impl ChannelSender {
-    fn channel(&self) -> &Arc<ChannelShared> {
+    pub(super) fn channel(&self) -> &Arc<ChannelShared> {
         &self.0.0
     }
 
@@ -144,11 +145,11 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let credit = Admission::new(channel).await?;
-        let sequence = credit.send(payload, options, None)?;
+        let commit = channel.admit(&mut None).await?;
+        channel.send_message(commit, false, payload, options);
         Ok(SendTicket {
             channel: channel.clone(),
-            sequence,
+            sequence: commit.sequence,
         })
     }
 
@@ -179,12 +180,13 @@ impl ChannelSender {
             .acquire()
             .await
             .map_err(|_| channel.send_error())?;
-        let response = Returned::new(channel, response);
+        let mut response = Returned::new(channel, response);
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let credit = Admission::new(channel).await?;
-        let sequence = credit.send(payload, options, Some(response.take()))?;
+        let commit = channel.admit(&mut response.buffer).await?;
+        channel.send_message(commit, true, payload, options);
+        let sequence = commit.sequence;
 
         let request = PendingRequest { channel, sequence };
         let outcome =
@@ -223,6 +225,17 @@ impl ChannelSender {
 }
 
 impl ChannelShared {
+    /// Waits until a message can be sent, and assigns its place in the sequence
+    /// of the channel. Takes `response` if it returns a value.
+    async fn admit(&self, response: &mut Option<PoolBuffer>) -> Result<Commit, TransportError> {
+        loop {
+            let credit = Admission::new(self).await?;
+            if let Some(commit) = credit.commit(response)? {
+                return Ok(commit);
+            }
+        }
+    }
+
     /// Closes the sending direction gracefully.
     pub(super) async fn finish(self: &Arc<Self>) -> Result<(), TransportError> {
         let cutoff = {
@@ -499,14 +512,17 @@ struct Credit<'a> {
 }
 
 impl Credit<'_> {
-    fn send(
+    /// Returns `None` if the message must wait again.
+    fn commit(
         mut self,
-        payload: Payload,
-        options: &SendOptions,
-        response: Option<PoolBuffer>,
-    ) -> Result<u64, TransportError> {
+        response: &mut Option<PoolBuffer>,
+    ) -> Result<Option<Commit>, TransportError> {
         let channel = self.channel.take().expect("credit is used once");
-        channel.send_message(payload, options, response)
+        let mut wakes = WakeList::new();
+        let mut state = channel.state.lock();
+        let commit = state.send.commit(response, &mut wakes)?;
+        state.tokens += u64::from(commit.is_some());
+        Ok(commit)
     }
 }
 
@@ -556,9 +572,10 @@ impl Future for CutoffWait<'_> {
     ) -> Poll<Self::Output> {
         let this = &mut *self;
         let mut state = this.channel.state.lock();
+        let target = Target::Cutoff(this.cutoff);
         state
             .send
-            .poll_reached(this.cutoff, &mut this.waiter, cx.waker())
+            .poll_reached(target, &mut this.waiter, cx.waker())
     }
 }
 
@@ -600,10 +617,6 @@ impl<'a> Returned<'a> {
             channel,
             buffer: Some(buffer),
         }
-    }
-
-    fn take(mut self) -> PoolBuffer {
-        self.buffer.take().expect("buffer is taken once")
     }
 }
 

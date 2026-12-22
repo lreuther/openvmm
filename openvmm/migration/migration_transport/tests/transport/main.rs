@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod channel;
+mod generations;
 mod instance;
 mod requests;
 mod support;

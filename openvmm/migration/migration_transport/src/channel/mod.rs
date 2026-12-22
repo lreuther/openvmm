@@ -5,6 +5,7 @@
 
 mod api;
 mod frames;
+pub(crate) mod generation;
 pub(crate) mod table;
 
 pub use api::ABANDONED;
@@ -13,6 +14,8 @@ pub use api::ChannelReceiver;
 pub use api::ChannelSender;
 pub use api::ReceivedMessage;
 pub use api::SendTicket;
+pub use generation::DependencyError;
+pub use generation::GenerationRequests;
 
 use crate::ChannelConfig;
 use crate::ChannelId;
@@ -47,8 +50,9 @@ use std::task::Waker;
 /// The state of a channel that its users and the backend share.
 ///
 /// Lock order: the lock of the channel table, then the lock of a channel, then
-/// the locks of the control queue and the buffer pools. No code of the user
-/// runs under a lock.
+/// the locks of the control queue and the buffer pools. The locks of two
+/// channels are never held at the same time. No code of the user runs under a
+/// lock.
 pub(crate) struct ChannelShared {
     core: Arc<Core>,
     id: ChannelId,
@@ -73,6 +77,9 @@ struct PeerSide {
 struct ChannelState {
     send: SendState<PoolBuffer>,
     receive: ReceiveState<PoolBuffer>,
+    /// The channels whose generations must end before one of this channel
+    /// starts. They never form a cycle.
+    dependencies: Vec<Arc<ChannelShared>>,
     /// How this node closes its direction.
     send_close: SendClose,
     /// A node closed its direction with a reset.
@@ -121,6 +128,7 @@ impl ChannelShared {
                         max_delay: ack.max_delay,
                     },
                 }),
+                dependencies: Vec::new(),
                 send_close: SendClose::Open,
                 is_reset: false,
                 tokens: 0,
@@ -326,6 +334,7 @@ impl ChannelShared {
 
     /// Removes the channel when no more frames can arrive or be sent.
     fn check_retired(self: &Arc<Self>) {
+        let _dependencies;
         {
             let mut state = self.state.lock();
             let is_done = state.send_close == SendClose::Closed
@@ -338,6 +347,7 @@ impl ChannelShared {
                 return self.check_unbound();
             }
             state.retired = true;
+            _dependencies = std::mem::take(&mut state.dependencies);
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);

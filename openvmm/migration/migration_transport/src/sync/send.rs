@@ -3,9 +3,11 @@
 
 //! The sending side of a channel.
 
+use crate::ChannelId;
 use crate::ChannelViolation;
 use crate::TransportError;
 use crate::wake::WakeList;
+use crate::wake::register;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -17,6 +19,25 @@ use std::task::Waker;
 pub(crate) struct Cutoff {
     /// The last message before the point.
     sequence: u64,
+}
+
+/// What an operation waits for.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// All messages and requests before the point are complete.
+    Cutoff(Cutoff),
+    /// The generation is ended, and all its messages and requests are complete.
+    Generation(u64),
+}
+
+/// A request to end the generations of a channel.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GenerationRequest {
+    /// The channel can end all generations up to and including this one.
+    pub end_through: u64,
+    /// The channel that waits for it.
+    pub requested_by: ChannelId,
 }
 
 /// The end of a request.
@@ -33,6 +54,7 @@ pub(crate) enum Outcome<B> {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) struct Commit {
     pub sequence: u64,
+    pub generation: u64,
     /// Whether this message used the last credit.
     pub credit_exhausted: bool,
 }
@@ -54,6 +76,21 @@ struct Request<B> {
 struct Waiter {
     id: u64,
     waker: Waker,
+    /// The barrier that the operation waited for is withdrawn.
+    cancelled: bool,
+}
+
+/// Generations that ended together.
+struct EndedGenerations {
+    /// The last one.
+    through: u64,
+    cutoff: Cutoff,
+}
+
+/// A generation that waits for the dependencies of the channel.
+struct Barrier {
+    generation: u64,
+    waker: Option<Waker>,
 }
 
 /// The state of the direction in which this node sends. `B` is the type of the
@@ -73,8 +110,19 @@ pub(crate) struct SendState<B> {
     reserved: u64,
     /// Sends that wait for a credit, in FIFO order.
     waiters: VecDeque<Waiter>,
-    cutoff_waiters: Vec<(Cutoff, Waiter)>,
+    target_waiters: Vec<(Target, Waiter)>,
     next_waiter: u64,
+    /// The generation of the next message.
+    generation: u64,
+    /// The last generation that accepts no more messages.
+    ended: Option<u64>,
+    /// Ended generations that are not complete, in order.
+    incomplete: VecDeque<EndedGenerations>,
+    /// The next generation, if its start is pending.
+    barrier: Option<Barrier>,
+    /// The highest request to end generations.
+    generation_request: Option<GenerationRequest>,
+    request_waiters: Vec<Waker>,
     /// Requests without a terminal frame.
     requests: BTreeMap<u64, Request<B>>,
     /// Ends of requests that the callers did not take yet.
@@ -95,8 +143,14 @@ impl<B> SendState<B> {
             in_flight: VecDeque::new(),
             reserved: 0,
             waiters: VecDeque::new(),
-            cutoff_waiters: Vec::new(),
+            target_waiters: Vec::new(),
             next_waiter: 0,
+            generation: 0,
+            ended: None,
+            incomplete: VecDeque::new(),
+            barrier: None,
+            generation_request: None,
+            request_waiters: Vec::new(),
             requests: BTreeMap::new(),
             outcomes: HashMap::new(),
             closed: None,
@@ -133,19 +187,27 @@ impl<B> SendState<B> {
         Waiter {
             id: self.next_waiter,
             waker: waker.clone(),
+            cancelled: false,
         }
+    }
+
+    /// Returns whether the current generation accepts messages.
+    fn is_generation_open(&self) -> bool {
+        self.ended < Some(self.generation)
     }
 
     /// Wakes the first waiting send if it can continue.
     fn wake_next(&self, wakes: &mut WakeList) {
         if self.credits() != 0
+            && self.is_generation_open()
             && let Some(waiter) = self.waiters.front()
         {
             wakes.push(waiter.waker.clone());
         }
     }
 
-    /// Reserves a credit. `waiter` is the state of the caller between calls.
+    /// Reserves a credit while the current generation accepts messages.
+    /// `waiter` is the state of the caller between calls.
     ///
     /// The caller must then call [`Self::commit`] or [`Self::release`], or
     /// [`Self::cancel_wait`] if it does not wait until this returns.
@@ -160,11 +222,19 @@ impl<B> SendState<B> {
             return Poll::Ready(Err(error.clone()));
         }
         let position = waiter.and_then(|id| self.waiters.iter().position(|w| w.id == id));
+        if let Some(position) = position
+            && self.waiters[position].cancelled
+        {
+            self.waiters.remove(position);
+            *waiter = None;
+            self.wake_next(wakes);
+            return Poll::Ready(Err(TransportError::Cancelled));
+        }
         let is_next = match position {
             Some(position) => position == 0,
             None => self.waiters.is_empty(),
         };
-        if is_next && self.credits() != 0 {
+        if is_next && self.credits() != 0 && self.is_generation_open() {
             if position.is_some() {
                 self.waiters.pop_front();
             }
@@ -198,17 +268,31 @@ impl<B> SendState<B> {
 
     /// Uses a reserved credit to send a message. `request` contains the buffer
     /// for the response if the message is a request.
-    pub fn commit(&mut self, request: Option<B>) -> Result<Commit, TransportError> {
-        self.reserved -= 1;
+    ///
+    /// Returns `None` if the generation ended since the credit was reserved.
+    /// The credit is then released, and the message must wait again, because it
+    /// belongs to a later generation.
+    pub fn commit(
+        &mut self,
+        request: &mut Option<B>,
+        wakes: &mut WakeList,
+    ) -> Result<Option<Commit>, TransportError> {
         if let Some(error) = &self.closed {
-            return Err(error.clone());
+            let error = error.clone();
+            self.release(wakes);
+            return Err(error);
         }
+        if !self.is_generation_open() {
+            self.release(wakes);
+            return Ok(None);
+        }
+        self.reserved -= 1;
         self.committed += 1;
         self.in_flight.push_back(InFlight {
             on_wire: false,
             waker: None,
         });
-        if let Some(buffer) = request {
+        if let Some(buffer) = request.take() {
             self.requests.insert(
                 self.committed,
                 Request {
@@ -218,10 +302,11 @@ impl<B> SendState<B> {
                 },
             );
         }
-        Ok(Commit {
+        Ok(Some(Commit {
             sequence: self.committed,
+            generation: self.generation,
             credit_exhausted: self.credits() == 0,
-        })
+        }))
     }
 
     /// Records that the backend starts to send a message.
@@ -294,7 +379,7 @@ impl<B> SendState<B> {
         }
     }
 
-    fn is_reached(&self, cutoff: Cutoff) -> bool {
+    fn is_complete(&self, cutoff: Cutoff) -> bool {
         self.processed_through >= cutoff.sequence
             && self
                 .requests
@@ -302,36 +387,66 @@ impl<B> SendState<B> {
                 .is_none_or(|(&sequence, _)| sequence > cutoff.sequence)
     }
 
+    fn is_reached(&self, target: Target) -> bool {
+        match target {
+            Target::Cutoff(cutoff) => self.is_complete(cutoff),
+            // The cutoff of a generation is the one of the first entry that
+            // contains it.
+            Target::Generation(generation) => {
+                self.ended >= Some(generation)
+                    && self
+                        .incomplete
+                        .iter()
+                        .find(|entry| entry.through >= generation)
+                        .is_none_or(|entry| self.is_complete(entry.cutoff))
+            }
+        }
+    }
+
     fn wake_reached(&mut self, wakes: &mut WakeList) {
-        for (cutoff, waiter) in &self.cutoff_waiters {
-            if self.is_reached(*cutoff) {
+        while let Some(entry) = self.incomplete.front()
+            && self.is_complete(entry.cutoff)
+        {
+            self.incomplete.pop_front();
+        }
+        for (target, waiter) in &self.target_waiters {
+            if self.is_reached(*target) {
                 wakes.push(waiter.waker.clone());
             }
         }
     }
 
-    /// Waits until all operations before `cutoff` are complete.
+    /// Waits until `target` is reached. `waiter` is the state of the caller
+    /// between calls.
+    ///
+    /// The caller must call [`Self::cancel_reached`] if it does not wait until
+    /// this returns.
     pub fn poll_reached(
         &mut self,
-        cutoff: Cutoff,
+        target: Target,
         waiter: &mut Option<u64>,
         waker: &Waker,
     ) -> Poll<Result<(), TransportError>> {
-        let result = if self.is_reached(cutoff) {
+        // A failed channel never satisfies a barrier, because its data can be
+        // incomplete.
+        let is_barrier = matches!(target, Target::Generation(_));
+        let result = if let Some(error) = self.failure.as_ref().filter(|_| is_barrier) {
+            Err(error.clone())
+        } else if self.is_reached(target) {
             Ok(())
         } else if let Some(error) = &self.failure {
             Err(error.clone())
         } else {
             let position = self
-                .cutoff_waiters
+                .target_waiters
                 .iter()
                 .position(|(_, w)| Some(w.id) == *waiter);
             match position {
-                Some(position) => self.cutoff_waiters[position].1.waker.clone_from(waker),
+                Some(position) => self.target_waiters[position].1.waker.clone_from(waker),
                 None => {
                     let new = self.new_waiter(waker);
                     *waiter = Some(new.id);
-                    self.cutoff_waiters.push((cutoff, new));
+                    self.target_waiters.push((target, new));
                 }
             }
             return Poll::Pending;
@@ -342,9 +457,123 @@ impl<B> SendState<B> {
         Poll::Ready(result)
     }
 
-    /// Ends a wait for a cutoff.
+    /// Ends a wait for a target.
     pub fn cancel_reached(&mut self, id: u64) {
-        self.cutoff_waiters.retain(|(_, waiter)| waiter.id != id);
+        self.target_waiters.retain(|(_, waiter)| waiter.id != id);
+    }
+
+    // --- Generations ---
+
+    /// Ends all generations up to `generation`. Later messages belong to a
+    /// later generation. Does nothing if the generation is ended already.
+    pub fn end_generation(&mut self, generation: u64, wakes: &mut WakeList) {
+        if self.ended >= Some(generation) {
+            return;
+        }
+        self.ended = Some(generation);
+        self.incomplete.push_back(EndedGenerations {
+            through: generation,
+            cutoff: self.cutoff(),
+        });
+        self.wake_reached(wakes);
+    }
+
+    /// Prepares the start of a generation, and ends the ones before it. All
+    /// messages now wait for [`Self::open_generation`].
+    pub fn start_barrier(
+        &mut self,
+        generation: u64,
+        wakes: &mut WakeList,
+    ) -> Result<(), TransportError> {
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+        if self.barrier.is_some() {
+            return Err(TransportError::InvalidArgument(
+                "another generation is about to start",
+            ));
+        }
+        if generation <= self.generation || Some(generation) <= self.ended {
+            return Err(TransportError::InvalidArgument(
+                "generations must increase, and an ended one cannot start",
+            ));
+        }
+        self.end_generation(generation - 1, wakes);
+        self.barrier = Some(Barrier {
+            generation,
+            waker: None,
+        });
+        Ok(())
+    }
+
+    pub fn has_barrier(&self) -> bool {
+        self.barrier.is_some()
+    }
+
+    /// Checks whether the channel failed or closed while its barrier is
+    /// pending. Registers `waker` for this event.
+    pub fn check_barrier(&mut self, waker: &Waker) -> Result<(), TransportError> {
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+        let barrier = self.barrier.as_mut().expect("a barrier is pending");
+        barrier.waker = Some(waker.clone());
+        Ok(())
+    }
+
+    /// Starts the generation of the pending barrier.
+    pub fn open_generation(&mut self, wakes: &mut WakeList) {
+        let barrier = self.barrier.take().expect("a barrier is pending");
+        self.generation = barrier.generation;
+        self.wake_next(wakes);
+    }
+
+    /// Withdraws the pending barrier. The messages that wait for it fail. The
+    /// generations that it ended stay ended.
+    pub fn withdraw_barrier(&mut self, wakes: &mut WakeList) {
+        self.barrier = None;
+        for waiter in &mut self.waiters {
+            waiter.cancelled = true;
+            wakes.push(waiter.waker.clone());
+        }
+    }
+
+    /// Records that another channel waits for the end of generations.
+    pub fn request_generation_end(&mut self, request: GenerationRequest, wakes: &mut WakeList) {
+        let through = Some(request.end_through);
+        let current = self.generation_request.map(|request| request.end_through);
+        if through > self.ended && through > current {
+            self.generation_request = Some(request);
+            wakes.extend(self.request_waiters.drain(..));
+        }
+    }
+
+    /// Returns the highest request.
+    pub fn generation_request(&self) -> Option<GenerationRequest> {
+        self.generation_request
+    }
+
+    /// Waits for a request to end a generation after `last`.
+    pub fn poll_generation_request(
+        &mut self,
+        last: Option<u64>,
+        waker: &Waker,
+    ) -> Poll<Result<GenerationRequest, TransportError>> {
+        if let Some(error) = &self.closed {
+            return Poll::Ready(Err(error.clone()));
+        }
+        if let Some(request) = self.generation_request
+            && Some(request.end_through) > last
+        {
+            return Poll::Ready(Ok(request));
+        }
+        register(&mut self.request_waiters, waker);
+        Poll::Pending
+    }
+
+    /// Returns whether no barrier can wait for this channel any more.
+    pub fn is_finished(&self) -> bool {
+        self.ended == Some(u64::MAX) && self.incomplete.is_empty() && self.failure.is_none()
     }
 
     /// Takes the buffer for the terminal frame of a request.
@@ -394,19 +623,27 @@ impl<B> SendState<B> {
         }
     }
 
+    /// Wakes the operations that end when no more messages are accepted.
+    fn wake_closed(&mut self, wakes: &mut WakeList) {
+        wakes.extend(self.waiters.drain(..).map(|waiter| waiter.waker));
+        wakes.extend(self.request_waiters.drain(..));
+        wakes.extend(self.barrier.as_mut().and_then(|b| b.waker.take()));
+    }
+
     /// Stops accepting messages. The messages in flight are still processed.
     pub fn close(&mut self, error: TransportError, wakes: &mut WakeList) {
         self.closed.get_or_insert(error);
-        wakes.extend(self.waiters.drain(..).map(|waiter| waiter.waker));
+        self.end_generation(u64::MAX, wakes);
+        self.wake_closed(wakes);
     }
 
     /// Fails all operations except for requests that the peer still answers.
     pub fn fail(&mut self, error: TransportError, wakes: &mut WakeList) {
         self.closed = Some(error.clone());
         self.failure.get_or_insert(error);
-        wakes.extend(self.waiters.drain(..).map(|waiter| waiter.waker));
+        self.wake_closed(wakes);
         wakes.extend(self.in_flight.iter_mut().filter_map(|m| m.waker.take()));
-        wakes.extend(self.cutoff_waiters.iter().map(|(_, w)| w.waker.clone()));
+        wakes.extend(self.target_waiters.iter().map(|(_, w)| w.waker.clone()));
     }
 
     /// Ends all requests with an error.
@@ -432,13 +669,23 @@ mod tests {
         match state.poll_reserve(&mut waiter, noop(), &mut wakes) {
             Poll::Ready(result) => {
                 result.unwrap();
-                Some(state.commit(None).unwrap())
+                state.commit(&mut None, &mut wakes).unwrap()
             }
             Poll::Pending => {
                 state.cancel_wait(waiter.unwrap(), &mut wakes);
                 None
             }
         }
+    }
+
+    /// Checks a target without waiting for it. An error counts as reached.
+    fn is_reached(state: &mut SendState<()>, target: Target) -> bool {
+        let mut waiter = None;
+        let result = state.poll_reached(target, &mut waiter, noop());
+        if let Some(id) = waiter {
+            state.cancel_reached(id);
+        }
+        result.is_ready()
     }
 
     fn ack(state: &mut SendState<()>, through: u64) -> Result<(), ChannelViolation> {
@@ -518,16 +765,10 @@ mod tests {
     fn cutoff_covers_messages_and_requests_before_it() {
         let mut state = SendState::new(4);
         let mut wakes = WakeList::new();
-        let reached = |state: &mut SendState<()>, cutoff| {
-            let mut waiter = None;
-            let result = state.poll_reached(cutoff, &mut waiter, noop());
-            if let Some(id) = waiter {
-                state.cancel_reached(id);
-            }
-            result.is_ready()
-        };
+        let reached = |state: &mut SendState<()>, cutoff| is_reached(state, Target::Cutoff(cutoff));
         assert!(state.poll_reserve(&mut None, noop(), &mut wakes).is_ready());
-        let request = state.commit(Some(())).unwrap().sequence;
+        let request = state.commit(&mut Some(()), &mut wakes).unwrap().unwrap();
+        let request = request.sequence;
         let cutoff = state.cutoff();
         try_send(&mut state).unwrap();
         state.on_wire(1);
@@ -557,7 +798,7 @@ mod tests {
         let mut wakes = WakeList::new();
         assert!(state.poll_reserve(&mut None, noop(), &mut wakes).is_ready());
         try_send(&mut state).unwrap();
-        state.commit(Some(())).unwrap();
+        state.commit(&mut Some(()), &mut wakes).unwrap().unwrap();
         // Message 1 is no request, and message 2 is not on the wire.
         state.on_wire(1);
         for sequence in [0, 1, 2, 3] {
@@ -580,7 +821,7 @@ mod tests {
         state.close(TransportError::ChannelClosed, &mut wakes);
         // A send that waited for something else after its credit fails.
         assert!(matches!(
-            state.commit(None),
+            state.commit(&mut None, &mut wakes),
             Err(TransportError::ChannelClosed)
         ));
         assert!(state.poll_processed(1, noop()).is_pending());
@@ -599,5 +840,104 @@ mod tests {
                 sequence: 2
             }))
         ));
+    }
+    #[test]
+    fn generation_is_complete_when_it_ended_and_is_processed() {
+        let mut state = SendState::new(8);
+        let mut wakes = WakeList::new();
+        let generation = Target::Generation;
+        assert_eq!(try_send(&mut state).unwrap().generation, 0);
+        state.on_wire(1);
+        ack(&mut state, 1).unwrap();
+        // More messages can follow.
+        assert!(!is_reached(&mut state, generation(0)));
+
+        try_send(&mut state).unwrap();
+        state.end_generation(0, &mut wakes);
+        assert!(try_send(&mut state).is_none());
+        assert!(!is_reached(&mut state, generation(0)));
+        state.on_wire(2);
+        ack(&mut state, 2).unwrap();
+        assert!(is_reached(&mut state, generation(0)));
+        assert!(!is_reached(&mut state, generation(1)));
+
+        // Generations 1 and 2 are skipped, so they end with the cutoff of 0.
+        state.start_barrier(3, &mut wakes).unwrap();
+        assert!(is_reached(&mut state, generation(2)));
+        assert!(try_send(&mut state).is_none());
+        state.open_generation(&mut wakes);
+        assert_eq!(try_send(&mut state).unwrap().generation, 3);
+        // The later message does not change the earlier cutoffs.
+        assert!(is_reached(&mut state, generation(2)));
+        state.end_generation(5, &mut wakes);
+        state.end_generation(4, &mut wakes);
+        assert!(!is_reached(&mut state, generation(3)));
+        assert!(!is_reached(&mut state, generation(5)));
+        state.on_wire(3);
+        ack(&mut state, 3).unwrap();
+        assert!(is_reached(&mut state, generation(5)));
+        assert!(!is_reached(&mut state, generation(6)));
+    }
+
+    #[test]
+    fn generations_only_increase() {
+        let mut state = SendState::<()>::new(1);
+        let mut wakes = WakeList::new();
+        let invalid = |result| matches!(result, Err(TransportError::InvalidArgument(_)));
+        assert!(invalid(state.start_barrier(0, &mut wakes)));
+        state.end_generation(2, &mut wakes);
+        assert!(invalid(state.start_barrier(2, &mut wakes)));
+        state.start_barrier(3, &mut wakes).unwrap();
+        // Only one at a time.
+        assert!(invalid(state.start_barrier(4, &mut wakes)));
+        state.open_generation(&mut wakes);
+        assert!(invalid(state.start_barrier(3, &mut wakes)));
+        state.start_barrier(u64::MAX, &mut wakes).unwrap();
+    }
+
+    #[test]
+    fn credit_of_an_ended_generation_is_released() {
+        let mut state = SendState::new(1);
+        let mut wakes = WakeList::new();
+        assert!(state.poll_reserve(&mut None, noop(), &mut wakes).is_ready());
+        state.end_generation(0, &mut wakes);
+        let mut request = Some(());
+        assert_eq!(state.commit(&mut request, &mut wakes).unwrap(), None);
+        // The buffer for the response stays with the caller.
+        assert!(request.is_some());
+        state.start_barrier(1, &mut wakes).unwrap();
+        state.open_generation(&mut wakes);
+        let commit = try_send(&mut state).unwrap();
+        assert_eq!((commit.sequence, commit.generation), (1, 1));
+    }
+
+    #[test]
+    fn withdrawn_barrier_cancels_the_messages_that_wait_for_it() {
+        let mut state = SendState::<()>::new(1);
+        let mut wakes = WakeList::new();
+        state.start_barrier(1, &mut wakes).unwrap();
+        let mut early = None;
+        assert!(
+            state
+                .poll_reserve(&mut early, noop(), &mut wakes)
+                .is_pending()
+        );
+        state.withdraw_barrier(&mut wakes);
+        // This one waits for the next barrier.
+        let mut late = None;
+        assert!(
+            state
+                .poll_reserve(&mut late, noop(), &mut wakes)
+                .is_pending()
+        );
+        assert!(matches!(
+            state.poll_reserve(&mut early, noop(), &mut wakes),
+            Poll::Ready(Err(TransportError::Cancelled))
+        ));
+        // The generation that the barrier ended stays ended.
+        assert!(is_reached(&mut state, Target::Generation(0)));
+        state.start_barrier(1, &mut wakes).unwrap();
+        state.open_generation(&mut wakes);
+        assert!(state.poll_reserve(&mut late, noop(), &mut wakes).is_ready());
     }
 }

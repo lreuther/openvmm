@@ -20,6 +20,7 @@ use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::message::GuestRange;
 use crate::sync::receive::Arrival;
+use crate::sync::send::Commit;
 use crate::sync::send::Outcome;
 use crate::wake::WakeList;
 use migration_transport_protocol::extension::ExtensionBytes;
@@ -157,21 +158,14 @@ impl ChannelShared {
         });
     }
 
-    /// Uses a reserved credit to send a message. `response` is the buffer for
-    /// the response if the message is a request.
+    /// Sends a message that has its place in the sequence of the channel.
     pub(super) fn send_message(
         &self,
+        commit: Commit,
+        is_request: bool,
         payload: Payload,
         options: &SendOptions,
-        response: Option<PoolBuffer>,
-    ) -> Result<u64, TransportError> {
-        let is_request = response.is_some();
-        let commit = {
-            let mut state = self.state.lock();
-            let commit = state.send.commit(response)?;
-            state.tokens += 1;
-            commit
-        };
+    ) {
         let flags = FrameFlags::new()
             .with_force_ack(options.force_ack)
             .with_credit_exhausted(commit.credit_exhausted);
@@ -184,6 +178,7 @@ impl ChannelShared {
                 },
                 flags: flags.into_bits().into(),
                 sequence: commit.sequence.into(),
+                generation: commit.generation.into(),
                 ..FrameHeader::new_zeroed()
             },
             payload,
@@ -192,7 +187,6 @@ impl ChannelShared {
                 sequence: commit.sequence,
             },
         );
-        Ok(commit.sequence)
     }
 
     /// Sends the terminal frame of a request, and counts it as processed.

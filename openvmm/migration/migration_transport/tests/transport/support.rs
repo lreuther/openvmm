@@ -273,7 +273,17 @@ pub async fn establish_with_peer(
     config: InstanceConfig,
     capabilities: &[OfferedCapability],
 ) -> (SetupResult, Peer) {
-    let (backend, raw) = LoopbackBackend::with_raw_peer(&LoopbackConfig::default());
+    establish_with_peer_over(driver, &LoopbackConfig::default(), config, capabilities).await
+}
+
+/// Like [`establish_with_peer`], over specific connections.
+pub async fn establish_with_peer_over(
+    driver: &DefaultDriver,
+    loopback: &LoopbackConfig,
+    config: InstanceConfig,
+    capabilities: &[OfferedCapability],
+) -> (SetupResult, Peer) {
+    let (backend, raw) = LoopbackBackend::with_raw_peer(loopback);
     let peer = Peer::new(raw);
     peer.send_hello();
     peer.send_capabilities(capabilities);

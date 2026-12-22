@@ -32,5 +32,8 @@ migration_transport_loopback.workspace = true
 
 test_with_tracing.workspace = true
 
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+loom = { workspace = true, features = ["futures"] }
+
 [lints]
 workspace = true
