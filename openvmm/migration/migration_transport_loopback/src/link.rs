@@ -3,10 +3,12 @@
 
 //! One direction of a connection.
 
+use crate::ControlRecord;
 use crate::Mutation;
 use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FRAME_HEADER_SIZE;
 use migration_transport_protocol::header::FrameHeader;
+use migration_transport_protocol::header::FrameKind;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -65,9 +67,13 @@ struct LinkState {
     paused: bool,
     closed: bool,
     disconnected: bool,
+    /// The number of bytes that the reader has taken.
+    read: u64,
     mutations: Vec<(usize, Mutation)>,
     reader: Option<Waker>,
     writer: Option<Waker>,
+    /// The control frames that were read, if they are recorded.
+    control: Option<Vec<ControlRecord>>,
 }
 
 struct InFlight {
@@ -205,6 +211,7 @@ impl Link {
                 let read = current.written.min(target) - current.read.min(target);
                 current.read += read;
                 state.backlog -= read;
+                state.read += read;
                 if read != 0 {
                     wake(state.writer.take());
                 }
@@ -235,8 +242,20 @@ impl Link {
     /// Reads the payload of the frame that [`Self::receive_head`] returned.
     pub async fn receive_payload(&self) -> Result<Vec<u8>, Disconnected> {
         self.read_to(WireFrame::len).await?;
-        let frame = self.state.lock().frames.pop_front().ok_or(Disconnected)?;
-        Ok(frame.frame.payload)
+        let mut state = self.state.lock();
+        let state = &mut *state;
+        let frame = state.frames.pop_front().ok_or(Disconnected)?.frame;
+        if let Some(control) = &mut state.control {
+            let header =
+                FrameHeader::read_from_bytes(&frame.header).expect("header has a fixed size");
+            if header.frame_type.kind() == Some(FrameKind::Control) {
+                control.push(ControlRecord {
+                    frame_type: header.frame_type,
+                    end: state.read,
+                });
+            }
+        }
+        Ok(frame.payload)
     }
 
     /// Ends the stream after the frames that were sent.
@@ -257,6 +276,24 @@ impl Link {
             [state.reader.take(), state.writer.take()]
         };
         wakers.into_iter().for_each(wake);
+    }
+
+    pub fn record_control_frames(&self) {
+        self.state.lock().control.get_or_insert_default();
+    }
+
+    pub fn take_control_records(&self) -> Vec<ControlRecord> {
+        let mut state = self.state.lock();
+        state
+            .control
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of bytes that the reader has taken.
+    pub fn bytes_read(&self) -> u64 {
+        self.state.lock().read
     }
 
     pub fn set_paused(&self, paused: bool) {

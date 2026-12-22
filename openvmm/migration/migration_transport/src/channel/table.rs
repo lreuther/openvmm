@@ -17,7 +17,10 @@ use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelOpenError;
 use crate::ChannelViolation;
+use crate::ControlDelayBound;
+use crate::ControlDelayBounds;
 use crate::GuestMemoryMode;
+use crate::NegotiatedConfig;
 use crate::ProtocolError;
 use crate::Role;
 use crate::TrafficClass;
@@ -32,6 +35,8 @@ use crate::buffer::PoolBuffer;
 use crate::config::InstanceLimits;
 use crate::config::MAX_CONTROL_CLASS_MESSAGE;
 use crate::core::Core;
+use crate::delay;
+use crate::delay::ChannelTerms;
 use crate::sync::receive::Arrival;
 use crate::wake::WakeList;
 use crate::wake::register;
@@ -246,6 +251,70 @@ impl ChannelTable {
     }
 }
 
+/// Returns what a channel contributes to the bound for the direction into the
+/// node with the receive side `receive`.
+fn delay_terms(
+    id: Option<ChannelId>,
+    class: TrafficClass,
+    receive: &PeerReceive,
+) -> Option<ChannelTerms> {
+    // Without buffers, the other node sends nothing.
+    (receive.buffer_count != 0 || receive.response_buffers != 0).then_some(ChannelTerms {
+        id,
+        class,
+        buffer_size: receive.buffer_size,
+    })
+}
+
+impl ChannelTable {
+    fn outbound_terms(&self) -> impl Iterator<Item = ChannelTerms> {
+        self.channels.values().filter_map(|channel| {
+            let peer = channel.peer.get()?;
+            delay_terms(Some(channel.id), channel.config.class, &peer.receive)
+        })
+    }
+
+    fn inbound_terms(&self) -> impl Iterator<Item = ChannelTerms> {
+        self.channels.values().filter_map(|channel| {
+            let receive = receive_parameters(&channel.config).into();
+            delay_terms(Some(channel.id), channel.config.class, &receive)
+        })
+    }
+}
+
+/// Returns the bounds with the current channels.
+pub(crate) fn delay_bounds(core: &Core) -> ControlDelayBounds {
+    let table = core.table.lock();
+    let negotiated = core.negotiated();
+    ControlDelayBounds {
+        outbound: negotiated.outbound_delay(table.outbound_terms()),
+        inbound: negotiated.inbound_delay(table.inbound_terms()),
+    }
+}
+
+/// Checks that a bound does not exceed the limit of the nodes.
+fn check_delay(
+    core: &Core,
+    bound: impl FnOnce(&NegotiatedConfig) -> ControlDelayBound,
+) -> Result<(), ChannelOpenError> {
+    let negotiated = core.negotiated();
+    match negotiated.delay_limit() {
+        None => Ok(()),
+        Some(limit) => delay::check(&bound(negotiated), limit)
+            .map_err(|bound| ChannelOpenError::ControlDelayLimit { bound, limit }),
+    }
+}
+
+impl From<ReceiveParameters> for PeerReceive {
+    fn from(receive: ReceiveParameters) -> Self {
+        Self {
+            buffer_size: receive.buffer_size,
+            buffer_count: receive.buffer_count,
+            response_buffers: receive.response_buffers,
+        }
+    }
+}
+
 fn agreement(config: &ChannelConfig) -> ChannelAgreement {
     ChannelAgreement {
         guest_memory: config.guest_memory,
@@ -377,6 +446,11 @@ pub(crate) async fn open(
         if table.keys.contains_key(key) {
             return Err(ChannelOpenError::KeyInUse);
         }
+        // The peer sends frames of this size when it knows the channel.
+        check_delay(core, |negotiated| {
+            let new = delay_terms(None, config.class, &parameters.into());
+            negotiated.inbound_delay(table.inbound_terms().chain(new))
+        })?;
         let is_full = table.channels.len() >= limits.max_channels as usize;
         if let Some(proposal) = table.pending.remove(key) {
             let result = if is_full {
@@ -574,6 +648,11 @@ impl ChannelShared {
         receive: &ReceiveParameters,
     ) -> Result<(), ChannelOpenError> {
         let core = &self.core;
+        // The peer checks this, too, so it is only a precaution.
+        check_delay(core, |negotiated| {
+            let new = delay_terms(Some(self.id), self.config.class, &(*receive).into());
+            negotiated.outbound_delay(table.outbound_terms().chain(new))
+        })?;
         let send = &self.config.send;
         let buffer_size = send
             .buffer_size
@@ -588,11 +667,7 @@ impl ChannelShared {
             + total_bytes(receive.buffer_size, receive.response_buffers);
         table.reserve_memory(&core.config.limits, memory)?;
         let connect = || {
-            let peer = PeerReceive {
-                buffer_size: receive.buffer_size,
-                buffer_count: receive.buffer_count,
-                response_buffers: receive.response_buffers,
-            };
+            let peer = PeerReceive::from(*receive);
             core.io()
                 .bind_channel_peer(self.id, &peer)
                 .map_err(open_error)?;

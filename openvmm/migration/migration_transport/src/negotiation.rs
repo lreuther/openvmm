@@ -15,6 +15,9 @@ use crate::Role;
 use crate::SetupError;
 use crate::backend::BackendDescription;
 use crate::backend::CreditOwner;
+use crate::delay;
+use crate::delay::ChannelTerms;
+use crate::delay::ControlDelayBound;
 use migration_transport_protocol::PROTOCOL_VERSION;
 use migration_transport_protocol::block::BlockSize;
 use migration_transport_protocol::capability::Capabilities;
@@ -57,7 +60,37 @@ pub struct NegotiatedConfig {
     pub direct_placement: Option<PlacementOrdering>,
     /// Whether the backend limits the number of messages in flight.
     pub backend_credits: bool,
+    pub(crate) local_control_path: ControlPath,
     pub(crate) peer_control_path: ControlPath,
+}
+
+impl NegotiatedConfig {
+    /// Returns the bound for control frames of this node.
+    pub(crate) fn outbound_delay(
+        &self,
+        channels: impl IntoIterator<Item = ChannelTerms>,
+    ) -> ControlDelayBound {
+        let (local, peer) = (&self.local_control_path, &self.peer_control_path);
+        delay::bound(local, peer, self.compression, channels)
+    }
+
+    /// Returns the bound for control frames of the peer.
+    pub(crate) fn inbound_delay(
+        &self,
+        channels: impl IntoIterator<Item = ChannelTerms>,
+    ) -> ControlDelayBound {
+        let (local, peer) = (&self.local_control_path, &self.peer_control_path);
+        delay::bound(peer, local, self.compression, channels)
+    }
+
+    /// Returns the limit for both bounds, if there is one.
+    pub(crate) fn delay_limit(&self) -> Option<u64> {
+        let limits = [&self.local_control_path, &self.peer_control_path];
+        limits
+            .into_iter()
+            .filter_map(|path| path.control_delay_limit)
+            .min()
+    }
 }
 
 /// Returns the capabilities that this node offers, in the order of their IDs.
@@ -187,6 +220,19 @@ fn combine(local: Capability, peer: Capability) -> Option<Capability> {
     }
 }
 
+/// Replaced by the values of the nodes. Both must send them.
+const NO_CONTROL_PATH: ControlPath = ControlPath {
+    send_backlog: None,
+    receive_backlog: None,
+    uninterrupted_unit: None,
+    control_delay_limit: None,
+    read_ahead: 0,
+    control_buffers: 0,
+    max_control_calls: 0,
+    coalescing_limit: 0,
+    connection_policy: ConnectionPolicy::Shared,
+};
+
 /// Computes the configuration from the capabilities of both nodes.
 pub(crate) fn negotiate(
     version: u32,
@@ -219,17 +265,8 @@ pub(crate) fn negotiate(
         protection: Protection::None,
         direct_placement: None,
         backend_credits: false,
-        peer_control_path: ControlPath {
-            send_backlog: None,
-            receive_backlog: None,
-            uninterrupted_unit: None,
-            control_delay_limit: None,
-            read_ahead: 0,
-            control_buffers: 0,
-            max_control_calls: 0,
-            coalescing_limit: 0,
-            connection_policy: ConnectionPolicy::Shared,
-        },
+        local_control_path: NO_CONTROL_PATH,
+        peer_control_path: NO_CONTROL_PATH,
     };
     let mut peer_policy = None;
     let mut link = None;
@@ -245,13 +282,24 @@ pub(crate) fn negotiate(
             Capability::Generations | Capability::TraceContext => {}
         }
     }
-    let local_policy = local.iter().find_map(|offered| match offered.capability {
-        Capability::ProtectionPolicy(policy) => Some(policy),
-        _ => None,
-    });
+    let mut local_policy = None;
+    for offered in local {
+        match offered.capability {
+            Capability::ProtectionPolicy(policy) => local_policy = Some(policy),
+            Capability::ControlPath(path) => config.local_control_path = path,
+            _ => {}
+        }
+    }
     let missing = SetupError::CapabilityMissing(CapabilityId::PROTECTION_POLICY);
     let (local_policy, peer_policy) = local_policy.zip(peer_policy).ok_or(missing)?;
     config.protection = select_protection(local_policy, peer_policy, link)?;
+    if let Some(limit) = config.delay_limit() {
+        // The channels are checked when they open.
+        for bound in [config.outbound_delay([]), config.inbound_delay([])] {
+            delay::check(&bound, limit)
+                .map_err(|bound| SetupError::ControlDelayLimit { bound, limit })?;
+        }
+    }
     Ok(config)
 }
 

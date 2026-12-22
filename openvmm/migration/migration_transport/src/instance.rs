@@ -10,6 +10,7 @@ use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelOpenError;
 use crate::CompressionPolicy;
+use crate::ControlDelayBounds;
 use crate::DependencyError;
 use crate::FailureDetection;
 use crate::FatalError;
@@ -27,7 +28,7 @@ use crate::backend::IoLimits;
 use crate::channel::abort;
 use crate::channel::generation;
 use crate::channel::table;
-use crate::control::RESERVED_BUFFERS;
+use crate::control::MAX_FRAMES_AHEAD;
 use crate::core::Core;
 use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
@@ -112,7 +113,7 @@ impl TransportInstance {
             io_chunk: limits.io_chunk,
             coalescing_limit: COALESCING_LIMIT,
             // The number of control frames that can be ahead of another one.
-            control_burst: limits.control_buffers + RESERVED_BUFFERS + limits.max_control_calls + 2,
+            control_burst: limits.control_buffers + limits.max_control_calls + MAX_FRAMES_AHEAD,
         };
         let core = Core::new(config, backend.description(), driver.clone())
             .map_err(SetupError::Backend)?;
@@ -144,6 +145,13 @@ impl TransportInstance {
     /// Returns the negotiated configuration.
     pub fn negotiated(&self) -> &NegotiatedConfig {
         self.core.negotiated()
+    }
+
+    /// Returns how much data can be ahead of a control frame in each direction.
+    ///
+    /// The bounds change when channels open and close.
+    pub fn control_delay_bounds(&self) -> ControlDelayBounds {
+        table::delay_bounds(&self.core)
     }
 
     /// Returns a receiver for the signals of the instance.

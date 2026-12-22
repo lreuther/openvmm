@@ -10,8 +10,9 @@
 //! - `ABORT`, `PING` and `PONG` have their own buffers and go next.
 //! - API calls wait for one of a limited number of slots. They are then served
 //!   in FIFO order.
-//! - All other frames share one position in this FIFO order. It moves to the
-//!   end each time it is served. These frames keep their own order.
+//! - `ACK` has one position in this FIFO order.
+//! - All other frames share one position. It moves to the end each time it is
+//!   served. These frames keep their own order.
 //!
 //! Frames that open and close channels must keep their order, so they are never
 //! sent as frames of API calls. An API call can overtake a frame that is queued
@@ -41,6 +42,12 @@ use std::task::Waker;
 
 /// The number of control frames that have their own buffers.
 pub(crate) const RESERVED_BUFFERS: u32 = 4;
+
+/// The maximum number of frames up to and including a control frame, without
+/// those that hold a shared buffer and those of API calls. Besides the frames
+/// with their own buffers, these are one of the other frames and the frame
+/// itself.
+pub(crate) const MAX_FRAMES_AHEAD: u32 = RESERVED_BUFFERS + 2;
 
 /// The right to queue one frame for an API call.
 pub(crate) type CallPermit = PoolBuffer;
@@ -80,6 +87,7 @@ pub(crate) enum Content {
 
 enum Turn {
     Call(Entry),
+    Acks(Entry),
     Internal,
 }
 
@@ -98,7 +106,7 @@ impl State {
     /// Returns the type of the next frame with the priority `Normal`.
     fn next_normal(&self) -> Option<FrameType> {
         let entry = match self.turns.front()? {
-            Turn::Call(entry) => entry,
+            Turn::Call(entry) | Turn::Acks(entry) => entry,
             Turn::Internal => self.internal.front()?,
         };
         Some(entry.frame_type)
@@ -195,14 +203,19 @@ impl ControlQueue {
         self.push_internal(self.entry(message, None));
     }
 
-    /// Queues an `ACK` frame.
+    /// Queues an `ACK` frame. The caller must not queue another one before this
+    /// one is taken.
+    ///
+    /// It does not wait for the frames that open and close channels, because
+    /// there can be many of them.
     pub fn send_acks(&self) {
-        self.push_internal(Entry {
+        let entry = Entry {
             frame_type: FrameType::ACK,
             content: Content::Acks,
             reservation: self.io.get().map(|io| io.reserve_control()),
             _permit: None,
-        });
+        };
+        self.update(|state| state.turns.push_back(Turn::Acks(entry)));
     }
 
     fn push_internal(&self, entry: Entry) {
@@ -278,7 +291,7 @@ impl ControlQueue {
             return state.urgent[priority as usize].pop_front();
         }
         match state.turns.pop_front()? {
-            Turn::Call(entry) => Some(entry),
+            Turn::Call(entry) | Turn::Acks(entry) => Some(entry),
             Turn::Internal => {
                 let entry = state.internal.pop_front();
                 if !state.internal.is_empty() {
@@ -453,6 +466,21 @@ mod tests {
             .collect();
         assert_eq!(order, [1, 2, 3, 4]);
         assert!(queue.try_admit().is_some());
+    }
+
+    #[test]
+    fn acknowledgements_do_not_wait_for_other_internal_frames() {
+        let (queue, pools) = (ControlQueue::new(1), pools(8));
+        for code in 1..=100 {
+            queue.send_internal(&signal(code));
+        }
+        queue.send_acks();
+        let order: Vec<_> = (0..4)
+            .map(|_| queue.next(&pools).now_or_never().unwrap().unwrap())
+            .map(|(entry, _buffer)| entry.frame_type)
+            .collect();
+        assert_eq!(order[..2], [FrameType::SIGNAL, FrameType::ACK]);
+        assert_eq!(order[2..], [FrameType::SIGNAL; 2]);
     }
 
     #[test]
