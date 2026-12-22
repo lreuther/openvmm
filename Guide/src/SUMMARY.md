@@ -165,6 +165,7 @@
     - [mesh](./reference/architecture/openvmm/mesh.md)
       - [Using mesh](./reference/architecture/openvmm/mesh/usage.md)
       - [How mesh works](./reference/architecture/openvmm/mesh/internals.md)
+    - [Live Migration Data Transport](./reference/architecture/openvmm/migration-transport.md)
     - [inspect]()
   - [OpenHCL Architecture](./reference/architecture/openhcl.md)
     - [Processes and Components](./reference/architecture/openhcl/processes.md)
