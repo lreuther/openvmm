@@ -26,6 +26,12 @@ the level `debug`. OpenVMM does not write these events to stderr by default, eve
 if `OPENVMM_LOG` enables them for other outputs. To see them, set
 `OPENVMM_LOG_METRICS=1`.
 
+OpenVMM does not export these events as OpenTelemetry metrics. If you enable
+them together with [OpenTelemetry](#opentelemetry), they become events of the
+active span. A span keeps only its first 128 events, unless
+`OTEL_SPAN_EVENT_COUNT_LIMIT` sets another limit, so metrics can displace other
+events.
+
 ### Rate limiting
 
 Trace events that can be triggered repeatedly by guest interactions are
