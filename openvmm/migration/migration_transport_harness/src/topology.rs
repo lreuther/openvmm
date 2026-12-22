@@ -10,6 +10,9 @@ use crate::WorkloadOptions;
 use crate::workload;
 use anyhow::Context;
 use guestmem::GuestMemory;
+use mesh::MeshPayload;
+use mesh_process::Mesh;
+use mesh_process::ProcessConfig;
 use migration_transport::ConnectionPolicy;
 use migration_transport::InstanceConfig;
 use migration_transport::Role;
@@ -36,6 +39,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -176,17 +180,7 @@ pub async fn run_loopback(
 ) -> anyhow::Result<RunReport> {
     let source = workload::Source::new(options)?;
     let (a, b) = match backend {
-        BackendKind::Tcp => {
-            let limits = transport.stream_limits()?;
-            let address = (Ipv4Addr::LOCALHOST, 0).into();
-            let listener = MigrationListener::bind(driver.clone(), address, &limits)?;
-            let count = transport.connections;
-            let (a, b) = futures::try_join!(
-                connect_instance(&*driver, listener.local_addr(), TOKEN, count, &limits),
-                listener.accept_instance(TOKEN, count),
-            )?;
-            (a.into(), b.into())
-        }
+        BackendKind::Tcp => connect_locally(driver, transport).await?,
         BackendKind::Memory => {
             let config = LoopbackConfig {
                 connections: transport.connections,
@@ -206,20 +200,112 @@ pub async fn run_loopback(
     let (_thread, destination_driver) = DefaultPool::spawn_on_thread("harness-dest");
     let destination = destination_driver.spawn("destination", workload::run_destination(b));
     let source = source_driver.spawn("source", workload::run_source(a, source));
-    // If a node fails, the other one usually fails, too. Only one of the errors
-    // is the cause.
-    let outcome = match futures::join!(source, destination) {
-        (Ok(outcome), Ok(_)) => outcome,
-        (Err(source), Err(destination)) => {
-            anyhow::bail!("source failed: {source:#}; destination failed: {destination:#}")
-        }
-        (Err(error), Ok(_)) => return Err(error.context("source failed")),
-        (Ok(_), Err(error)) => return Err(error.context("destination failed")),
-    };
+    let outcome = join_nodes(source, destination).await?;
     Ok(RunReport {
         shared_process: true,
         ..report("loopback", transport, options, outcome)
     })
+}
+
+/// What the process of the destination gets from [`run_local`].
+#[derive(MeshPayload)]
+struct LocalDestination {
+    /// The [`TransportOptions`] as JSON.
+    transport: String,
+    connections: BackendHandle,
+    result: mesh::OneshotSender<Result<(), String>>,
+}
+
+/// Runs the destination if [`run_local`] started this process, and exits then.
+///
+/// Must be called before the process creates threads.
+pub fn run_local_destination() -> anyhow::Result<()> {
+    mesh_process::try_run_mesh_host("harness", async |init: LocalDestination| {
+        let run = async {
+            let transport: TransportOptions = serde_json::from_str(&init.transport)?;
+            let instance = transport
+                .establish(Role::Destination, init.connections, None)
+                .await?;
+            workload::run_destination(instance).await
+        };
+        let result = run.await.map(drop);
+        init.result
+            .send(result.map_err(|error| format!("{error:#}")));
+        Ok(())
+    })
+}
+
+/// Runs the nodes in two processes on this computer.
+///
+/// This process is the source. It establishes all connections and passes those
+/// of the destination to the other process, like the management process of a VM
+/// does. `program` is the file to start, which must call
+/// [`run_local_destination`]. By default, it is the one of this process.
+pub async fn run_local(
+    driver: Arc<dyn SpawnDriver>,
+    program: Option<&Path>,
+    transport: &TransportOptions,
+    options: &WorkloadOptions,
+) -> anyhow::Result<RunReport> {
+    let source = workload::Source::new(options)?;
+    let (a, b) = connect_locally(driver, transport).await?;
+    let mesh = Mesh::new("migration-harness".into())?;
+    let mut process = ProcessConfig::new("destination");
+    if let Some(program) = program {
+        process = process.process_name(program);
+    }
+    let (send, destination) = mesh::oneshot();
+    let init = LocalDestination {
+        transport: serde_json::to_string(transport)?,
+        connections: b,
+        result: send,
+    };
+    mesh.launch_host(process, init).await?;
+    let source = async {
+        let guest_memory = Some(source.memory.clone());
+        let instance = transport.establish(Role::Source, a, guest_memory).await?;
+        workload::run_source(instance, source).await
+    };
+    let destination = async {
+        let result = destination.await.context("the process ended")?;
+        result.map_err(anyhow::Error::msg)
+    };
+    let outcome = join_nodes(source, destination).await;
+    mesh.shutdown().await;
+    Ok(report("local", transport, options, outcome?))
+}
+
+/// Connects two nodes on this computer.
+async fn connect_locally(
+    driver: Arc<dyn SpawnDriver>,
+    transport: &TransportOptions,
+) -> anyhow::Result<(BackendHandle, BackendHandle)> {
+    let limits = transport.stream_limits()?;
+    let address = (Ipv4Addr::LOCALHOST, 0).into();
+    let listener = MigrationListener::bind(driver.clone(), address, &limits)?;
+    let count = transport.connections;
+    let (a, b) = futures::try_join!(
+        connect_instance(&*driver, listener.local_addr(), TOKEN, count, &limits),
+        listener.accept_instance(TOKEN, count),
+    )?;
+    Ok((a.into(), b.into()))
+}
+
+/// Waits for both nodes, and returns the result of the source.
+async fn join_nodes<T, U>(
+    source: impl Future<Output = anyhow::Result<T>>,
+    destination: impl Future<Output = anyhow::Result<U>>,
+) -> anyhow::Result<T> {
+    // If a node fails, the other one usually fails, too. Only one of the errors
+    // is the cause.
+    match futures::join!(source, destination) {
+        (Ok(outcome), Ok(_)) => Ok(outcome),
+        (Err(source), Err(destination)) => {
+            anyhow::bail!("source failed: {source:#}; destination failed: {destination:#}")
+        }
+        (Err(error), Ok(_)) => Err(error.context("source failed")),
+        (Ok(_), Err(error)) => Err(error.context("destination failed")),
+    }
 }
 
 fn report(

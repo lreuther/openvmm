@@ -6,7 +6,8 @@
 //! The source runs a [workload](WorkloadOptions) and the destination verifies
 //! it. Both nodes measure their CPU time. The nodes can be
 //!
-//! - in one process, see [`run_loopback`], or
+//! - in one process, see [`run_loopback`],
+//! - in two processes on one computer, see [`run_local`], or
 //! - on two hosts, see [`run_listener`] and [`run_connector`].
 
 mod memory;
@@ -24,6 +25,8 @@ pub use topology::BackendKind;
 pub use topology::TransportOptions;
 pub use topology::run_connector;
 pub use topology::run_listener;
+pub use topology::run_local;
+pub use topology::run_local_destination;
 pub use topology::run_loopback;
 pub use usage::ThreadUsage;
 pub use usage::Usage;

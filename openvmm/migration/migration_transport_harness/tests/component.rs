@@ -13,10 +13,12 @@ use migration_transport_harness::TransportOptions;
 use migration_transport_harness::WorkloadOptions;
 use migration_transport_harness::run_connector;
 use migration_transport_harness::run_listener;
+use migration_transport_harness::run_local;
 use migration_transport_harness::run_loopback;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::sync::Arc;
 use test_with_tracing::test;
 
@@ -82,6 +84,19 @@ async fn scattered_memory_over_several_channels_and_connections(driver: DefaultD
         assert!(report.verified);
         check(&report);
     }
+}
+
+/// The destination is another process, which gets its sockets through mesh.
+#[async_test]
+async fn memory_between_two_processes(driver: DefaultDriver) {
+    let program = Path::new(env!("CARGO_BIN_EXE_migration_transport_harness"));
+    let workload = memory(32 * MIB);
+    let report = run_local(Arc::new(driver), Some(program), &connections(2), &workload)
+        .await
+        .unwrap();
+    assert!(report.verified);
+    assert!(!report.shared_process);
+    check(&report);
 }
 
 #[async_test]

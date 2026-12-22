@@ -33,6 +33,15 @@ enum Cli {
         #[clap(flatten)]
         output: Output,
     },
+    /// Run the destination in another process on this computer
+    Local {
+        #[clap(flatten)]
+        transport: TransportOptions,
+        #[clap(flatten)]
+        workload: WorkloadOptions,
+        #[clap(flatten)]
+        output: Output,
+    },
     /// Run the destination
     Listen {
         /// The address to listen on
@@ -86,6 +95,7 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .with_env_filter(filter)
         .init();
+    migration_transport_harness::run_local_destination()?;
     let cli = Cli::parse();
     DefaultPool::run_with(async |driver| match cli {
         Cli::Loopback {
@@ -97,6 +107,20 @@ fn main() -> anyhow::Result<()> {
             let report = migration_transport_harness::run_loopback(
                 Arc::new(driver),
                 backend,
+                &transport,
+                &workload,
+            )
+            .await?;
+            output.write(&report)
+        }
+        Cli::Local {
+            transport,
+            workload,
+            output,
+        } => {
+            let report = migration_transport_harness::run_local(
+                Arc::new(driver),
+                None,
                 &transport,
                 &workload,
             )

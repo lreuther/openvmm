@@ -15,6 +15,7 @@ migration_transport_tcp.workspace = true
 guestmem.workspace = true
 
 mesh.workspace = true
+mesh_process.workspace = true
 pal_async.workspace = true
 
 anyhow.workspace = true
