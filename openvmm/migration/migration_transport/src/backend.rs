@@ -25,12 +25,14 @@ use crate::ChannelId;
 use crate::GuestMemoryMode;
 use crate::GuestRange;
 use crate::ProtocolError;
+use crate::ThreadPlacement;
 use crate::Threading;
 use crate::TrafficClass;
 use crate::buffer::BufferClass;
 use crate::buffer::BufferMemory;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
+use crate::threads;
 use async_trait::async_trait;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
@@ -43,7 +45,6 @@ use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FRAME_HEADER_SIZE;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::REQUEST_STATUS_LEN;
-use pal_async::DefaultPool;
 use pal_async::driver::SpawnDriver;
 use smallvec::SmallVec;
 use std::fmt;
@@ -191,6 +192,8 @@ pub struct BackendContext {
     pub control_driver: Arc<dyn SpawnDriver>,
     /// Where other tasks run.
     pub threading: Threading,
+    /// The processors of the threads for the connections.
+    pub thread_placement: ThreadPlacement,
     /// The guest memory of the VM.
     pub guest_memory: Option<GuestMemory>,
     /// The buffers to allocate with [`BufferMemoryKind::FixedAtSetup`].
@@ -211,9 +214,10 @@ impl BackendContext {
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
                 // Linux shows only the first 15 characters.
-                let (_thread, driver) =
-                    DefaultPool::spawn_on_thread(format!("migration-net-{connection}"));
-                Arc::new(driver)
+                threads::spawn_driver(
+                    format!("migration-net-{connection}"),
+                    self.thread_placement.connection(connection),
+                )
             }
         }
     }

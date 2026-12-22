@@ -184,6 +184,7 @@ impl Node {
                 sink: sink.clone(),
                 control_driver: Arc::new(control_driver),
                 threading: Threading::Dedicated,
+                thread_placement: Default::default(),
                 guest_memory: Some(guest_memory.clone()),
                 buffer_reservations: Vec::new(),
                 limits: LIMITS,

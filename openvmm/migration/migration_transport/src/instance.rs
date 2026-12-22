@@ -35,12 +35,12 @@ use crate::core::Core;
 use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
 use crate::stats::Rates;
+use crate::threads;
 use futures::FutureExt;
 use inspect::Inspect;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
-use pal_async::DefaultPool;
 use pal_async::timer::PolledTimer;
 use std::sync::Arc;
 use tracing::Instrument;
@@ -115,9 +115,7 @@ impl TransportInstance {
         let driver = match &config.threading {
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
-                // The thread ends when the instance is gone.
-                let (_thread, driver) = DefaultPool::spawn_on_thread("migration-net-0");
-                Arc::new(driver)
+                threads::spawn_driver("migration-net-0", config.thread_placement.connection(0))
             }
         };
         let limits = &config.limits;
@@ -137,6 +135,7 @@ impl TransportInstance {
                 sink: Arc::new(Sink(Arc::downgrade(&instance.core))),
                 control_driver: driver,
                 threading: config.threading.clone(),
+                thread_placement: config.thread_placement.clone(),
                 guest_memory: config.guest_memory.clone(),
                 buffer_reservations: config.buffer_reservations.clone(),
                 limits: io_limits,

@@ -5074,6 +5074,7 @@ dependencies = [
  "migration_transport_defs",
  "migration_transport_loopback",
  "migration_transport_protocol",
+ "pal",
  "pal_async",
  "parking_lot",
  "smallvec",

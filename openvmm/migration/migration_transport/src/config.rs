@@ -89,6 +89,31 @@ pub enum Threading {
     OnDriver(Arc<dyn SpawnDriver>),
 }
 
+/// The processors on which the threads of an instance run.
+///
+/// Has no effect with [`Threading::OnDriver`]. The lists contain the indexes of
+/// logical processors. An empty list allows all processors. If a list is not
+/// valid, or the platform does not support it, the thread also runs on all
+/// processors, and the instance logs a warning.
+///
+/// On Windows, an index counts the active processors of all processor groups.
+/// The processors of one thread must belong to the same group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThreadPlacement {
+    /// The processors of each connection, by its index. The first thread also
+    /// processes the control frames. Missing entries are like empty ones.
+    pub connections: Vec<Vec<u32>>,
+    /// The processors of the threads for compression and decompression.
+    pub codec: Vec<u32>,
+}
+
+impl ThreadPlacement {
+    pub(crate) fn connection(&self, connection: u32) -> Option<&[u32]> {
+        self.connections.get(connection as usize).map(Vec::as_slice)
+    }
+}
+
 impl Debug for Threading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -145,6 +170,8 @@ pub struct InstanceConfig {
     pub codec_threads: usize,
     /// Where the tasks of the instance run.
     pub threading: Threading,
+    /// The processors of the threads that the instance starts.
+    pub thread_placement: ThreadPlacement,
     /// The buffers that a backend with fixed buffer memory allocates at setup.
     pub buffer_reservations: Vec<BufferClass>,
     /// How to measure the round trips of control frames under load. `None`
@@ -167,6 +194,7 @@ impl InstanceConfig {
             protection: ProtectionPolicy::None,
             codec_threads: 2,
             threading: Threading::Dedicated,
+            thread_placement: ThreadPlacement::default(),
             buffer_reservations: Vec::new(),
             latency_probes: None,
             limits: InstanceLimits::default(),

@@ -43,6 +43,7 @@ pub mod send_queue;
 mod signal;
 mod stats;
 mod sync;
+mod threads;
 mod wake;
 
 pub use channel::ABANDONED;
@@ -67,6 +68,7 @@ pub use config::LatencyProbes;
 pub use config::ReceiveConfig;
 pub use config::SendConfig;
 pub use config::ServiceGuarantees;
+pub use config::ThreadPlacement;
 pub use config::Threading;
 pub use delay::ControlDelayBound;
 pub use delay::ControlDelayBounds;

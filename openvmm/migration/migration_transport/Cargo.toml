@@ -15,6 +15,7 @@ guestmem.workspace = true
 inspect = { workspace = true, features = ["std"] }
 inspect_counters.workspace = true
 mesh.workspace = true
+pal.workspace = true
 pal_async.workspace = true
 tracelimit.workspace = true
 
