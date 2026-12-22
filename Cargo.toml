@@ -661,7 +661,7 @@ hyper-util = "0.1"
 pcap-file = "2.0.0"
 resolv-conf = "0.7"
 smoltcp = { version = "0.14.0", default-features = false }
-socket2 = "0.6"
+socket2 = "0.6.1"
 
 # --- Time ---
 jiff = "0.2.14"
