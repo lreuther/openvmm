@@ -95,8 +95,9 @@ only after the destination processed all memory of generation 4. Until then, new
 messages on the state channel wait.
 
 A generation does not wait for earlier messages of its own channel. If the same
-guest memory is sent again on a channel, ask for delivery in order, or wait until
-the first message is processed.
+guest memory is sent again, the user of the transport is responsible for the
+order: ask for delivery in order, or wait until the first message is processed.
+With direct placement, only waiting is possible.
 
 ### Direct placement
 
@@ -147,9 +148,10 @@ The user decides how to continue. An instance fails if
 - a connection with data to send, or data that the peer has not received, makes
   no progress for the progress timeout.
 
-The timeouts are 15 seconds by default. A user can shorten them while the
-instance runs, for example while the VM is stopped. The detection of a stalled
-connection can take a quarter of the timeout and two probe intervals longer.
+The timeouts are 15 seconds by default. A user can change them while the instance
+runs. While the VM is stopped, use the setting `FailureDetection::BLACKOUT`: its
+timeouts are 5 seconds, and it detects a stalled connection after at most 6.25
+seconds and one round trip.
 
 ## Observing the transport
 
@@ -158,7 +160,7 @@ connection can take a quarter of the timeout and two probe intervals longer.
 | Statistics | Counters and rates of each connection and channel, the time that sends waited, and the round trips of control frames |
 | `Inspect` | The complete state of an instance. For a generation that has not started, this includes the channels that delay it |
 | Trace events | State changes and failures. Each instance and channel has a span |
-| [Metrics](../../openvmm/logging.md#metrics) | The statistics as periodic trace events, which OpenTelemetry can export |
+| [Metrics](../../openvmm/logging.md#metrics) | The statistics as periodic trace events |
 
 Control frames, for example acknowledgements, share connections with guest
 memory. The transport computes how many bytes can be ahead of a control frame in

@@ -275,7 +275,7 @@ impl TransportInstance {
     }
 
     /// Changes how the instance detects failures, for example to detect them
-    /// earlier while the VM does not run.
+    /// earlier with [`FailureDetection::BLACKOUT`] while the VM does not run.
     ///
     /// The settings apply only to this node.
     pub fn set_failure_detection(&self, detection: FailureDetection) -> Result<(), TransportError> {

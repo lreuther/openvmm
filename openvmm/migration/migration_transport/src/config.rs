@@ -306,6 +306,18 @@ pub struct FailureDetection {
 }
 
 impl FailureDetection {
+    /// Settings for the time while the VM does not run.
+    ///
+    /// The instance fails after 5 seconds without data or progress. Shorter
+    /// timeouts could mistake a busy computer or network for a failure. The
+    /// instance detects each stall after at most 6.25 seconds, plus the round
+    /// trip time.
+    pub const BLACKOUT: Self = Self {
+        ping_interval: Duration::from_millis(500),
+        liveness: Duration::from_secs(5),
+        progress: Duration::from_secs(5),
+    };
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.ping_interval.is_zero() || self.progress.is_zero() {
             return Err("timeouts must not be zero");
