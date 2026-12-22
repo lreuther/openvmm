@@ -461,10 +461,9 @@ async fn run_case(driver: DefaultDriver, input: Input) {
     assert!(tasks.len() >= receivers);
     drop(fuzzer);
     tasks.extend(ending);
+    let settle = || (0..LINKS).for_each(|link| shared.settle(link, 0, 0));
     for _ in 0..ROUNDS {
-        for link in 0..LINKS {
-            shared.settle(link, 0, 0);
-        }
+        settle();
         tasks.retain_mut(|task| task.now_or_never().is_none());
         if tasks.is_empty() {
             break;
@@ -478,6 +477,8 @@ async fn run_case(driver: DefaultDriver, input: Input) {
             if shutdown.as_mut().now_or_never().is_some() {
                 return;
             }
+            // Without a sender, no task waits until its messages are settled.
+            settle();
             step().await;
         }
         panic!("the instances did not end");
