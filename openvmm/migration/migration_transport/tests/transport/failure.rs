@@ -9,6 +9,7 @@ use crate::support::*;
 use futures::FutureExt;
 use migration_transport::AbortReason;
 use migration_transport::ChannelId;
+use migration_transport::ConnectionPolicy;
 use migration_transport::FailureDetection;
 use migration_transport::FatalError;
 use migration_transport::InstanceConfig;
@@ -23,6 +24,7 @@ use migration_transport::backend::BackendError;
 use migration_transport_loopback::LoopbackBackend;
 use migration_transport_loopback::LoopbackConfig;
 use migration_transport_protocol::control::ControlMessage;
+use migration_transport_protocol::control::ReceiveProgress;
 use migration_transport_protocol::header::FrameType;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
@@ -97,7 +99,14 @@ async fn answers_keep_the_instance_alive(driver: DefaultDriver) {
         };
         assert!(nonce > last);
         last = nonce;
-        peer.send(&ControlMessage::Pong { nonce });
+        peer.send(&ControlMessage::Pong {
+            nonce,
+            received: &[ReceiveProgress {
+                // `HELLO`, `CAPABILITIES`, and the probes.
+                frames: (2 + nonce).into(),
+                activity: 0.into(),
+            }],
+        });
     }
     assert!(instance.signals().recv().now_or_never().is_none());
 }
@@ -186,6 +195,84 @@ async fn stalled_connection_fails_both_nodes(driver: DefaultDriver) {
             );
         }
     }
+}
+
+/// The last message is on a stalled connection. The connection has accepted it,
+/// and the receiver does not know of it. Only the answers to probes show this.
+#[async_test]
+async fn stall_after_the_last_message_is_detected(driver: DefaultDriver) {
+    let loopback = LoopbackConfig {
+        connections: 2,
+        connection_policy: ConnectionPolicy::DedicatedControl,
+        ..Default::default()
+    };
+    let pair = LoopbackBackend::pair(&loopback);
+    let faults = pair.0.faults();
+    let (source, destination) = (
+        fast_config(&driver, Role::Source),
+        config(&driver, Role::Destination),
+    );
+    let (a, b) = within(&driver, try_establish(pair, source, destination)).await;
+    let nodes = (a.unwrap(), b.unwrap());
+    let channel = window(4, 16);
+    let (a, b) = within(&driver, open(&nodes, "channel", channel, channel)).await;
+    let ((sender, _a), (_b, _receiver)) = (a.split(), b.split());
+    faults.pause(1);
+    let options = SendOptions::default();
+    let send = sender.send(Message::new(), &options);
+    let ticket = within(&driver, send).await.unwrap();
+    let error = failure(&driver, &nodes.0).await;
+    assert!(
+        matches!(
+            &*error,
+            FatalError::Backend(BackendError::ProgressTimeout { connection: 1, .. })
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        within(&driver, ticket.completed()).await,
+        Err(TransportError::Failed(_))
+    ));
+}
+
+/// The receiver can need any time to process a message.
+#[async_test]
+async fn slow_receiver_is_not_a_failure(driver: DefaultDriver) {
+    let loopback = LoopbackConfig {
+        connections: 3,
+        ..Default::default()
+    };
+    let config = |role| {
+        let mut config = config(&driver, role);
+        config.timeouts.failure_detection = SLOW;
+        config
+    };
+    let pair = LoopbackBackend::pair(&loopback);
+    let (a, b) = within(
+        &driver,
+        try_establish(pair, config(Role::Source), config(Role::Destination)),
+    )
+    .await;
+    let nodes = (a.unwrap(), b.unwrap());
+    let channel = window(6, 16);
+    let (a, b) = within(&driver, open(&nodes, "channel", channel, channel)).await;
+    let ((sender, _a), (_b, mut receiver)) = (a.split(), b.split());
+    let mut messages = Vec::new();
+    let options = SendOptions::default();
+    for _ in 0..6 {
+        let send = sender.send(Message::new(), &options);
+        let _ticket = within(&driver, send).await.unwrap();
+        messages.push(within(&driver, receiver.recv()).await.unwrap().unwrap());
+    }
+    PolledTimer::new(&driver)
+        .sleep(SLOW.liveness.max(SLOW.progress) * 5 / 4)
+        .await;
+    messages.into_iter().for_each(|message| message.ack_now());
+    within(&driver, sender.flush()).await.unwrap();
+    assert!(nodes.0.signals().recv().now_or_never().is_none());
+    assert!(nodes.1.signals().recv().now_or_never().is_none());
+    drop((sender, _a, _b, receiver));
+    shut_down(&driver, nodes).await;
 }
 
 #[async_test]

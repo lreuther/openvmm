@@ -66,7 +66,8 @@ open_enum! {
         ABORT_CUT = 0x32,
         /// Asks for a [`PONG`](Self::PONG).
         PING = 0x40,
-        /// Answers a [`PING`](Self::PING).
+        /// Answers a [`PING`](Self::PING), and reports what arrived on each
+        /// connection.
         PONG = 0x41,
         /// Ends the instance.
         GOODBYE = 0x4f,

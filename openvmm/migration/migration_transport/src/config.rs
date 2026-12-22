@@ -299,6 +299,9 @@ pub struct FailureDetection {
     pub liveness: Duration,
     /// The time without progress of a connection that has data to send, or of a
     /// gap in a channel, after which the instance fails.
+    ///
+    /// If a connection stalls after it accepted the last message, the instance
+    /// learns of it from a probe. This takes up to two `ping_interval`s more.
     pub progress: Duration,
 }
 

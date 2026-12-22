@@ -423,9 +423,13 @@ impl Core {
                 payload: payload.to_vec(),
             }),
             ControlMessage::Ping { nonce } => {
-                self.control.send_urgent(&ControlMessage::Pong { nonce });
+                let received = probe::receive_progress(&self.io().connection_stats());
+                self.control.send_urgent(&ControlMessage::Pong {
+                    nonce,
+                    received: &received,
+                });
             }
-            ControlMessage::Pong { nonce } => probe::on_pong(self, nonce),
+            ControlMessage::Pong { nonce, received } => probe::on_pong(self, nonce, received)?,
             ControlMessage::Ack(entries) => {
                 for entry in entries {
                     let id = ChannelId(entry.channel.get());

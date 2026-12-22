@@ -47,6 +47,7 @@ use inspect::Inspect;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
+use migration_transport_protocol::control::MAX_CONNECTIONS;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
 use pal_async::timer::PolledTimer;
 use std::sync::Arc;
@@ -71,6 +72,10 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
         (
             (1..=limits.max_connections).contains(&backend.connections),
             "the backend has too many connections",
+        ),
+        (
+            backend.connections as usize <= MAX_CONNECTIONS,
+            "the protocol does not support so many connections",
         ),
         (
             limits.max_message_size != 0 && limits.max_message_size <= backend.max_frame_payload,

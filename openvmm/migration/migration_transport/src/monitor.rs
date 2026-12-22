@@ -15,6 +15,7 @@ use crate::backend::ConnectionStats;
 use crate::channel::abort;
 use crate::channel::table;
 use crate::core::Core;
+use crate::probe;
 use crate::wake::WakeList;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
@@ -136,13 +137,6 @@ pub(crate) async fn run(core: &Core, io: &dyn BackendIo) {
     }
 }
 
-/// Returns a value that changes whenever a connection receives data.
-fn received(stats: &ConnectionStats) -> u64 {
-    // A large frame counts only when it is complete, but its parts need several
-    // calls.
-    stats.frames_received + stats.receive_calls
-}
-
 impl Monitor<'_> {
     fn check(&mut self, detection: &FailureDetection, now: Instant) -> Result<(), FatalError> {
         let stats = self.io.connection_stats();
@@ -163,7 +157,9 @@ impl Monitor<'_> {
         stats: &[ConnectionStats],
         now: Instant,
     ) -> Result<(), FatalError> {
-        let silence = self.received.update(stats.iter().map(received).sum(), now);
+        let silence = self
+            .received
+            .update(stats.iter().map(probe::activity).sum(), now);
         if silence >= detection.liveness {
             return Err(FatalError::LivenessTimeout(detection.liveness));
         }
@@ -176,11 +172,15 @@ impl Monitor<'_> {
             self.probed = Some(now);
             self.core.probes.send(self.core);
         }
+        // The answer shows whether the peer received the frames on the other
+        // connections.
+        if self.core.probes.is_due(stats, detection.ping_interval, now) {
+            self.core.probes.send(self.core);
+        }
         Ok(())
     }
 
-    /// Checks that each connection with data to send makes progress. The answers
-    /// to probes prove this only for the first connection.
+    /// Checks that each connection with data to send makes progress.
     fn check_connections(
         &mut self,
         timeout: Duration,
