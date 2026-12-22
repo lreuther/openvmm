@@ -6,7 +6,8 @@
 //! Each round connects two nodes, starts a random workload that has no end, and
 //! disturbs it. Then
 //!
-//! - both nodes must learn of the fault,
+//! - both nodes must learn of the fault, unless it affects only a connection that
+//!   carries no data,
 //! - all operations must end,
 //! - the instances must end, and
 //! - after an abort, the exempt channels must still work.
@@ -60,6 +61,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -164,6 +166,9 @@ pub struct FaultReport {
     pub rounds: BTreeMap<FaultKind, u64>,
     /// How long it took until a node knew of the fault.
     pub detection: BTreeMap<FaultKind, Distribution>,
+    /// The number of rounds in which a connection stalled that carried no data.
+    /// The transfer continued then.
+    pub unused_connections: u64,
     /// The resources of the process after the first rounds, and at the end.
     /// `None` if the platform is not supported, or there were too few rounds.
     pub resources: Option<(Resources, Resources)>,
@@ -172,13 +177,20 @@ pub struct FaultReport {
 impl Display for FaultReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (kind, rounds) in &self.rounds {
-            let times = &self.detection[kind];
+            let times = self.detection.get(kind).copied().unwrap_or_default();
             writeln!(
                 f,
                 "{rounds:>6} x {kind:<18} known after: median {:.1} ms, 99% {:.1} ms, maximum {:.1} ms",
                 times.p50 / 1e3,
                 times.p99 / 1e3,
                 times.max / 1e3,
+            )?;
+        }
+        if self.unused_connections != 0 {
+            writeln!(
+                f,
+                "{} stalled connections carried no data",
+                self.unused_connections
             )?;
         }
         if let Some((start, end)) = &self.resources {
@@ -291,6 +303,28 @@ async fn wait_for_failure(signals: &mut SignalReceiver) -> anyhow::Result<Instan
     }
 }
 
+/// Logs the state of both nodes, to find out why they do not end.
+fn log_state(nodes: &[Arc<TransportInstance>; 2]) {
+    for (name, node) in ["source", "destination"].iter().zip(nodes) {
+        let state = inspect::InspectionBuilder::new("")
+            .inspect(&**node)
+            .results();
+        tracing::error!("state of the {name}: {state:#}");
+    }
+}
+
+/// Returns whether a connection neither contains nor waits for data.
+fn is_unused(nodes: &[Arc<TransportInstance>; 2], connection: u32) -> bool {
+    let [a, b] = nodes
+        .each_ref()
+        .map(|node| node.stats().connections[connection as usize].counters);
+    // The connection is stalled, so data in flight never arrives.
+    a.frames_sent == b.frames_received
+        && b.frames_sent == a.frames_received
+        && !a.is_blocked
+        && !b.is_blocked
+}
+
 struct Runner<'a> {
     driver: DefaultDriver,
     /// Each node has its own thread, like on two hosts.
@@ -301,6 +335,7 @@ struct Runner<'a> {
     random: Random,
     rounds: BTreeMap<FaultKind, u64>,
     detection: BTreeMap<FaultKind, Vec<Duration>>,
+    unused_connections: u64,
 }
 
 impl<'a> Runner<'a> {
@@ -324,6 +359,7 @@ impl<'a> Runner<'a> {
             random: Random::new(options.seed),
             rounds: BTreeMap::new(),
             detection: BTreeMap::new(),
+            unused_connections: 0,
         }
     }
 
@@ -432,8 +468,60 @@ impl<'a> Runner<'a> {
                 .into_iter()
                 .map(|(kind, times)| (kind, times.into()))
                 .collect(),
+            unused_connections: self.unused_connections,
             resources,
         })
+    }
+
+    /// Waits until both nodes know of a failure. Returns when they learned of it.
+    ///
+    /// If the connection `stalled` carries no data, the transfer continues. The
+    /// function then closes the connection, and returns nothing.
+    async fn wait_for_detection(
+        &mut self,
+        nodes: &[Arc<TransportInstance>; 2],
+        signals: &mut [SignalReceiver; 2],
+        injector: &Injector,
+        stalled: Option<u32>,
+    ) -> anyhow::Result<Vec<Instant>> {
+        let settings = self.transport.failure_detection();
+        let driver = self.driver.clone();
+        let result = within(
+            &driver,
+            self.detection_timeout(),
+            "the detection of the fault",
+            async {
+                let detection = signals.iter_mut().map(wait_for_failure);
+                let mut detection = pin!(futures::future::try_join_all(detection).fuse());
+                let unused = async {
+                    let Some(connection) = stalled else {
+                        return std::future::pending().await;
+                    };
+                    let mut timer = PolledTimer::new(&driver);
+                    loop {
+                        // Longer than the detection takes if there is data.
+                        let interval = (settings.progress + settings.ping_interval * 2) * 2;
+                        timer.sleep(interval).await;
+                        if is_unused(nodes, connection) {
+                            return connection;
+                        }
+                    }
+                };
+                let connection = futures::select_biased! {
+                    times = detection => return times,
+                    connection = pin!(unused.fuse()) => connection,
+                };
+                self.unused_connections += 1;
+                injector.close(connection);
+                detection.await?;
+                Ok(Vec::new())
+            },
+        )
+        .await;
+        if result.is_err() {
+            log_state(nodes);
+        }
+        result?
     }
 
     async fn connect(
@@ -530,9 +618,9 @@ impl<'a> Runner<'a> {
                 FaultKind::StalledConnection => injector.stall(connection),
                 _ => (0..transport.connections).for_each(|index| injector.stall(index)),
             }
-            let detection = futures::future::try_join_all(signals.iter_mut().map(wait_for_failure));
-            let limit = self.detection_timeout();
-            within(&driver, limit, "the detection of the fault", detection).await??
+            let stalled = (kind == FaultKind::StalledConnection).then_some(connection);
+            self.wait_for_detection(&nodes, &mut signals, &injector, stalled)
+                .await?
         };
         for time in times {
             self.detected(kind, time - start)?;

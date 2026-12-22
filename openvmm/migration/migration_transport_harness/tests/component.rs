@@ -238,10 +238,9 @@ fn faults_are_detected() {
             "loopback --backend {backend} --connections 3 --passes 6 --faults {faults}"
         ));
         assert_eq!(report.rounds.values().sum::<u64>(), 6);
-        for (kind, rounds) in report.rounds {
-            // Both nodes detect it.
-            assert_eq!(report.detection[&kind].count, 2 * rounds, "{kind}");
-        }
+        // Both nodes detect a fault, unless it had no effect.
+        let detections = report.detection.values().map(|times| times.count);
+        assert_eq!(detections.sum::<u64>(), 2 * (6 - report.unused_connections));
     }
 }
 

@@ -5127,6 +5127,7 @@ dependencies = [
  "fs-err",
  "futures",
  "guestmem",
+ "inspect",
  "mesh",
  "mesh_process",
  "migration_transport",
