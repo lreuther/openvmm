@@ -2862,6 +2862,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_migration_transport"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "libfuzzer-sys",
+ "migration_transport_protocol",
+ "xtask_fuzz",
+ "zerocopy",
+]
+
+[[package]]
 name = "fuzz_nvme_driver"
 version = "0.0.0"
 dependencies = [
@@ -5029,6 +5040,17 @@ dependencies = [
  "test_with_tracing",
  "tracing",
  "unicycle",
+]
+
+[[package]]
+name = "migration_transport_protocol"
+version = "0.0.0"
+dependencies = [
+ "bitfield-struct 0.11.0",
+ "open_enum",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "zerocopy",
 ]
 
 [[package]]

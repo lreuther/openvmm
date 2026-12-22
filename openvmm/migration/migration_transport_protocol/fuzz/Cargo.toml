@@ -1,0 +1,46 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "fuzz_migration_transport"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport_protocol.workspace = true
+xtask_fuzz.workspace = true
+
+arbitrary = { workspace = true, features = ["derive"] }
+zerocopy.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libfuzzer-sys.workspace = true
+
+[package.metadata.xtask.unused-deps]
+# required for the xtask_fuzz macro, but unused_deps doesn't know that
+ignored = ["libfuzzer-sys"]
+
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.xtask.fuzz.onefuzz-allowlist]
+fuzz_migration_transport_header = ["fuzz_header.rs", "../src/header.rs", "../src/extension.rs"]
+fuzz_migration_transport_control = ["fuzz_control.rs", "../src/control.rs", "../src/capability.rs", "../src/cursor.rs"]
+
+[[bin]]
+name = "fuzz_migration_transport_header"
+path = "fuzz_header.rs"
+test = false
+doc = false
+doctest = false
+
+[[bin]]
+name = "fuzz_migration_transport_control"
+path = "fuzz_control.rs"
+test = false
+doc = false
+doctest = false
+
+[lints]
+workspace = true

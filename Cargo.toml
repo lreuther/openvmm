@@ -31,6 +31,7 @@ members = [
   # hyper-v tooling
   "hyperv/tools/hypestv",
   # fuzzing
+  "openvmm/migration/migration_transport_protocol/fuzz",
   "support/inspect/fuzz",
   "support/mesh/mesh_protobuf/fuzz",
   "support/mesh/mesh_rpc/fuzz",
@@ -113,6 +114,7 @@ openvmm_resources = { path = "openvmm/openvmm_resources" }
 openvmm_ttrpc_vmservice = { path = "openvmm/openvmm_ttrpc_vmservice" }
 hypervisor_resources = { path = "openvmm/hypervisor_resources" }
 membacking = { path = "openvmm/membacking" }
+migration_transport_protocol = { path = "openvmm/migration/migration_transport_protocol" }
 vhost_user_backend = { path = "openvmm_vhost/vhost_user_backend" }
 vhost_user_frontend = { path = "vm/devices/virtio/vhost_user_frontend" }
 vhost_user_protocol = { path = "vm/devices/virtio/vhost_user_protocol" }
