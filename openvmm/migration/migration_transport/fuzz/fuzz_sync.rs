@@ -155,6 +155,24 @@ struct LinkModel {
     placing: HashSet<u64>,
     /// The pages whose placement started.
     started: Vec<u64>,
+    /// The generations that ended, and how many placements started before.
+    ended: Vec<(u64, usize)>,
+}
+
+impl LinkModel {
+    fn end_generation(&mut self, generation: u64) {
+        if self.ended.last().is_none_or(|(last, _)| *last < generation) {
+            self.ended.push((generation, self.started.len()));
+        }
+    }
+
+    /// Returns the pages that belong to an ended generation, or to one before
+    /// it.
+    fn started_through(&self, generation: u64) -> &[u64] {
+        let end = self.ended.iter().find(|(ended, _)| *ended >= generation);
+        // A closed channel has ended all generations.
+        &self.started[..end.map_or(self.started.len(), |(_, count)| *count)]
+    }
 }
 
 struct Shared {
@@ -354,12 +372,9 @@ impl Fuzzer {
                 };
                 let generation = self.next_generation(link, skip);
                 self.spawn(link, async move {
-                    let started = shared.links[link].lock().started.clone();
+                    shared.links[link].lock().end_generation(generation - 1);
                     if sender.begin_generation(generation).await.is_err() {
                         return;
-                    }
-                    for page in started {
-                        shared.check_placed(link, page);
                     }
                     for &dependency in &shared.dependencies[link] {
                         let model = shared.links[dependency].lock();
@@ -368,12 +383,16 @@ impl Fuzzer {
                         for (_, message) in &model.held {
                             assert!(message.generation() >= generation);
                         }
+                        for page in model.started_through(generation - 1) {
+                            shared.check_placed(dependency, *page);
+                        }
                     }
                 });
             }
             Action::End { link, skip } => {
                 let generation = self.next_generation(link.0, skip);
                 if let Some(sender) = &self.senders[link.0] {
+                    shared.links[link.0].lock().end_generation(generation - 1);
                     let _ = sender.end_generation(generation - 1);
                 }
             }
@@ -540,6 +559,7 @@ async fn run_case(driver: DefaultDriver, input: Input) {
             held: Vec::new(),
             placing: HashSet::new(),
             started: Vec::new(),
+            ended: Vec::new(),
         })
     });
     let shared = Arc::new(Shared {

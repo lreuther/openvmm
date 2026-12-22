@@ -449,6 +449,13 @@ pub struct ChannelConfig {
     /// The send side of this node.
     pub send: SendConfig,
     /// How the channel transfers guest memory. Equal on both nodes.
+    ///
+    /// [`GuestMemoryMode::DirectPlacement`] transfers the ranges of different
+    /// messages in any order. Before the same range is sent again, its last
+    /// transfer must be complete, or the older content can remain. Wait for this
+    /// with [`SendTicket::completed`](crate::SendTicket::completed) or
+    /// [`ChannelSender::flush`](crate::ChannelSender::flush). A new generation
+    /// of the channel does not wait for it.
     pub guest_memory: GuestMemoryMode,
     /// The protection of the channel. Equal on both nodes.
     pub protection: ChannelProtection,
