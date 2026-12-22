@@ -310,7 +310,6 @@ impl Core {
                 return false;
             }
             state.error = Some(error.clone());
-            state.stop = Some(Stop::Now);
             true
         });
         if !is_first {
@@ -332,6 +331,9 @@ impl Core {
         if let Some(codec) = self.codec.get() {
             codec.close();
         }
+        // This ends the codec and the backend, so all channels must know the
+        // error before.
+        self.update(|state| state.stop = Some(Stop::Now));
     }
 
     /// Ends the setup with an error. The peer still gets the frames that it
@@ -390,7 +392,7 @@ impl Core {
             if state.goodbye_received {
                 return unexpected;
             }
-            if state.stop.is_some() {
+            if state.stop.is_some() || state.error.is_some() {
                 return Ok(());
             }
             (state.phase, state.version)

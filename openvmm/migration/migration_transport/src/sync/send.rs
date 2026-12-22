@@ -234,6 +234,11 @@ impl<B> SendState<B> {
         self.closed.as_ref()
     }
 
+    /// Returns the error that failed the direction.
+    pub fn failure(&self) -> Option<&TransportError> {
+        self.failure.as_ref()
+    }
+
     /// Returns the number of messages that the peer has not processed.
     pub fn outstanding(&self) -> u64 {
         self.committed - self.processed_through

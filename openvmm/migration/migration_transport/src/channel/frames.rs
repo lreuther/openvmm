@@ -480,7 +480,9 @@ impl ChannelShared {
                         &mut wakes,
                     )
                     .is_some(),
-                InboundPayload::Discarded => true,
+                InboundPayload::Discarded if state.receive.is_ended() => true,
+                // The instance is about to fail.
+                InboundPayload::Discarded => return Ok(()),
                 InboundPayload::Staged(_) => return Err(ChannelViolation::InvalidState),
             }
         };

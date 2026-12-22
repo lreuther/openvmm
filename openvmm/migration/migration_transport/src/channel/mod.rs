@@ -315,14 +315,13 @@ impl ChannelShared {
             match (token, kind) {
                 (CompletionToken::Message { sequence, .. }, None) => {
                     // The peer will not answer a request that it did not get.
-                    let error = state
-                        .send
-                        .closed()
-                        .cloned()
-                        .unwrap_or(TransportError::ChannelReset);
-                    state
-                        .send
-                        .end_request(sequence, Outcome::Failed(error), &mut wakes);
+                    // If the direction has not failed, another thread is about to
+                    // report a failure of the instance, which ends all requests.
+                    if let Some(error) = state.send.failure().cloned() {
+                        state
+                            .send
+                            .end_request(sequence, Outcome::Failed(error), &mut wakes);
+                    }
                 }
                 (CompletionToken::Message { sequence, .. }, Some(CompletionKind::Placed)) => {
                     state.send.on_message_placed(sequence, &mut wakes);
