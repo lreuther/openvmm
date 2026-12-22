@@ -322,9 +322,26 @@ impl ControlQueue {
                 futures::future::Either::Right(_) => continue,
             };
             if let Some(entry) = self.take(priority) {
+                if entry.frame_type == FrameType::GOODBYE {
+                    self.end();
+                }
                 return Some((entry, buffer));
             }
         }
+    }
+
+    /// Drops all frames and the later ones, because `GOODBYE` is the last frame
+    /// of a node. Probes of the peer can still arrive after it.
+    fn end(&self) {
+        // The entries hold reservations, which must not be dropped under the
+        // lock.
+        let _dropped = std::mem::replace(
+            &mut *self.state.lock(),
+            State {
+                finishing: true,
+                ..Default::default()
+            },
+        );
     }
 
     /// Closes the queue after the frames that it contains.
@@ -451,6 +468,19 @@ mod tests {
             .map(|(_, code)| code)
             .collect();
         assert_eq!(order, [1, 11, 12, 13, 2, 3, 4]);
+    }
+
+    #[test]
+    fn nothing_follows_goodbye() {
+        let (queue, pools) = (ControlQueue::new(1), pools(8));
+        queue.send_internal(&ControlMessage::Goodbye);
+        queue.send_acks();
+        queue.send_urgent(&ControlMessage::Ping { nonce: 1 });
+        assert_eq!(next(&queue, &pools), Some((FrameType::PING, 1)));
+        assert_eq!(next(&queue, &pools), Some((FrameType::GOODBYE, 0)));
+        queue.send_urgent(&ControlMessage::Pong { nonce: 2 });
+        queue.send_internal(&signal(3));
+        assert!(matches!(queue.next(&pools).now_or_never(), Some(None)));
     }
 
     #[test]

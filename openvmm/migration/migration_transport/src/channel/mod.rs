@@ -21,6 +21,7 @@ pub use generation::GenerationRequests;
 use crate::ChannelConfig;
 use crate::ChannelId;
 use crate::ChannelKey;
+use crate::ChannelStats;
 use crate::ChannelViolation;
 use crate::Signal;
 use crate::TrafficClass;
@@ -32,6 +33,7 @@ use crate::backend::PeerReceive;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::core::Core;
+use crate::stats::ChannelCounters;
 use crate::sync::receive::AckRule;
 use crate::sync::receive::AckTime;
 use crate::sync::receive::Arrival;
@@ -48,6 +50,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::task::Waker;
+use tracing::Span;
 
 /// The state of a channel that its users and the backend share.
 ///
@@ -59,11 +62,14 @@ pub(crate) struct ChannelShared {
     core: Arc<Core>,
     id: ChannelId,
     key: ChannelKey,
+    /// Exists as long as the channel.
+    span: Span,
     config: ChannelConfig,
     receive_pool: Option<BufferPool>,
     response_pool: Option<BufferPool>,
     /// Set when the peer reports its receive side.
     peer: OnceLock<PeerSide>,
+    counters: ChannelCounters,
     state: Mutex<ChannelState>,
 }
 
@@ -148,7 +154,9 @@ impl ChannelShared {
     ) -> Arc<Self> {
         let window = config.receive.buffer_count;
         let ack = config.receive.ack;
+        let span = tracing::info_span!(parent: &core.span, "migration_channel", %key, %id);
         Arc::new(Self {
+            span,
             state: Mutex::new(ChannelState {
                 send: SendState::new(0),
                 receive: ReceiveState::new(ReceiveRule {
@@ -177,11 +185,26 @@ impl ChannelShared {
             receive_pool,
             response_pool,
             peer: OnceLock::new(),
+            counters: ChannelCounters::default(),
         })
     }
 
     pub fn id(&self) -> ChannelId {
         self.id
+    }
+
+    pub fn counters(&self) -> &ChannelCounters {
+        &self.counters
+    }
+
+    fn stats(&self) -> ChannelStats {
+        let state = self.state.lock();
+        ChannelStats {
+            outstanding: state.send.outstanding(),
+            window: state.send.window(),
+            received_out_of_order: state.receive.out_of_order(),
+            ..self.counters.stats()
+        }
     }
 
     fn io(&self) -> &Arc<dyn BackendIo> {
@@ -251,6 +274,7 @@ impl ChannelShared {
     // --- Control frames of the peer ---
 
     pub fn on_ack(&self, processed_through: u64) -> Result<(), ChannelViolation> {
+        self.counters.acks_received.increment();
         let mut wakes = WakeList::new();
         self.state.lock().send.on_ack(processed_through, &mut wakes)
     }
@@ -389,7 +413,7 @@ impl ChannelShared {
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);
-        tracing::debug!(channel = %self.id, key = %self.key, "channel is retired");
+        tracing::debug!(parent: &self.span, "channel is closed");
         self.core.try_goodbye();
         self.check_unbound();
     }
@@ -518,6 +542,8 @@ impl ChannelShared {
         if state.is_silent() || state.retired {
             return None;
         }
-        Some((self.id, state.receive.take_ack()?))
+        let processed_through = state.receive.take_ack()?;
+        self.counters.acks_sent.increment();
+        Some((self.id, processed_through))
     }
 }

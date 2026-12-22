@@ -48,6 +48,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::task::Waker;
 use std::time::Duration;
+use tracing::Instrument;
 
 /// The progress of an abort. Part of the channel table.
 pub(super) struct AbortState {
@@ -231,13 +232,22 @@ pub(crate) fn abort(core: &Arc<Core>, reason: AbortReason, by_peer: bool) {
         request.complete(Err(error.clone().into()));
     }
     if is_reporting {
-        core.spawn("migration-abort", report(core.clone(), channels, unused));
+        let span = tracing::info_span!(parent: &core.span, "abort", by_peer);
+        let core = core.clone();
+        core.clone().spawn(
+            "migration-abort",
+            async move {
+                report(&core, channels, unused).await;
+                quiesced(&core).await;
+            }
+            .instrument(span),
+        );
     }
 }
 
 /// Stops sending on the aborted channels, and reports what was sent.
 async fn report(
-    core: Arc<Core>,
+    core: &Arc<Core>,
     channels: Vec<(ChannelId, Arc<ChannelShared>)>,
     unused: Vec<ChannelId>,
 ) {

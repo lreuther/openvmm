@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use thiserror::Error;
+use tracing::Instrument;
 
 /// An error while the dependencies of a channel change.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -123,7 +124,8 @@ impl ChannelSender {
             let mut state = dependency.state.lock();
             state.send.request_generation_end(request, &mut wakes);
         }
-        poll_fn(|cx| barrier.poll(cx)).await
+        let span = tracing::debug_span!(parent: &channel.span, "generation_barrier", generation);
+        poll_fn(|cx| barrier.poll(cx)).instrument(span).await
     }
 
     /// Ends a generation, and all generations before it.

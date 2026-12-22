@@ -174,6 +174,15 @@ impl<B> SendState<B> {
         self.closed.as_ref()
     }
 
+    /// Returns the number of messages that the peer has not processed.
+    pub fn outstanding(&self) -> u64 {
+        self.committed - self.processed_through
+    }
+
+    pub fn window(&self) -> u64 {
+        self.window
+    }
+
     /// Returns the number of requests without a terminal frame.
     pub fn requests(&self) -> usize {
         self.requests.len()
@@ -197,7 +206,7 @@ impl<B> SendState<B> {
     }
 
     /// Returns whether the current generation accepts messages.
-    fn is_generation_open(&self) -> bool {
+    pub fn is_generation_open(&self) -> bool {
         self.ended < Some(self.generation)
     }
 

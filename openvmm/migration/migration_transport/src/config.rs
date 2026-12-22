@@ -4,6 +4,7 @@
 //! Configuration of instances and channels.
 
 use crate::Role;
+use crate::ServiceGuarantee;
 use crate::buffer::BufferClass;
 use crate::error::ChannelOpenError;
 use guestmem::GuestMemory;
@@ -139,6 +140,9 @@ pub struct InstanceConfig {
     pub threading: Threading,
     /// The buffers that a backend with fixed buffer memory allocates at setup.
     pub buffer_reservations: Vec<BufferClass>,
+    /// How to measure the round trips of control frames under load. `None`
+    /// disables the measurement.
+    pub latency_probes: Option<LatencyProbes>,
     /// Limits of the instance.
     pub limits: InstanceLimits,
     /// Timeouts of the instance.
@@ -157,10 +161,31 @@ impl InstanceConfig {
             codec_threads: 2,
             threading: Threading::Dedicated,
             buffer_reservations: Vec::new(),
+            latency_probes: None,
             limits: InstanceLimits::default(),
             timeouts: InstanceTimeouts::default(),
         }
     }
+}
+
+/// How to measure the round trips of control frames.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LatencyProbes {
+    /// The time between two measurements.
+    pub interval: Duration,
+    /// What the environment guarantees for the connection that carries control
+    /// frames. The instance reports round trips that are longer than the
+    /// control delay bounds allow then.
+    pub service: Option<ServiceGuarantees>,
+}
+
+/// The service guarantees of both directions.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ServiceGuarantees {
+    /// For data that this node sends.
+    pub outbound: ServiceGuarantee,
+    /// For data that this node receives.
+    pub inbound: ServiceGuarantee,
 }
 
 /// Limits of an instance.
@@ -262,10 +287,7 @@ pub struct InstanceTimeouts {
     /// The maximum duration of a graceful shutdown after all channels are
     /// closed.
     pub shutdown: Duration,
-    /// The interval at which the instance measures the round trip of control
-    /// frames, even under load. `None` disables the measurement.
-    pub latency_probe_interval: Option<Duration>,
-    /// The interval at which the instance emits metrics.
+    /// The interval at which the instance computes rates and emits metrics.
     pub metrics_interval: Duration,
 }
 
@@ -276,7 +298,6 @@ impl Default for InstanceTimeouts {
             failure_detection: FailureDetection::default(),
             abort: Duration::from_secs(5),
             shutdown: Duration::from_secs(5),
-            latency_probe_interval: None,
             metrics_interval: Duration::from_secs(1),
         }
     }

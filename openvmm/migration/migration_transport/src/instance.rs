@@ -10,11 +10,13 @@ use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelOpenError;
 use crate::CompressionPolicy;
+use crate::ConnectionRates;
 use crate::ControlDelayBounds;
 use crate::DependencyError;
 use crate::FailureDetection;
 use crate::FatalError;
 use crate::InstanceConfig;
+use crate::InstanceStats;
 use crate::NegotiatedConfig;
 use crate::ProtectionPolicy;
 use crate::SetupError;
@@ -32,6 +34,7 @@ use crate::control::MAX_FRAMES_AHEAD;
 use crate::core::Core;
 use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
+use crate::stats::Rates;
 use futures::FutureExt;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
@@ -39,6 +42,7 @@ use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
 use pal_async::DefaultPool;
 use pal_async::timer::PolledTimer;
 use std::sync::Arc;
+use tracing::Instrument;
 
 /// An instance of the transport, i.e. the connection between the two nodes for
 /// one migration attempt.
@@ -69,6 +73,13 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
             "control buffers and control calls are required",
         ),
         (limits.io_chunk != 0, "the I/O size must not be zero"),
+        (
+            !config.timeouts.metrics_interval.is_zero()
+                && config
+                    .latency_probes
+                    .is_none_or(|probes| !probes.interval.is_zero()),
+            "intervals must not be zero",
+        ),
         (
             config.codec_threads != 0 || config.compression == CompressionPolicy::Off,
             "compression needs a codec thread",
@@ -132,7 +143,8 @@ impl TransportInstance {
             .await
             .map_err(SetupError::Backend)?;
         instance.core.start(io).map_err(SetupError::Backend)?;
-        instance.core.wait_active().await?;
+        let negotiation = tracing::info_span!(parent: &instance.core.span, "negotiation");
+        instance.core.wait_active().instrument(negotiation).await?;
         tracing::info!(
             instance_id = config.instance_id,
             role = ?config.role,
@@ -145,6 +157,30 @@ impl TransportInstance {
     /// Returns the negotiated configuration.
     pub fn negotiated(&self) -> &NegotiatedConfig {
         self.core.negotiated()
+    }
+
+    /// Returns statistics of the instance and its connections.
+    pub fn stats(&self) -> InstanceStats {
+        let core = &self.core;
+        let connections = core.io().connection_stats();
+        let rates = core.connection_rates.iter().map(Rates::get);
+        let (channels, buffer_memory) = table::usage(core);
+        InstanceStats {
+            connections: connections
+                .into_iter()
+                .zip(rates)
+                .map(|(counters, (send_rate, receive_rate))| ConnectionRates {
+                    counters,
+                    send_rate,
+                    receive_rate,
+                })
+                .collect(),
+            channels,
+            buffer_memory,
+            control_delay_bounds: table::delay_bounds(core),
+            control_round_trips: core.probes.round_trips(),
+            control_delay_exceeded: core.probes.exceeded(),
+        }
     }
 
     /// Returns how much data can be ahead of a control frame in each direction.
@@ -253,16 +289,21 @@ impl TransportInstance {
     /// has closed the other direction. Completes when the peer has ended the
     /// instance, too. An instance also ends when the peer calls this function.
     pub async fn shutdown(self) -> Result<(), TransportError> {
-        table::finish_all(&self.core).await;
-        self.core.begin_close();
-        let timeout = self.core.config.timeouts.shutdown;
-        let mut timer = PolledTimer::new(&*self.core.driver);
-        futures::select_biased! {
-            result = self.core.wait_closed().fuse() => return result,
-            _ = timer.sleep(timeout).fuse() => {}
+        let span = tracing::info_span!(parent: &self.core.span, "shutdown");
+        async {
+            table::finish_all(&self.core).await;
+            self.core.begin_close();
+            let timeout = self.core.config.timeouts.shutdown;
+            let mut timer = PolledTimer::new(&*self.core.driver);
+            futures::select_biased! {
+                result = self.core.wait_closed().fuse() => return result,
+                _ = timer.sleep(timeout).fuse() => {}
+            }
+            self.core.fail(FatalError::ShutdownTimeout(timeout));
+            self.core.wait_closed().await
         }
-        self.core.fail(FatalError::ShutdownTimeout(timeout));
-        self.core.wait_closed().await
+        .instrument(span)
+        .await
     }
 }
 

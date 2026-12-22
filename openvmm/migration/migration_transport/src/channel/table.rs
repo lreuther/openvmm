@@ -282,6 +282,12 @@ impl ChannelTable {
     }
 }
 
+/// Returns the number of channels and the size of their buffers.
+pub(crate) fn usage(core: &Core) -> (usize, u64) {
+    let table = core.table.lock();
+    (table.channels.len(), table.memory)
+}
+
 /// Returns the bounds with the current channels.
 pub(crate) fn delay_bounds(core: &Core) -> ControlDelayBounds {
     let table = core.table.lock();
@@ -1025,7 +1031,8 @@ pub(crate) fn gaps(core: &Core) -> Vec<(ChannelId, u64)> {
 
 /// Stops calls of the backend when buffers are returned.
 pub(crate) fn disable_release_hooks(core: &Core) {
-    for channel in core.table.lock().channels() {
+    let channels = core.table.lock().channels();
+    for channel in channels {
         let peer = channel.peer.get();
         [
             channel.receive_pool.as_ref(),

@@ -7,6 +7,7 @@ use super::ChannelShared;
 use super::SendClose;
 use crate::ChannelId;
 use crate::ChannelKey;
+use crate::ChannelStats;
 use crate::Message;
 use crate::SendBuffer;
 use crate::SendOptions;
@@ -19,7 +20,9 @@ use crate::sync::send::Cutoff;
 use crate::sync::send::Outcome;
 use crate::sync::send::Target;
 use crate::wake::WakeList;
+use inspect_counters::SharedCounter;
 use migration_transport_protocol::control::CloseMode;
+use pal_async::timer::Instant;
 use std::fmt;
 use std::fmt::Debug;
 use std::future::poll_fn;
@@ -41,6 +44,7 @@ pub struct Channel {
 
 impl Channel {
     pub(super) fn new(channel: Arc<ChannelShared>) -> Self {
+        tracing::debug!(parent: &channel.span, "channel is open");
         Self {
             sender: ChannelSender(Arc::new(SenderHandle(channel.clone()))),
             receiver: ChannelReceiver(channel),
@@ -55,6 +59,11 @@ impl Channel {
     /// Returns the key.
     pub fn key(&self) -> &ChannelKey {
         &self.receiver.0.key
+    }
+
+    /// Returns statistics of both directions.
+    pub fn stats(&self) -> ChannelStats {
+        self.receiver.0.stats()
     }
 
     /// Splits the channel into its directions.
@@ -108,6 +117,11 @@ impl ChannelSender {
     /// Returns the ID of the channel.
     pub fn id(&self) -> ChannelId {
         self.channel().id
+    }
+
+    /// Returns statistics of both directions of the channel.
+    pub fn stats(&self) -> ChannelStats {
+        self.channel().stats()
     }
 
     /// Returns the maximum size of a message.
@@ -324,6 +338,11 @@ impl ChannelReceiver {
         self.0.id
     }
 
+    /// Returns statistics of both directions of the channel.
+    pub fn stats(&self) -> ChannelStats {
+        self.0.stats()
+    }
+
     /// Waits for the next message. Returns `None` after the peer closed its
     /// direction gracefully.
     ///
@@ -485,6 +504,8 @@ impl Drop for ReceivedMessage {
 struct Admission<'a> {
     channel: &'a ChannelShared,
     waiter: Option<u64>,
+    /// When the wait began, and the counter for its duration.
+    waiting: Option<(Instant, &'a SharedCounter)>,
 }
 
 impl<'a> Admission<'a> {
@@ -492,6 +513,7 @@ impl<'a> Admission<'a> {
         Self {
             channel,
             waiter: None,
+            waiting: None,
         }
     }
 }
@@ -506,12 +528,21 @@ impl<'a> Future for Admission<'a> {
         let this = &mut *self;
         let mut wakes = WakeList::new();
         let mut state = this.channel.state.lock();
-        state
+        let result = state
             .send
-            .poll_reserve(&mut this.waiter, cx.waker(), &mut wakes)
-            .map_ok(|()| Credit {
-                channel: Some(this.channel),
-            })
+            .poll_reserve(&mut this.waiter, cx.waker(), &mut wakes);
+        if result.is_pending() && this.waiting.is_none() {
+            let counters = &this.channel.counters;
+            let counter = if state.send.is_generation_open() {
+                &counters.credit_wait_ns
+            } else {
+                &counters.generation_wait_ns
+            };
+            this.waiting = Some((Instant::now(), counter));
+        }
+        result.map_ok(|()| Credit {
+            channel: Some(this.channel),
+        })
     }
 }
 
@@ -547,6 +578,10 @@ impl Drop for Credit<'_> {
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
+        if let Some((start, counter)) = self.waiting {
+            let elapsed = Instant::now().saturating_sub(start);
+            counter.add(elapsed.as_nanos() as u64);
+        }
         if let Some(waiter) = self.waiter {
             let mut wakes = WakeList::new();
             let mut state = self.channel.state.lock();

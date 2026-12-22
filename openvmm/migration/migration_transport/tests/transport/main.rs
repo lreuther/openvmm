@@ -12,5 +12,6 @@ mod failure;
 mod generations;
 mod instance;
 mod requests;
+mod stats;
 mod support;
 mod violations;

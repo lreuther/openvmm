@@ -140,7 +140,7 @@ impl ChannelShared {
     }
 
     fn submit(&self, header: FrameHeader, payload: Payload, token: CompletionToken) {
-        self.io().submit(OutboundFrame {
+        let frame = OutboundFrame {
             header: FrameHeader {
                 channel_id: self.id.0.into(),
                 payload_len: payload.len.into(),
@@ -155,7 +155,9 @@ impl ChannelShared {
             permit: None,
             reservation: None,
             token,
-        });
+        };
+        self.counters.wire_bytes_sent.add(frame.wire_len());
+        self.io().submit(frame);
     }
 
     /// Sends a message that has its place in the sequence of the channel.
@@ -166,6 +168,8 @@ impl ChannelShared {
         payload: Payload,
         options: &SendOptions,
     ) {
+        self.counters.messages_sent.increment();
+        self.counters.content_bytes_sent.add(payload.len.into());
         let flags = FrameFlags::new()
             .with_force_ack(options.force_ack)
             .with_credit_exhausted(commit.credit_exhausted);
@@ -229,6 +233,13 @@ impl ChannelShared {
         );
     }
 
+    fn count_received(&self, header: &FrameHeader) {
+        let head = size_of::<FrameHeader>() as u64 + u64::from(header.ext_words) * 8;
+        self.counters
+            .wire_bytes_received
+            .add(head + u64::from(header.payload_len.get()));
+    }
+
     /// Returns the target for the payload of a data or request frame.
     pub fn message_target(&self, header: &FrameHeader) -> Result<InboundTarget, ChannelViolation> {
         let content_len = header.content_len.get();
@@ -256,6 +267,11 @@ impl ChannelShared {
         header: &FrameHeader,
         payload: InboundPayload,
     ) -> Result<(), ChannelViolation> {
+        self.counters.messages_received.increment();
+        self.counters
+            .content_bytes_received
+            .add(header.content_len.get().into());
+        self.count_received(header);
         let sequence = header.sequence.get();
         let is_request = header.frame_type == FrameType::REQUEST;
         let flags = header.flags();
@@ -320,6 +336,7 @@ impl ChannelShared {
         header: &FrameHeader,
         payload: InboundPayload,
     ) -> Result<(), ChannelViolation> {
+        self.count_received(header);
         let InboundPayload::Buffer(buffer) = payload else {
             return Err(ChannelViolation::InvalidState);
         };

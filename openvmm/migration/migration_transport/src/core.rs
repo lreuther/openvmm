@@ -36,12 +36,16 @@ use crate::control::Content;
 use crate::control::ControlPools;
 use crate::control::ControlQueue;
 use crate::control::RESERVED_BUFFERS;
+use crate::metrics;
 use crate::monitor;
 use crate::monitor::MonitorSettings;
 use crate::negotiation;
 use crate::negotiation::PeerHello;
 use crate::negotiation::VERSIONS;
+use crate::probe;
+use crate::probe::Probes;
 use crate::signal::SignalQueue;
+use crate::stats::Rates;
 use crate::wake::WakeList;
 use crate::wake::register;
 use futures::FutureExt;
@@ -68,17 +72,23 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::task::Waker;
+use tracing::Instrument;
+use tracing::Span;
 use zerocopy::FromZeros;
 
 /// The shared state of an instance.
 pub(crate) struct Core {
     pub config: InstanceConfig,
+    /// Exists as long as the instance.
+    pub span: Span,
     pub driver: Arc<dyn SpawnDriver>,
     pub control: ControlQueue,
     pub signals: Arc<SignalQueue>,
     pub table: Mutex<ChannelTable>,
     pub acks: AckList,
     pub monitor: MonitorSettings,
+    pub probes: Probes,
+    pub connection_rates: Vec<Rates>,
     io: OnceLock<Arc<dyn BackendIo>>,
     offer: Vec<OfferedCapability>,
     /// Buffers into which a stream backend reads control frames.
@@ -142,12 +152,20 @@ impl Core {
             role: config.role.into(),
             instance_id: &config.instance_id,
         });
+        let span = tracing::info_span!(
+            "migration_transport",
+            instance_id = config.instance_id,
+            role = ?config.role,
+        );
         Ok(Arc::new(Self {
+            span,
             control,
             signals: Default::default(),
             table: Mutex::new(ChannelTable::new(config.role)),
             acks: AckList::default(),
             monitor: MonitorSettings::new(config.timeouts.failure_detection),
+            probes: Probes::default(),
+            connection_rates: (0..backend.connections).map(|_| Rates::default()).collect(),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
             control_receive,
@@ -177,7 +195,7 @@ impl Core {
         self.driver
             .spawn(
                 "migration-lifecycle",
-                run(self.clone(), io, Arc::new(pools)),
+                run(self.clone(), io, Arc::new(pools)).instrument(self.span.clone()),
             )
             .detach();
         Ok(())
@@ -190,7 +208,9 @@ impl Core {
 
     /// Runs `future` in the background.
     pub fn spawn(&self, name: &'static str, future: impl Future<Output = ()> + Send + 'static) {
-        self.driver.spawn(name, future).detach();
+        self.driver
+            .spawn(name, future.instrument(self.span.clone()))
+            .detach();
     }
 
     /// Returns the negotiated configuration. The instance must be active.
@@ -366,7 +386,7 @@ impl Core {
             ControlMessage::Ping { nonce } => {
                 self.control.send_urgent(&ControlMessage::Pong { nonce });
             }
-            ControlMessage::Pong { .. } => {}
+            ControlMessage::Pong { nonce } => probe::on_pong(self, nonce),
             ControlMessage::Ack(entries) => {
                 for entry in entries {
                     let id = ChannelId(entry.channel.get());
@@ -527,6 +547,7 @@ impl Core {
                     return Err(ProtocolError::UnexpectedFrame(header.frame_type));
                 };
                 let payload = &buffer[..header.payload_len.get() as usize];
+                let _entered = self.span.enter();
                 self.handle_control(ControlMessage::parse(header.frame_type, payload)?)
             }
         }
@@ -555,11 +576,26 @@ impl Core {
     }
 }
 
+/// Measures the round trips of control frames, if the user wants that.
+async fn run_probes(core: &Core) {
+    let Some(probes) = core.config.latency_probes else {
+        return;
+    };
+    let mut timer = PolledTimer::new(&*core.driver);
+    loop {
+        // One probe at a time, so that a measurement contains no other probe.
+        if !core.probes.is_pending() {
+            core.probes.send(core);
+        }
+        timer.sleep(probes.interval).await;
+    }
+}
+
 /// Runs an instance until it ends, and shuts the backend down.
 async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) {
     let mut sender = core.driver.spawn(
         "migration-control",
-        send_control_frames(core.clone(), io.clone(), pools.clone()),
+        send_control_frames(core.clone(), io.clone(), pools.clone()).instrument(core.span.clone()),
     );
     let ack_timer = core.driver.spawn("migration-acks", {
         let core = core.clone();
@@ -571,8 +607,13 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) 
             // The negotiation has its own timeout.
             core.wait(|state| (state.phase != Phase::Negotiating).then_some(()))
                 .await;
-            monitor::run(&core, &*io).await;
+            futures::join!(
+                monitor::run(&core, &*io),
+                run_probes(&core),
+                metrics::run(&core, &*io),
+            );
         }
+        .instrument(Span::current())
     });
     let stop = core.wait(|state| state.stop).await;
     monitor.cancel().await;

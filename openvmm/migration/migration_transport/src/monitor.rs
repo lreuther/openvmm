@@ -16,7 +16,6 @@ use crate::channel::abort;
 use crate::channel::table;
 use crate::core::Core;
 use crate::wake::WakeList;
-use migration_transport_protocol::control::ControlMessage;
 use pal_async::timer::Instant;
 use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
@@ -86,7 +85,6 @@ struct Monitor<'a> {
     received: Watch<u64>,
     /// When the last probe was sent, if nothing arrived since then.
     probed: Option<Instant>,
-    nonce: u64,
     /// The amount of sent data per connection.
     sent: Vec<Watch<u64>>,
     /// The first missing message of each channel that has received later ones.
@@ -101,7 +99,6 @@ pub(crate) async fn run(core: &Core, io: &dyn BackendIo) {
         io,
         received: Watch::new(0, start),
         probed: None,
-        nonce: 0,
         sent: Vec::new(),
         gaps: HashMap::new(),
     };
@@ -173,10 +170,7 @@ impl Monitor<'_> {
             .is_none_or(|probed| now.saturating_sub(probed) >= detection.ping_interval)
         {
             self.probed = Some(now);
-            self.nonce += 1;
-            self.core
-                .control
-                .send_urgent(&ControlMessage::Ping { nonce: self.nonce });
+            self.core.probes.send(self.core);
         }
         Ok(())
     }
