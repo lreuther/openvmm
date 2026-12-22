@@ -11,6 +11,7 @@ use crate::backend::BackendError;
 use crate::wake::WakeList;
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
@@ -127,7 +128,7 @@ impl BufferMemory for HeapMemory {
 }
 
 /// Learns what happens to the buffers of a [`BufferRegion`].
-pub trait RegionOwner: Send + Sync {
+pub trait RegionOwner: Any + Send + Sync {
     /// The buffer with the index `index` was returned to its pool.
     ///
     /// Called once each time, until the core disables the hook during teardown.
@@ -135,8 +136,9 @@ pub trait RegionOwner: Send + Sync {
         let _ = index;
     }
 
-    /// The pool and all leases are gone. Returns the memory to the owner.
-    fn reclaim(&self, buffers: Vec<AlignedBuffer>) {
+    /// The pool and all leases are gone. Returns the buffers with their indexes
+    /// to the owner.
+    fn reclaim(&self, buffers: Vec<(u32, AlignedBuffer)>) {
         drop(buffers);
     }
 }
@@ -326,7 +328,8 @@ impl Drop for PoolShared {
         // Leases keep the pool alive, so all buffers are here.
         if let Some(owner) = &self.owner {
             let slots = std::mem::take(&mut self.state.get_mut().free);
-            owner.reclaim(slots.into_iter().map(|slot| slot.memory).collect());
+            let buffers = slots.into_iter().map(|slot| (slot.index, slot.memory));
+            owner.reclaim(buffers.collect());
         }
     }
 }
@@ -452,6 +455,132 @@ impl Drop for PoolBuffer {
     }
 }
 
+/// Buffer memory that a backend allocates once at setup.
+///
+/// A backend that must register memory with a device before it can use it
+/// creates this in [`Backend::start`](crate::backend::Backend::start), from
+/// [`BackendContext::buffer_reservations`](crate::backend::BackendContext::buffer_reservations).
+/// Pools then only borrow their buffers, and return them when they are gone.
+#[derive(Clone)]
+pub struct FixedMemory(Arc<Mutex<Vec<Reservation>>>);
+
+struct Reservation {
+    class: BufferClass,
+    /// The buffers that no pool uses, with their index in the reservation.
+    free: Vec<(u32, AlignedBuffer)>,
+}
+
+impl FixedMemory {
+    /// Allocates the memory for `reservations`.
+    pub fn new(reservations: &[BufferClass]) -> Result<Self, BackendError> {
+        let reserve = |&class: &BufferClass| {
+            let buffers = (0..class.count)
+                .map(|index| Ok((index, AlignedBuffer::new(class.buffer_size as usize)?)))
+                .collect::<Result<_, BackendError>>()?;
+            Ok(Reservation {
+                class,
+                free: buffers,
+            })
+        };
+        let reservations = reservations.iter().map(reserve);
+        Ok(Self(Arc::new(Mutex::new(
+            reservations.collect::<Result<_, BackendError>>()?,
+        ))))
+    }
+
+    /// Calls `f` with all buffers that no pool uses, for example to register
+    /// them.
+    pub fn for_each_free(&self, mut f: impl FnMut(&BufferClass, u32, &AlignedBuffer)) {
+        for reservation in &*self.0.lock() {
+            for (index, buffer) in &reservation.free {
+                f(&reservation.class, *index, buffer);
+            }
+        }
+    }
+}
+
+impl BufferMemory for FixedMemory {
+    /// Takes buffers from the reservation with the same usage whose buffers fit
+    /// best.
+    fn allocate(&self, class: BufferClass) -> Result<BufferRegion, BackendError> {
+        let count = class.count as usize;
+        let mut reservations = self.0.lock();
+        let (index, reservation) = reservations
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, reservation)| {
+                reservation.class.usage == class.usage
+                    && reservation.class.buffer_size >= class.buffer_size
+                    && reservation.free.len() >= count
+            })
+            .min_by_key(|(_, reservation)| reservation.class.buffer_size)
+            .ok_or(BackendError::ResourceExhausted)?;
+        let first = reservation.free.len() - count;
+        let (indexes, buffers) = reservation.free.drain(first..).unzip();
+        Ok(BufferRegion {
+            buffers,
+            owner: Some(Arc::new(FixedRegion {
+                memory: self.clone(),
+                reservation: index,
+                indexes,
+                on_release: Mutex::new(None),
+            })),
+        })
+    }
+}
+
+impl Debug for FixedMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let reservations = self.0.lock();
+        let free = reservations.iter().map(|r| (r.class, r.free.len()));
+        f.debug_list().entries(free).finish()
+    }
+}
+
+/// The part of a [`FixedMemory`] that a pool uses.
+pub struct FixedRegion {
+    memory: FixedMemory,
+    reservation: usize,
+    indexes: Vec<u32>,
+    on_release: Mutex<Option<Arc<dyn Fn(u32) + Send + Sync>>>,
+}
+
+impl FixedRegion {
+    /// Returns the region of a pool, or `None` if its memory is not fixed.
+    pub fn of(pool: &BufferPool) -> Option<Arc<Self>> {
+        let owner: Arc<dyn Any + Send + Sync> = pool.shared.owner.clone()?;
+        owner.downcast().ok()
+    }
+
+    /// Returns the index of each buffer of the pool in its reservation.
+    pub fn indexes(&self) -> &[u32] {
+        &self.indexes
+    }
+
+    /// Calls `f` with the index of a buffer in its pool each time when the
+    /// buffer is returned. Replaces the previous function.
+    pub fn on_release(&self, f: impl Fn(u32) + Send + Sync + 'static) {
+        *self.on_release.lock() = Some(Arc::new(f));
+    }
+}
+
+impl RegionOwner for FixedRegion {
+    fn buffer_released(&self, index: u32) {
+        let on_release = self.on_release.lock().clone();
+        if let Some(on_release) = on_release {
+            on_release(index);
+        }
+    }
+
+    fn reclaim(&self, buffers: Vec<(u32, AlignedBuffer)>) {
+        let buffers = buffers
+            .into_iter()
+            .map(|(index, buffer)| (self.indexes[index as usize], buffer));
+        let mut reservations = self.memory.0.lock();
+        reservations[self.reservation].free.extend(buffers);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +691,7 @@ mod tests {
             fn buffer_released(&self, index: u32) {
                 self.released.lock().push(index);
             }
-            fn reclaim(&self, buffers: Vec<AlignedBuffer>) {
+            fn reclaim(&self, buffers: Vec<(u32, AlignedBuffer)>) {
                 *self.reclaimed.lock() += buffers.len();
             }
         }
@@ -587,5 +716,61 @@ mod tests {
         drop(b);
         assert_eq!(*owner.released.lock(), [index]);
         assert_eq!(*owner.reclaimed.lock(), 2);
+    }
+
+    #[test]
+    fn fixed_memory_is_used_again() {
+        let class = |buffer_size, count, usage| BufferClass {
+            buffer_size,
+            count,
+            usage,
+        };
+        let memory = FixedMemory::new(&[
+            class(8192, 4, BufferUsage::Send),
+            class(4096, 3, BufferUsage::Send),
+            class(4096, 1, BufferUsage::Receive),
+        ])
+        .unwrap();
+        let allocate = |buffer_size, count| {
+            BufferPool::allocate(&memory, class(buffer_size, count, BufferUsage::Send))
+        };
+        // The smallest buffers that are large enough.
+        let small = allocate(100, 2).unwrap();
+        assert_eq!(small.buffer_size(), 100);
+        let large = allocate(4000, 2).unwrap();
+        assert!(matches!(
+            allocate(1, 3),
+            Err(BackendError::ResourceExhausted)
+        ));
+        assert!(allocate(8193, 1).is_err());
+
+        // The owner learns of each release.
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let region = FixedRegion::of(&small).unwrap();
+        assert_eq!(region.indexes(), [1, 2]);
+        region.on_release({
+            let released = released.clone();
+            move |index| released.lock().push(index)
+        });
+        drop(region);
+        let lease = small.try_acquire().unwrap();
+        let index = lease.index();
+        drop(lease);
+        assert_eq!(*released.lock(), [index]);
+
+        // A lease holds the memory of its pool.
+        let lease = small.try_acquire().unwrap();
+        drop((small, large));
+        assert!(allocate(1, 4).is_ok());
+        assert!(allocate(4096, 3).is_ok());
+        let mut free = Vec::new();
+        memory.for_each_free(|class, index, _| free.push((class.buffer_size, index)));
+        assert_eq!(free.len(), 6);
+        drop(lease);
+        let small = allocate(4096, 3).unwrap();
+        let mut indexes = FixedRegion::of(&small).unwrap().indexes().to_vec();
+        indexes.sort_unstable();
+        assert_eq!(indexes, [0, 1, 2]);
+        assert!(FixedRegion::of(&pool(1)).is_none());
     }
 }

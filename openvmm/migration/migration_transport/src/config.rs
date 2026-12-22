@@ -172,7 +172,12 @@ pub struct InstanceConfig {
     pub threading: Threading,
     /// The processors of the threads that the instance starts.
     pub thread_placement: ThreadPlacement,
-    /// The buffers that a backend with fixed buffer memory allocates at setup.
+    /// The buffers for channels that a backend with
+    /// [fixed buffer memory](crate::backend::BufferMemoryKind::FixedAtSetup)
+    /// allocates at setup. The instance adds those that it needs itself.
+    ///
+    /// A channel needs buffers for each of its pools. It takes them from the
+    /// reservation with the same usage whose buffers fit best.
     pub buffer_reservations: Vec<BufferClass>,
     /// How to measure the round trips of control frames under load. `None`
     /// disables the measurement.

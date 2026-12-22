@@ -5,18 +5,28 @@
 
 use crate::Endpoint;
 use crate::LoopbackConfig;
+use crate::PlacementEndpoint;
 use crate::link::Link;
 use crate::link::WireFrame;
+use crate::placement::HeldFrame;
+use crate::placement::PendingUnit;
+use crate::placement::Permits;
+use crate::placement::Placement;
+use crate::placement::PlacementLink;
 use async_trait::async_trait;
 use guestmem::GuestMemory;
 use inspect::Inspect;
 use migration_transport::ChannelId;
+use migration_transport::GuestRange;
+use migration_transport::ProtocolError;
 use migration_transport::backend::BackendContext;
 use migration_transport::backend::BackendError;
 use migration_transport::backend::BackendIo;
 use migration_transport::backend::BackendSink;
 use migration_transport::backend::ChannelBinding;
 use migration_transport::backend::ChannelCut;
+use migration_transport::backend::CompletionKind;
+use migration_transport::backend::CompletionToken;
 use migration_transport::backend::ConnectionCounters;
 use migration_transport::backend::ConnectionStats;
 use migration_transport::backend::ControlReservation;
@@ -27,12 +37,19 @@ use migration_transport::backend::InboundTarget;
 use migration_transport::backend::OutboundFrame;
 use migration_transport::backend::PeerReceive;
 use migration_transport::backend::Piece;
+use migration_transport::backend::SendPermit;
 use migration_transport::buffer::BufferMemory;
+use migration_transport::buffer::FixedMemory;
+use migration_transport::buffer::FixedRegion;
 use migration_transport::buffer::HeapMemory;
 use migration_transport::send_queue::SendQueue;
 use migration_transport::send_queue::SendQueueConfig;
+use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::header::FrameHeader;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -49,6 +66,8 @@ pub(crate) struct LoopbackIo {
 struct Shared {
     queue: SendQueue,
     sink: Arc<dyn BackendSink>,
+    queue_sink: Arc<QueueSink>,
+    placement: Option<PlacementState>,
     guest_memory: Option<GuestMemory>,
     io_chunk: u64,
     counters: Vec<ConnectionCounters>,
@@ -60,10 +79,112 @@ struct Shared {
 struct Tasks {
     writers: Vec<Task<()>>,
     readers: Vec<Task<()>>,
+    placer: Option<Task<()>>,
+}
+
+/// The state of a backend with a [`PlacementProfile`](crate::PlacementProfile).
+struct PlacementState {
+    endpoint: PlacementEndpoint,
+    memory: FixedMemory,
+    /// The permits for placements.
+    permits: Arc<Permits>,
+    max_placements: u32,
+    /// Held while a frame is submitted.
+    order: Mutex<()>,
+}
+
+/// A frame for a connection, and guest memory to place with its number.
+type Prepared = (Option<WireFrame>, Option<(u64, Vec<(GuestRange, Vec<u8>)>)>);
+
+fn channel_of(token: &CompletionToken) -> Option<ChannelId> {
+    match *token {
+        CompletionToken::Control => None,
+        CompletionToken::Message { channel, .. }
+        | CompletionToken::Terminal { channel }
+        | CompletionToken::Placement { channel, .. } => Some(channel),
+    }
+}
+
+/// Passes the events of the queue on. A frame that is dropped does not hold up
+/// later frames.
+struct QueueSink {
+    sink: Arc<dyn BackendSink>,
+    placement: Option<(Arc<PlacementLink>, Arc<Permits>)>,
+    /// The placements in progress.
+    ids: Mutex<HashMap<CompletionToken, u64>>,
+}
+
+impl BackendSink for QueueSink {
+    fn inbound_target(
+        &self,
+        connection: u32,
+        header: &FrameHeader,
+        extensions: &ExtensionBytes,
+    ) -> Result<InboundTarget, ProtocolError> {
+        self.sink.inbound_target(connection, header, extensions)
+    }
+
+    fn inbound(&self, connection: u32, frame: InboundFrame) -> Result<(), ProtocolError> {
+        self.sink.inbound(connection, frame)
+    }
+
+    fn on_wire(&self, token: CompletionToken) {
+        self.sink.on_wire(token);
+    }
+
+    fn completed(
+        &self,
+        token: CompletionToken,
+        kind: CompletionKind,
+        result: Result<(), BackendError>,
+    ) {
+        let id = self.ids.lock().remove(&token);
+        if let Some((id, (link, permits))) = id.zip(self.placement.as_ref()) {
+            link.finish(id);
+            if let CompletionToken::Placement { channel, .. } = token
+                && result.is_ok()
+            {
+                permits.release(channel);
+            }
+        }
+        self.sink.completed(token, kind, result);
+    }
+
+    fn closed(&self, connection: u32) {
+        self.sink.closed(connection);
+    }
+
+    fn failed(&self, error: BackendError) {
+        self.sink.failed(error);
+    }
 }
 
 impl LoopbackIo {
-    pub fn start(config: LoopbackConfig, endpoint: Endpoint, context: BackendContext) -> Self {
+    pub fn start(
+        config: LoopbackConfig,
+        endpoint: Endpoint,
+        context: BackendContext,
+    ) -> Result<Self, BackendError> {
+        let placement = match endpoint.placement.clone().zip(config.placement) {
+            None => None,
+            Some((endpoint, profile)) => Some(PlacementState {
+                endpoint,
+                memory: FixedMemory::new(&context.buffer_reservations)?,
+                permits: Default::default(),
+                max_placements: profile.max_placements,
+                order: Mutex::new(()),
+            }),
+        };
+        let queue_sink = Arc::new(QueueSink {
+            sink: context.sink.clone(),
+            placement: placement.as_ref().map(|placement| {
+                (
+                    placement.endpoint.outgoing.clone(),
+                    placement.permits.clone(),
+                )
+            }),
+            ids: Mutex::default(),
+        });
         let shared = Arc::new(Shared {
             queue: SendQueue::new(
                 SendQueueConfig {
@@ -72,9 +193,11 @@ impl LoopbackIo {
                     control_burst: context.limits.control_burst,
                     coalescing_limit: context.limits.coalescing_limit,
                 },
-                context.sink.clone(),
+                queue_sink.clone(),
             ),
             sink: context.sink.clone(),
+            queue_sink,
+            placement,
             guest_memory: context.guest_memory.clone(),
             io_chunk: context.limits.io_chunk.into(),
             counters: (0..config.connections)
@@ -99,11 +222,31 @@ impl LoopbackIo {
                 async move { shared.run_reader(connection, &link, jitter).await }
             }));
         }
-        Self {
+        if let Some(placement) = &shared.placement {
+            let link = placement.endpoint.incoming.clone();
+            let shared = shared.clone();
+            let run = async move {
+                let place = async {
+                    if let Err(error) = link.run(shared.guest_memory.as_ref()).await {
+                        shared.fail(error);
+                    }
+                };
+                let deliver = async {
+                    while let Some(held) = link.next_held().await {
+                        if let Err(error) = shared.sink.inbound(held.connection, held.frame) {
+                            return shared.fail(error.into());
+                        }
+                    }
+                };
+                futures::join!(place, deliver);
+            };
+            tasks.placer = Some(context.control_driver.spawn("loopback-placer", run));
+        }
+        Ok(Self {
             shared,
             endpoint,
             tasks: futures::lock::Mutex::new(tasks),
-        }
+        })
     }
 }
 
@@ -144,60 +287,87 @@ impl Shared {
     async fn run_writer(&self, connection: u32, link: &Link) {
         let counters = &self.counters[connection as usize];
         while let Some(unit) = self.queue.next(connection).await {
-            for frame in unit.frames() {
-                let result = match self.wire_frame(frame) {
-                    Ok(wire) => {
-                        let len = wire.len();
-                        counters.is_blocked.store(true, Ordering::Relaxed);
-                        let result = link.send(wire, self.io_chunk).await;
-                        counters.is_blocked.store(false, Ordering::Relaxed);
-                        result
-                            .map(|()| len)
-                            .map_err(|_| BackendError::ConnectionClosed(connection))
+            let frames = unit.frames().iter().map(|frame| self.wire_frame(frame));
+            let frames: Vec<_> = match frames.collect() {
+                Ok(frames) => frames,
+                Err(error) => return self.fail(error),
+            };
+            // The placements hold references, so the unit completes after them.
+            let pending = PendingUnit::new(unit);
+            for (wire, placed) in frames {
+                if let Some((id, content)) = placed {
+                    let len = content.iter().map(|(range, _)| range.len);
+                    counters.bytes_sent.add(len.sum());
+                    let unit = pending.clone();
+                    self.placement()
+                        .endpoint
+                        .outgoing
+                        .send(Placement { id, content, unit });
+                }
+                if let Some(wire) = wire {
+                    let len = wire.len();
+                    counters.is_blocked.store(true, Ordering::Relaxed);
+                    let result = link.send(wire, self.io_chunk).await;
+                    counters.is_blocked.store(false, Ordering::Relaxed);
+                    if result.is_err() {
+                        return self.fail(BackendError::ConnectionClosed(connection));
                     }
-                    Err(error) => Err(error),
-                };
-                match result {
-                    Ok(len) => {
-                        counters.bytes_sent.add(len);
-                        counters.frames_sent.increment();
-                    }
-                    Err(error) => return self.fail(error),
+                    counters.bytes_sent.add(len);
+                    counters.frames_sent.increment();
                 }
             }
-            unit.complete();
+            pending.done();
             // Let other connections take frames, as if this one was busy.
             yield_now().await;
         }
     }
 
-    fn wire_frame(&self, frame: &OutboundFrame) -> Result<WireFrame, BackendError> {
+    fn placement(&self) -> &PlacementState {
+        let placement = self.placement.as_ref();
+        placement.expect("the core respects the capabilities")
+    }
+
+    fn read_guest(&self, range: &GuestRange) -> Result<Vec<u8>, BackendError> {
+        let memory = self.guest_memory.as_ref();
+        let memory = memory.ok_or(BackendError::Unsupported("guest memory"))?;
+        let mut content = vec![0; range.len as usize];
+        memory.read_at(range.gpa, &mut content)?;
+        Ok(content)
+    }
+
+    /// Returns the frame for the connection, if there is one, and the guest
+    /// memory to place.
+    fn wire_frame(&self, frame: &OutboundFrame) -> Result<Prepared, BackendError> {
         let mut payload = Vec::with_capacity(frame.header.payload_len.get() as usize);
+        let mut placed = Vec::new();
         for piece in &frame.pieces {
             match piece {
                 Piece::Buffer { buffer, range } => {
                     payload.extend_from_slice(&frame.buffers[*buffer][range.clone()]);
                 }
-                Piece::Guest(range) => {
-                    let start = payload.len();
-                    payload.resize(start + range.len as usize, 0);
-                    self.guest_memory
-                        .as_ref()
-                        .ok_or(BackendError::Unsupported("guest memory"))?
-                        .read_at(range.gpa, &mut payload[start..])?;
+                Piece::Guest(range) if frame.placement => {
+                    placed.push((*range, self.read_guest(range)?));
                 }
+                Piece::Guest(range) => payload.extend(self.read_guest(range)?),
                 Piece::Status(status) => payload.extend_from_slice(status),
             }
         }
         assert_eq!(payload.len(), frame.header.payload_len.get() as usize);
-        Ok(WireFrame::new(
-            frame
-                .header
-                .as_bytes()
-                .try_into()
-                .expect("header has a fixed size"),
-            frame.extensions.clone(),
-            payload,
+        let wire = frame.has_frame().then(|| {
+            WireFrame::new(
+                frame
+                    .header
+                    .as_bytes()
+                    .try_into()
+                    .expect("header has a fixed size"),
+                frame.extensions.clone(),
+                payload,
+                frame.backend_data,
+            )
+        });
+        Ok((
+            wire,
+            frame.placement.then_some((frame.backend_data, placed)),
         ))
     }
 
@@ -220,7 +390,9 @@ impl Shared {
     /// Receives a frame. Returns `false` at the end of the stream.
     async fn receive(&self, connection: u32, link: &Link) -> Result<bool, BackendError> {
         let disconnected = |_| BackendError::ConnectionClosed(connection);
-        let Some((header, extensions)) = link.receive_head().await.map_err(disconnected)? else {
+        let Some((header, extensions, required)) =
+            link.receive_head().await.map_err(disconnected)?
+        else {
             return Ok(false);
         };
         let target = self.sink.inbound_target(connection, &header, &extensions)?;
@@ -250,14 +422,26 @@ impl Shared {
             }
             _ => return Err(BackendError::Unsupported("inbound target")),
         };
-        self.sink.inbound(
-            connection,
-            InboundFrame {
-                header,
-                extensions,
-                payload,
-            },
-        )?;
+        let frame = InboundFrame {
+            header,
+            extensions,
+            payload,
+        };
+        let frame = match &self.placement {
+            None => Some(frame),
+            Some(placement) => {
+                let held = HeldFrame {
+                    connection,
+                    required,
+                    frame,
+                };
+                let held = placement.endpoint.incoming.deliver_or_hold(held);
+                held.map(|held| held.frame)
+            }
+        };
+        if let Some(frame) = frame {
+            self.sink.inbound(connection, frame)?;
+        }
         Ok(true)
     }
 }
@@ -272,32 +456,82 @@ impl Inspect for LoopbackIo {
 #[async_trait]
 impl BackendIo for LoopbackIo {
     fn memory(&self) -> &dyn BufferMemory {
-        &HeapMemory
+        match &self.shared.placement {
+            Some(placement) => &placement.memory,
+            None => &HeapMemory,
+        }
     }
 
     fn bind_channel(&self, binding: ChannelBinding) -> Result<(), BackendError> {
-        self.shared.queue.bind(binding.channel);
+        let channel = binding.channel;
+        if let Some(placement) = &self.shared.placement
+            && let Some(receive) = &binding.receive
+        {
+            // The peer can use a receive buffer again when it is returned.
+            let region = FixedRegion::of(receive).ok_or(BackendError::ResourceExhausted)?;
+            let credits = placement.endpoint.incoming_credits.clone();
+            region.on_release(move |_| credits.release(channel));
+        }
+        self.shared.queue.bind(channel);
         Ok(())
     }
 
     fn bind_channel_peer(
         &self,
-        _channel: ChannelId,
-        _peer: &PeerReceive,
+        channel: ChannelId,
+        peer: &PeerReceive,
     ) -> Result<(), BackendError> {
+        if let Some(placement) = &self.shared.placement {
+            let credits = &placement.endpoint.outgoing_credits;
+            credits.add_channel(channel, peer.buffer_count);
+            placement
+                .permits
+                .add_channel(channel, placement.max_placements);
+        }
         Ok(())
     }
 
     fn unbind_channel(&self, channel: ChannelId) {
         self.shared.queue.unbind(channel);
+        if let Some(placement) = &self.shared.placement {
+            placement.endpoint.outgoing_credits.remove_channel(channel);
+            placement.permits.remove_channel(channel);
+        }
     }
 
     fn reserve_control(&self) -> ControlReservation {
         self.shared.queue.reserve_control()
     }
 
-    fn submit(&self, frame: OutboundFrame) {
+    fn submit(&self, mut frame: OutboundFrame) {
+        let (Some(placement), Some(channel)) = (&self.shared.placement, channel_of(&frame.token))
+        else {
+            return self.shared.queue.submit(frame);
+        };
+        if !matches!(frame.token, CompletionToken::Terminal { .. }) {
+            assert!(frame.permit.is_some(), "frame needs a permit");
+        }
+        // The numbers of the placements must have the order of the queue.
+        let _order = placement.order.lock();
+        let link = &placement.endpoint.outgoing;
+        frame.backend_data = link.register(channel, frame.placement);
+        if frame.placement {
+            let mut ids = self.shared.queue_sink.ids.lock();
+            ids.insert(frame.token, frame.backend_data);
+        }
         self.shared.queue.submit(frame);
+    }
+
+    async fn acquire_send_permit(&self, channel: ChannelId) -> Result<SendPermit, BackendError> {
+        let endpoint = &self.shared.placement().endpoint;
+        endpoint.outgoing_credits.acquire(channel).await
+    }
+
+    async fn acquire_placement_permit(
+        &self,
+        channel: ChannelId,
+    ) -> Result<SendPermit, BackendError> {
+        self.shared.placement().permits.acquire(channel).await
     }
 
     async fn cut(&self, channels: &[ChannelId], scope: CutScope) -> Vec<ChannelCut> {
@@ -331,5 +565,14 @@ impl BackendIo for LoopbackIo {
             task.cancel().await;
         }
         self.endpoint.close();
+        if let Some(placement) = &self.shared.placement {
+            placement.endpoint.outgoing_credits.close();
+            placement.permits.close();
+            placement.endpoint.outgoing.close().await;
+            placement.endpoint.incoming.close().await;
+            if let Some(task) = tasks.placer.take() {
+                task.await;
+            }
+        }
     }
 }

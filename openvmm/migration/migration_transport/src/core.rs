@@ -612,17 +612,21 @@ impl Core {
         }
     }
 
-    fn completed(&self, token: CompletionToken, result: Result<(), BackendError>) {
-        let (id, sequence) = match token {
-            CompletionToken::Control => return,
-            CompletionToken::Message { channel, sequence } => (channel, Some(sequence)),
-            CompletionToken::Terminal { channel } | CompletionToken::Placement { channel, .. } => {
-                (channel, None)
-            }
+    fn completed(
+        &self,
+        token: CompletionToken,
+        kind: CompletionKind,
+        result: Result<(), BackendError>,
+    ) {
+        let (CompletionToken::Message { channel: id, .. }
+        | CompletionToken::Terminal { channel: id }
+        | CompletionToken::Placement { channel: id, .. }) = token
+        else {
+            return;
         };
         let channel = self.table.lock().get(id);
         if let Ok(channel) = channel {
-            channel.on_completed(sequence.filter(|_| result.is_err()));
+            channel.on_completed(token, result.is_ok().then_some(kind));
         }
     }
 }
@@ -744,6 +748,7 @@ async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc
             permit: None,
             reservation: entry.reservation,
             token: CompletionToken::Control,
+            backend_data: 0,
         });
     }
 }
@@ -782,11 +787,11 @@ impl BackendSink for Sink {
     fn completed(
         &self,
         token: CompletionToken,
-        _kind: CompletionKind,
+        kind: CompletionKind,
         result: Result<(), BackendError>,
     ) {
         if let Some(core) = self.0.upgrade() {
-            core.completed(token, result);
+            core.completed(token, kind, result);
         }
     }
 

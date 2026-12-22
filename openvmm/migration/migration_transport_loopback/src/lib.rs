@@ -13,13 +13,16 @@
 
 mod io;
 mod link;
+mod placement;
 
 use async_trait::async_trait;
 use io::LoopbackIo;
 use link::Link;
 use link::WireFrame;
 use mesh::MeshPayload;
+use migration_transport::ChannelId;
 use migration_transport::ConnectionPolicy;
+use migration_transport::PlacementOrdering;
 use migration_transport::backend::Backend;
 use migration_transport::backend::BackendContext;
 use migration_transport::backend::BackendDescription;
@@ -28,6 +31,7 @@ use migration_transport::backend::BackendIo;
 use migration_transport::backend::BufferMemoryKind;
 use migration_transport::backend::ControlPathTerms;
 use migration_transport::backend::CreditOwner;
+use migration_transport::backend::LinkEncryption;
 use migration_transport::registry::BackendParams;
 use migration_transport::registry::BackendProvider;
 use migration_transport::registry::EnabledProvider;
@@ -37,6 +41,8 @@ use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::FrameType;
 use parking_lot::Mutex;
+use placement::Permits;
+use placement::PlacementLink;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -61,6 +67,33 @@ pub struct LoopbackConfig {
     /// executor steps, so that frames of different connections overtake each
     /// other. With a single driver, the order depends only on the seed.
     pub jitter_seed: Option<u64>,
+    /// Behaves like a backend with a device that places guest memory.
+    pub placement: Option<PlacementProfile>,
+}
+
+/// Properties of a backend that places guest memory directly.
+///
+/// Such a backend also allocates its buffer memory at setup, and limits the
+/// number of messages in flight itself.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PlacementProfile {
+    /// The order of placements relative to later frames. Without an order, the
+    /// backend reverses the order of placements where it can.
+    pub ordering: PlacementOrdering,
+    /// The maximum number of placements in progress per channel.
+    pub max_placements: u32,
+    /// Encryption that the backend claims to have.
+    pub link_encryption: Option<LinkEncryption>,
+}
+
+impl Default for PlacementProfile {
+    fn default() -> Self {
+        Self {
+            ordering: PlacementOrdering::OrderedWithFrames,
+            max_placements: 8,
+            link_encryption: None,
+        }
+    }
 }
 
 impl Default for LoopbackConfig {
@@ -71,6 +104,7 @@ impl Default for LoopbackConfig {
             send_backlog: 256 * 1024,
             receive_backlog: 1024 * 1024,
             jitter_seed: None,
+            placement: None,
         }
     }
 }
@@ -79,6 +113,18 @@ impl Default for LoopbackConfig {
 struct Endpoint {
     outgoing: Vec<Arc<Link>>,
     incoming: Vec<Arc<Link>>,
+    /// Only with a [`PlacementProfile`].
+    placement: Option<PlacementEndpoint>,
+}
+
+#[derive(Clone)]
+struct PlacementEndpoint {
+    outgoing: Arc<PlacementLink>,
+    incoming: Arc<PlacementLink>,
+    /// The free receive buffers of the peer.
+    outgoing_credits: Arc<Permits>,
+    /// The free receive buffers of this node.
+    incoming_credits: Arc<Permits>,
 }
 
 impl Endpoint {
@@ -89,14 +135,28 @@ impl Endpoint {
                 .collect()
         };
         let (forward, backward) = (links(), links());
+        let placement = config.placement.as_ref().map(|profile| PlacementEndpoint {
+            outgoing: Arc::new(PlacementLink::new(profile)),
+            incoming: Arc::new(PlacementLink::new(profile)),
+            outgoing_credits: Default::default(),
+            incoming_credits: Default::default(),
+        });
+        let peer_placement = placement.clone().map(|local| PlacementEndpoint {
+            outgoing: local.incoming,
+            incoming: local.outgoing,
+            outgoing_credits: local.incoming_credits,
+            incoming_credits: local.outgoing_credits,
+        });
         (
             Self {
                 outgoing: forward.clone(),
                 incoming: backward.clone(),
+                placement,
             },
             Self {
                 outgoing: backward,
                 incoming: forward,
+                placement: peer_placement,
             },
         )
     }
@@ -131,10 +191,16 @@ impl LoopbackBackend {
                 connections: config.connections,
                 connection_policy: config.connection_policy,
                 buffered_guest_memory: true,
-                direct_placement: None,
-                credit_owner: CreditOwner::Transport,
-                link_encryption: None,
-                buffer_memory: BufferMemoryKind::Dynamic,
+                direct_placement: config.placement.map(|profile| profile.ordering),
+                credit_owner: match config.placement {
+                    Some(_) => CreditOwner::Backend,
+                    None => CreditOwner::Transport,
+                },
+                link_encryption: config.placement.and_then(|profile| profile.link_encryption),
+                buffer_memory: match config.placement {
+                    Some(_) => BufferMemoryKind::FixedAtSetup,
+                    None => BufferMemoryKind::Dynamic,
+                },
                 max_frame_payload: u32::MAX,
                 control_path: ControlPathTerms {
                     send_backlog: Some(config.send_backlog),
@@ -167,6 +233,7 @@ impl LoopbackBackend {
         LoopbackFaults {
             outgoing: self.endpoint.outgoing.clone(),
             incoming: self.endpoint.incoming.clone(),
+            placement: self.endpoint.placement.clone(),
         }
     }
 
@@ -200,7 +267,7 @@ impl Backend for LoopbackBackend {
             self.config,
             self.endpoint,
             context,
-        )))
+        )?))
     }
 }
 
@@ -258,6 +325,7 @@ pub enum Mutation {
 pub struct LoopbackFaults {
     outgoing: Vec<Arc<Link>>,
     incoming: Vec<Arc<Link>>,
+    placement: Option<PlacementEndpoint>,
 }
 
 impl LoopbackFaults {
@@ -276,6 +344,34 @@ impl LoopbackFaults {
     /// Continues the delivery.
     pub fn resume(&self, connection: u32) {
         self.outgoing[connection as usize].set_paused(false);
+    }
+
+    fn placements(&self) -> &PlacementEndpoint {
+        let placement = self.placement.as_ref();
+        placement.expect("the configuration has a placement profile")
+    }
+
+    /// Stops the placements of guest memory that this backend started.
+    ///
+    /// Panics without a [`PlacementProfile`].
+    pub fn pause_placements(&self) {
+        self.placements().outgoing.set_paused(true);
+    }
+
+    /// Continues the placements.
+    pub fn resume_placements(&self) {
+        self.placements().outgoing.set_paused(false);
+    }
+
+    /// Lets the next placement of this backend fail.
+    pub fn fail_next_placement(&self) {
+        self.placements().outgoing.fail_next();
+    }
+
+    /// Returns how many receive buffers of the peer are free, as far as this
+    /// backend knows. Returns `None` if the channel does not exist.
+    pub fn free_receive_buffers(&self, channel: ChannelId) -> Option<usize> {
+        self.placements().outgoing_credits.available(channel)
     }
 
     /// Changes a frame that this backend sends on a connection. `skip` is the
@@ -315,13 +411,14 @@ impl RawPeer {
                 .expect("header has a fixed size"),
             extensions.clone(),
             payload.to_vec(),
+            0,
         ));
     }
 
     /// Receives a frame. Returns `None` when the connection is closed.
     pub async fn receive(&self, connection: u32) -> Option<RawFrame> {
         let link = &self.0.incoming[connection as usize];
-        let (header, extensions) = link.receive_head().await.ok()??;
+        let (header, extensions, _) = link.receive_head().await.ok()??;
         let payload = link.receive_payload().await.ok()?;
         Some(RawFrame {
             header,

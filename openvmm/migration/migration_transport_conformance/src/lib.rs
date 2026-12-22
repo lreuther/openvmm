@@ -48,6 +48,10 @@ macro_rules! backend_conformance_tests {
             reports_a_lost_peer,
             shutdown_completes_all_frames,
             flush_delivers_queued_frames,
+            places_guest_memory,
+            delivers_frames_after_their_placements,
+            permits_match_the_receive_buffers,
+            fixed_buffer_memory_is_used_again,
         }
     };
     ($factory:path: $($case:ident),* $(,)?) => {

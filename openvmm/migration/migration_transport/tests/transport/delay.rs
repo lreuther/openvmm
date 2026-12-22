@@ -291,6 +291,7 @@ async fn measure_control_frames(driver: DefaultDriver, seed: u64) -> Vec<f64> {
         send_backlog: dice.roll(1, 256) * 1024,
         receive_backlog: dice.roll(1, 512) * 1024,
         jitter_seed: (dice.roll(0, 1) == 0).then_some(seed),
+        placement: None,
     };
     let pair = LoopbackBackend::pair(&loopback);
     let recorder = pair.0.record_control_frames();

@@ -21,6 +21,7 @@ use crate::backend::InboundPayload;
 use crate::backend::InboundTarget;
 use crate::backend::OutboundFrame;
 use crate::backend::Piece;
+use crate::backend::SendPermit;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::codec::OutputSlots;
@@ -43,15 +44,40 @@ use zerocopy::FromZeros;
 /// thread takes longer than their transfer.
 pub(crate) const MIN_COMPRESSED_MESSAGE: u32 = 4096;
 
-/// The place of a message in the sequence of its channel, and the memory to
-/// compress it.
-pub(super) type Admitted = (Commit, Option<OutputSlots>);
+/// The place of a message in the sequence of its channel, and what it needs.
+pub(super) struct Admitted {
+    pub commit: Commit,
+    pub resources: Resources,
+}
+
+/// What a frame needs besides its content.
+#[derive(Default)]
+pub(super) struct Resources {
+    /// The memory to compress it.
+    pub slots: Option<OutputSlots>,
+    /// The permit of the backend, if it limits the number of frames.
+    pub permit: Option<SendPermit>,
+}
 
 /// A message in the form that the backend needs.
 pub(super) struct Payload {
     buffers: SmallVec<[PoolBuffer; 2]>,
     pieces: SmallVec<[Piece; 4]>,
+    /// The size of the content that belongs to the frame.
     len: u32,
+    /// The size of the guest memory that the backend places directly.
+    placed: u64,
+}
+
+impl Payload {
+    pub fn places_memory(&self) -> bool {
+        self.placed != 0
+    }
+
+    /// Returns whether the peer gets no message, only guest memory.
+    pub fn is_placement(&self) -> bool {
+        self.places_memory() && self.len == 0
+    }
 }
 
 /// Returns whether frames of a channel can be compressed.
@@ -95,7 +121,8 @@ impl ChannelShared {
             "the peer does not accept this message",
         ))?;
         let limit = u64::from(self.peer().receive.buffer_size);
-        let (mut copied, mut total) = (0u64, 0u64);
+        let is_direct = self.config.guest_memory == GuestMemoryMode::DirectPlacement;
+        let (mut copied, mut total, mut placed) = (0u64, 0u64, 0u64);
         for segment in &message.segments {
             total = total.saturating_add(match segment {
                 Segment::Copy(bytes) => {
@@ -112,7 +139,12 @@ impl ChannelShared {
                 }
                 Segment::Guest(range) => {
                     self.check_guest_range(range)?;
-                    range.len
+                    if is_direct {
+                        placed = placed.saturating_add(range.len);
+                        0
+                    } else {
+                        range.len
+                    }
                 }
             });
         }
@@ -127,6 +159,7 @@ impl ChannelShared {
             buffers: SmallVec::new(),
             pieces: SmallVec::new(),
             len: total as u32,
+            placed,
         };
         let mut position = 0;
         if copied != 0 {
@@ -183,7 +216,8 @@ impl ChannelShared {
         let Some(codec) = self.core.codec.get() else {
             return Ok(None);
         };
-        if !self.compresses(payload.len, options.compression) {
+        // The backend transfers placed guest memory itself.
+        if payload.places_memory() || !self.compresses(payload.len, options.compression) {
             return Ok(None);
         }
         let slots = codec.acquire_output(self.io().memory(), payload.len).await;
@@ -197,12 +231,14 @@ impl ChannelShared {
         self: &Arc<Self>,
         header: FrameHeader,
         payload: Payload,
-        slots: Option<OutputSlots>,
+        resources: Resources,
         token: CompletionToken,
     ) {
+        let places_memory = payload.places_memory();
         let frame = OutboundFrame {
             header: FrameHeader {
                 channel_id: self.id.0.into(),
+                flags: header.flags().with_placed(places_memory).into_bits().into(),
                 payload_len: payload.len.into(),
                 content_len: payload.len.into(),
                 ..header
@@ -211,12 +247,13 @@ impl ChannelShared {
             buffers: payload.buffers,
             pieces: payload.pieces,
             class: self.frame_class(),
-            placement: false,
-            permit: None,
+            placement: places_memory,
+            permit: resources.permit,
             reservation: None,
             token,
+            backend_data: 0,
         };
-        let (Some(slots), Some(codec)) = (slots, self.core.codec.get()) else {
+        let (Some(slots), Some(codec)) = (resources.slots, self.core.codec.get()) else {
             return self.submit_frame(frame);
         };
         let this = self.clone();
@@ -228,20 +265,19 @@ impl ChannelShared {
     }
 
     fn submit_frame(&self, frame: OutboundFrame) {
-        self.counters.wire_bytes_sent.add(frame.wire_len());
+        self.counters.wire_bytes_sent.add(frame.transfer_len());
         self.io().submit(frame);
     }
 
     /// Sends a message that has its place in the sequence of the channel.
     pub(super) fn send_message(
         self: &Arc<Self>,
-        (commit, slots): Admitted,
+        Admitted { commit, resources }: Admitted,
         is_request: bool,
         payload: Payload,
         options: &SendOptions,
     ) {
-        self.counters.messages_sent.increment();
-        self.counters.content_bytes_sent.add(payload.len.into());
+        self.count_sent(&payload);
         let flags = FrameFlags::new()
             .with_force_ack(options.force_ack)
             .with_credit_exhausted(commit.credit_exhausted);
@@ -258,10 +294,38 @@ impl ChannelShared {
                 ..FrameHeader::new_zeroed()
             },
             payload,
-            slots,
+            resources,
             CompletionToken::Message {
                 channel: self.id,
                 sequence: commit.sequence,
+            },
+        );
+    }
+
+    fn count_sent(&self, payload: &Payload) {
+        self.counters.messages_sent.increment();
+        self.counters
+            .content_bytes_sent
+            .add(u64::from(payload.len) + payload.placed);
+    }
+
+    /// Lets the backend place guest memory without a message.
+    pub(super) fn send_placement(self: &Arc<Self>, id: u64, permit: SendPermit, payload: Payload) {
+        self.count_sent(&payload);
+        self.submit(
+            // No frame is sent, so the header only names the channel.
+            FrameHeader {
+                frame_type: FrameType::DATA,
+                ..FrameHeader::new_zeroed()
+            },
+            payload,
+            Resources {
+                permit: Some(permit),
+                slots: None,
+            },
+            CompletionToken::Placement {
+                channel: self.id,
+                id,
             },
         );
     }
@@ -288,7 +352,10 @@ impl ChannelShared {
                 ..FrameHeader::new_zeroed()
             },
             payload,
-            slots,
+            Resources {
+                slots,
+                permit: None,
+            },
             CompletionToken::Terminal { channel: self.id },
         );
         // The channel must not retire before the frame is counted.
@@ -314,6 +381,7 @@ impl ChannelShared {
                 buffers: SmallVec::new(),
                 pieces: [Piece::Status(status.to_le_bytes())].into_iter().collect(),
                 len: REQUEST_STATUS_LEN,
+                placed: 0,
             },
             None,
         );
@@ -326,9 +394,14 @@ impl ChannelShared {
             .add(head + u64::from(header.payload_len.get()));
     }
 
-    fn check_compression(&self, header: &FrameHeader) -> Result<(), ChannelViolation> {
-        if header.flags().compressed() && !allows_compression(&self.config) {
+    /// Checks the flags that depend on the configuration of the channel.
+    fn check_flags(&self, header: &FrameHeader) -> Result<(), ChannelViolation> {
+        let flags = header.flags();
+        if flags.compressed() && !allows_compression(&self.config) {
             return Err(ChannelViolation::CompressionNotAllowed);
+        }
+        if flags.placed() && self.config.guest_memory != GuestMemoryMode::DirectPlacement {
+            return Err(ChannelViolation::PlacementNotAllowed);
         }
         Ok(())
     }
@@ -352,7 +425,7 @@ impl ChannelShared {
         if content_len > self.config.receive.buffer_size {
             return Err(ChannelViolation::TooLong(content_len));
         }
-        self.check_compression(header)?;
+        self.check_flags(header)?;
         let mut state = self.state.lock();
         state
             .receive
@@ -429,7 +502,7 @@ impl ChannelShared {
         {
             return Err(ChannelViolation::TooLong(content_len));
         }
-        self.check_compression(header)?;
+        self.check_flags(header)?;
         let buffer = self
             .state
             .lock()

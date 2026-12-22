@@ -13,6 +13,7 @@ mod failure;
 mod generations;
 mod inspection;
 mod instance;
+mod placement;
 mod requests;
 mod stats;
 mod support;

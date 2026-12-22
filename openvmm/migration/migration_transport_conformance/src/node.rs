@@ -7,6 +7,7 @@ use futures::FutureExt;
 use guestmem::GuestMemory;
 use migration_transport::ChannelId;
 use migration_transport::GuestMemoryMode;
+use migration_transport::GuestRange;
 use migration_transport::ProtocolError;
 use migration_transport::Threading;
 use migration_transport::TrafficClass;
@@ -16,10 +17,12 @@ use migration_transport::backend::BackendDescription;
 use migration_transport::backend::BackendError;
 use migration_transport::backend::BackendIo;
 use migration_transport::backend::BackendSink;
+use migration_transport::backend::BufferMemoryKind;
 use migration_transport::backend::ChannelBinding;
 use migration_transport::backend::CompletionKind;
 use migration_transport::backend::CompletionToken;
 use migration_transport::backend::ControlReservation;
+use migration_transport::backend::CreditOwner;
 use migration_transport::backend::FrameClass;
 use migration_transport::backend::InboundFrame;
 use migration_transport::backend::InboundPayload;
@@ -28,11 +31,13 @@ use migration_transport::backend::IoLimits;
 use migration_transport::backend::OutboundFrame;
 use migration_transport::backend::PeerReceive;
 use migration_transport::backend::Piece;
+use migration_transport::backend::SendPermit;
 use migration_transport::buffer::BufferClass;
 use migration_transport::buffer::BufferPool;
 use migration_transport::buffer::BufferUsage;
 use migration_transport::buffer::PoolBuffer;
 use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::header::FrameFlags;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::FrameType;
 use pal_async::DefaultDriver;
@@ -61,16 +66,48 @@ pub struct Received {
     pub connection: u32,
     pub header: FrameHeader,
     pub payload: Vec<u8>,
+    /// The first byte of each page of the guest memory when the frame arrived,
+    /// if the frame belongs to a channel with direct placement.
+    pub pages: Vec<u8>,
+}
+
+/// The buffers that a test needs on each node, as sizes and counts.
+#[derive(Copy, Clone)]
+pub struct Buffers<'a> {
+    pub receive: &'a [(usize, u32)],
+    pub send: &'a [(usize, u32)],
+}
+
+impl Buffers<'_> {
+    fn reservations(&self) -> Vec<BufferClass> {
+        let class = |usage| {
+            move |&(size, count): &(usize, u32)| BufferClass {
+                buffer_size: size as u32,
+                count,
+                usage,
+            }
+        };
+        let control = [(4096, 2048)];
+        let receive = self.receive.iter().map(class(BufferUsage::Receive));
+        receive
+            .chain(self.send.iter().map(class(BufferUsage::Send)))
+            .chain(control.iter().map(class(BufferUsage::Control)))
+            .collect()
+    }
 }
 
 #[derive(Default)]
 pub struct SinkState {
     pools: HashMap<ChannelId, BufferPool>,
+    /// The channels with direct placement, and the guest memory of the node.
+    direct: HashMap<ChannelId, GuestMemory>,
     /// Bytes received on connection 0, including headers.
     pub connection_0_bytes: u64,
     pub received: Vec<Received>,
     pub on_wire: Vec<CompletionToken>,
     pub completed: Vec<(CompletionToken, bool)>,
+    /// The tokens that were completed as placed.
+    pub placed: Vec<CompletionToken>,
     pub failures: Vec<BackendError>,
     /// The connections that the peer closed as expected.
     pub closed: Vec<u32>,
@@ -120,10 +157,13 @@ impl BackendSink for Sink {
                 state.connection_0_bytes +=
                     (size_of::<FrameHeader>() + frame.extensions.as_bytes().len() + len) as u64;
             }
+            let channel = ChannelId(frame.header.channel_id.get());
+            let pages = state.direct.get(&channel).map_or(Vec::new(), first_bytes);
             state.received.push(Received {
                 connection,
                 header: frame.header,
                 payload: buffer[..len].to_vec(),
+                pages,
             });
         });
         Ok(())
@@ -139,8 +179,12 @@ impl BackendSink for Sink {
         kind: CompletionKind,
         result: Result<(), BackendError>,
     ) {
-        assert_eq!(kind, CompletionKind::Transmitted);
-        self.update(|state| state.completed.push((token, result.is_ok())));
+        self.update(|state| {
+            if kind == CompletionKind::Placed && result.is_ok() {
+                state.placed.push(token);
+            }
+            state.completed.push((token, result.is_ok()));
+        });
     }
 
     fn closed(&self, connection: u32) {
@@ -150,6 +194,14 @@ impl BackendSink for Sink {
     fn failed(&self, error: BackendError) {
         self.update(|state| state.failures.push(error));
     }
+}
+
+/// Returns the first byte of each page.
+pub fn first_bytes(memory: &GuestMemory) -> Vec<u8> {
+    let pages = (0..GUEST_MEMORY_SIZE as u64).step_by(4096);
+    pages
+        .map(|gpa| memory.read_plain(gpa).expect("memory is readable"))
+        .collect()
 }
 
 /// A started backend with what a core needs to use it.
@@ -162,7 +214,12 @@ pub struct Node {
     control: BufferPool,
 }
 
-fn allocate(io: &dyn BackendIo, buffer_size: u32, count: u32, usage: BufferUsage) -> BufferPool {
+pub fn allocate(
+    io: &dyn BackendIo,
+    buffer_size: u32,
+    count: u32,
+    usage: BufferUsage,
+) -> BufferPool {
     let class = BufferClass {
         buffer_size,
         count,
@@ -172,7 +229,11 @@ fn allocate(io: &dyn BackendIo, buffer_size: u32, count: u32, usage: BufferUsage
 }
 
 impl Node {
-    pub async fn start(backend: Box<dyn Backend>, driver: &DefaultDriver) -> Self {
+    pub async fn start(
+        backend: Box<dyn Backend>,
+        driver: &DefaultDriver,
+        buffers: Buffers<'_>,
+    ) -> Self {
         let sink = Arc::new(Sink::default());
         let guest_memory = GuestMemory::allocate(GUEST_MEMORY_SIZE);
         let description = backend.description().clone();
@@ -186,7 +247,10 @@ impl Node {
                 threading: Threading::Dedicated,
                 thread_placement: Default::default(),
                 guest_memory: Some(guest_memory.clone()),
-                buffer_reservations: Vec::new(),
+                buffer_reservations: match description.buffer_memory {
+                    BufferMemoryKind::Dynamic => Vec::new(),
+                    BufferMemoryKind::FixedAtSetup => buffers.reservations(),
+                },
                 limits: LIMITS,
             })
             .await
@@ -205,13 +269,32 @@ impl Node {
 
     /// Opens a channel with `count` receive buffers of `size` bytes.
     pub fn open(&self, channel: ChannelId, class: TrafficClass, size: u32, count: u32) {
+        self.open_with(channel, class, GuestMemoryMode::Buffered, size, count);
+    }
+
+    /// Opens a channel that places guest memory directly.
+    pub fn open_direct(&self, channel: ChannelId, size: u32, count: u32) {
+        let memory = self.guest_memory.clone();
+        self.sink.0.lock().direct.insert(channel, memory);
+        let mode = GuestMemoryMode::DirectPlacement;
+        self.open_with(channel, TrafficClass::Bulk, mode, size, count);
+    }
+
+    fn open_with(
+        &self,
+        channel: ChannelId,
+        class: TrafficClass,
+        guest_memory: GuestMemoryMode,
+        size: u32,
+        count: u32,
+    ) {
         let receive = allocate(&*self.io, size, count, BufferUsage::Receive);
         self.sink.0.lock().pools.insert(channel, receive.clone());
         self.io
             .bind_channel(ChannelBinding {
                 channel,
                 class,
-                guest_memory: GuestMemoryMode::Buffered,
+                guest_memory,
                 receive: Some(receive),
                 responses: None,
             })
@@ -248,6 +331,48 @@ impl Node {
         self.submit(channel, class, sequence, len, buffers, pieces);
     }
 
+    fn permit(&self, channel: ChannelId) -> Option<SendPermit> {
+        if self.description.credit_owner == CreditOwner::Transport {
+            return None;
+        }
+        // The tests never send more messages than the peer has buffers.
+        let permit = self.io.acquire_send_permit(channel).now_or_never();
+        Some(permit.expect("receive buffer is free").unwrap())
+    }
+
+    /// Submits guest memory that the backend places directly, and a payload if
+    /// `sequence` is not 0.
+    pub async fn place(&self, channel: ChannelId, sequence: u64, id: u64, ranges: &[GuestRange]) {
+        let is_message = sequence != 0;
+        let permit = if is_message {
+            self.permit(channel)
+        } else {
+            Some(self.io.acquire_placement_permit(channel).await.unwrap())
+        };
+        self.io.submit(OutboundFrame {
+            header: FrameHeader {
+                frame_type: FrameType::DATA,
+                flags: FrameFlags::new().with_placed(true).into_bits().into(),
+                channel_id: channel.0.into(),
+                sequence: sequence.into(),
+                ..FrameHeader::new_zeroed()
+            },
+            extensions: ExtensionBytes::new(),
+            buffers: Default::default(),
+            pieces: ranges.iter().copied().map(Piece::Guest).collect(),
+            class: FrameClass::Bulk,
+            placement: true,
+            permit,
+            reservation: None,
+            token: if is_message {
+                CompletionToken::Message { channel, sequence }
+            } else {
+                CompletionToken::Placement { channel, id }
+            },
+            backend_data: 0,
+        });
+    }
+
     /// Submits a message with explicit pieces.
     pub fn submit(
         &self,
@@ -272,9 +397,10 @@ impl Node {
             pieces: pieces.into_iter().collect(),
             class,
             placement: false,
-            permit: None,
+            permit: self.permit(channel),
             reservation: None,
             token: CompletionToken::Message { channel, sequence },
+            backend_data: 0,
         });
     }
 
@@ -308,6 +434,7 @@ impl Node {
             permit: None,
             reservation: Some(reservation),
             token: CompletionToken::Control,
+            backend_data: 0,
         });
     }
 

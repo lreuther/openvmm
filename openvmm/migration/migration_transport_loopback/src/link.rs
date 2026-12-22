@@ -26,6 +26,8 @@ pub(crate) struct WireFrame {
     header: [u8; FRAME_HEADER_SIZE],
     extensions: ExtensionBytes,
     payload: Vec<u8>,
+    /// The placements that must be visible before the frame is delivered.
+    required: u64,
 }
 
 impl WireFrame {
@@ -33,11 +35,13 @@ impl WireFrame {
         header: [u8; FRAME_HEADER_SIZE],
         extensions: ExtensionBytes,
         payload: Vec<u8>,
+        required: u64,
     ) -> Self {
         Self {
             header,
             extensions,
             payload,
+            required,
         }
     }
 
@@ -225,18 +229,18 @@ impl Link {
         .await
     }
 
-    /// Reads the header and the extensions of the next frame. Returns `None` at
-    /// the end of the stream.
+    /// Reads the header and the extensions of the next frame, and the placements
+    /// that it needs. Returns `None` at the end of the stream.
     pub async fn receive_head(
         &self,
-    ) -> Result<Option<(FrameHeader, ExtensionBytes)>, Disconnected> {
+    ) -> Result<Option<(FrameHeader, ExtensionBytes, u64)>, Disconnected> {
         if !self.read_to(WireFrame::head_len).await? {
             return Ok(None);
         }
         let state = self.state.lock();
         let frame = &state.frames.front().ok_or(Disconnected)?.frame;
         let header = FrameHeader::read_from_bytes(&frame.header).expect("header has a fixed size");
-        Ok(Some((header, frame.extensions.clone())))
+        Ok(Some((header, frame.extensions.clone(), frame.required)))
     }
 
     /// Reads the payload of the frame that [`Self::receive_head`] returned.

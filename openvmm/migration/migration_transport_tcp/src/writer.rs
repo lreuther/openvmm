@@ -435,6 +435,7 @@ mod tests {
             permit: None,
             reservation: None,
             token: CompletionToken::Control,
+            backend_data: 0,
         }
     }
 

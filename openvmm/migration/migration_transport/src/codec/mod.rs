@@ -160,25 +160,37 @@ pub(crate) fn validate(config: &InstanceConfig, block_size: BlockSize) -> Result
     }
 }
 
-impl Codec {
-    pub fn new(config: &InstanceConfig, block_size: BlockSize, connections: u32) -> Self {
-        let limits = &config.limits;
-        let largest = slots_per_frame(limits.max_message_size, block_size);
-        let class = |buffer_size, bytes: u32, usage| BufferClass {
-            buffer_size,
-            count: (bytes / buffer_size).max(largest),
-            usage,
-        };
-        let output = class(
+/// Returns the memory for blocks to send, and for received blocks of one
+/// connection.
+pub(crate) fn buffer_classes(
+    config: &InstanceConfig,
+    block_size: BlockSize,
+    connections: u32,
+) -> (BufferClass, BufferClass) {
+    let limits = &config.limits;
+    let largest = slots_per_frame(limits.max_message_size, block_size);
+    let class = |buffer_size, bytes: u32, usage| BufferClass {
+        buffer_size,
+        count: (bytes / buffer_size).max(largest),
+        usage,
+    };
+    (
+        class(
             output_slot_size(block_size),
             limits.codec_pool_bytes,
             BufferUsage::CodecOutput,
-        );
-        let staging = class(
+        ),
+        class(
             block_size.get(),
             limits.codec_pool_bytes / connections,
             BufferUsage::CodecStaging,
-        );
+        ),
+    )
+}
+
+impl Codec {
+    pub fn new(config: &InstanceConfig, block_size: BlockSize, connections: u32) -> Self {
+        let (output, staging) = buffer_classes(config, block_size, connections);
         let threads = match config.threading {
             Threading::Dedicated => config.codec_threads,
             Threading::OnDriver(_) => 0,

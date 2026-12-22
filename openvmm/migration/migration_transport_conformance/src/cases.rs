@@ -5,17 +5,28 @@
 
 use crate::BackendPair;
 use crate::PairParams;
+use crate::node::Buffers;
 use crate::node::GUEST_MEMORY_SIZE;
 use crate::node::LIMITS;
 use crate::node::Node;
+use crate::node::allocate;
+use crate::node::first_bytes;
+use futures::FutureExt;
 use migration_transport::ChannelId;
 use migration_transport::ConnectionPolicy;
 use migration_transport::GuestRange;
+use migration_transport::PlacementOrdering;
 use migration_transport::TrafficClass;
+use migration_transport::backend::BackendError;
+use migration_transport::backend::BufferMemoryKind;
 use migration_transport::backend::CompletionToken;
+use migration_transport::backend::CreditOwner;
 use migration_transport::backend::CutScope;
 use migration_transport::backend::FrameClass;
 use migration_transport::backend::Piece;
+use migration_transport::buffer::BufferClass;
+use migration_transport::buffer::BufferPool;
+use migration_transport::buffer::BufferUsage;
 use pal_async::DefaultDriver;
 use std::collections::HashSet;
 
@@ -43,13 +54,17 @@ async fn start(
     factory: &impl AsyncFn(PairParams) -> BackendPair,
     connections: u32,
     connection_policy: ConnectionPolicy,
+    buffers: Buffers<'_>,
 ) -> (Node, Node) {
     let (a, b) = factory(PairParams {
         connections,
         connection_policy,
     })
     .await;
-    (Node::start(a, driver).await, Node::start(b, driver).await)
+    (
+        Node::start(a, driver, buffers).await,
+        Node::start(b, driver, buffers).await,
+    )
 }
 
 async fn stop(a: Node, b: Node) {
@@ -77,7 +92,12 @@ pub async fn delivers_frames_of_all_sizes(
         MIB + 1,
         16 * MIB,
     ];
-    let (a, b) = start(driver, &factory, 1, ConnectionPolicy::Shared).await;
+    let buffers = Buffers {
+        receive: &[(16 * MIB, 9), (3 * MIB, 1)],
+        send: &[(64 * KIB, 8), (16 * MIB, 2)],
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 1, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, 16 * MIB as u32, sizes.len() as u32);
         node.open(B, TrafficClass::Bulk, 3 * MIB as u32, 1);
@@ -135,7 +155,13 @@ pub async fn delivers_messages_of_many_channels_exactly_once(
 ) {
     const CHANNELS: u32 = 20;
     const MESSAGES: u64 = 50;
-    let (a, b) = start(driver, &factory, 4, ConnectionPolicy::Shared).await;
+    let buffers = [(64 * KIB, 1000)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 4, policy, buffers).await;
     for channel in (1..=CHANNELS).map(ChannelId) {
         for node in [&a, &b] {
             node.open(
@@ -181,7 +207,13 @@ pub async fn delivers_control_frames_in_order(
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
     const FRAMES: u64 = 500;
-    let (a, b) = start(driver, &factory, 3, ConnectionPolicy::Shared).await;
+    let buffers = [(32 * KIB, 500)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 3, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, 32 * KIB as u32, FRAMES as u32);
     }
@@ -219,7 +251,13 @@ pub async fn control_frames_overtake_bulk_frames(
 ) {
     const SIZE: usize = MIB;
     const FRAMES: u64 = 64;
-    let (a, b) = start(driver, &factory, 1, ConnectionPolicy::Shared).await;
+    let buffers = [(MIB, 64)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 1, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, SIZE as u32, FRAMES as u32);
     }
@@ -272,7 +310,12 @@ pub async fn dedicated_connection_carries_no_bulk_frames(
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
     const FRAMES: u64 = 40;
-    let (a, b) = start(driver, &factory, 2, ConnectionPolicy::DedicatedControl).await;
+    let buffers = Buffers {
+        receive: &[(64 * KIB, 40), (16 * KIB, 40)],
+        send: &[(64 * KIB, 40), (100, 40)],
+    };
+    let policy = ConnectionPolicy::DedicatedControl;
+    let (a, b) = start(driver, &factory, 2, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, 64 * KIB as u32, FRAMES as u32);
         node.open(B, TrafficClass::Control, 16 * KIB as u32, FRAMES as u32);
@@ -310,7 +353,13 @@ pub async fn cut_counts_transmitted_frames(
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
     const FRAMES: u64 = 40;
-    let (a, b) = start(driver, &factory, 2, ConnectionPolicy::Shared).await;
+    let buffers = [(MIB, 82)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, buffers).await;
     for node in [&a, &b] {
         for channel in [A, B] {
             node.open(channel, TrafficClass::Bulk, MIB as u32, FRAMES as u32 + 1);
@@ -367,7 +416,13 @@ pub async fn reports_a_lost_peer(
     driver: &DefaultDriver,
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
-    let (a, b) = start(driver, &factory, 2, ConnectionPolicy::Shared).await;
+    let buffers = [(MIB, 8)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, buffers).await;
     a.open(A, TrafficClass::Bulk, MIB as u32, 8);
     b.shutdown(false).await;
     a.wait(|state| !state.failures.is_empty()).await;
@@ -387,7 +442,13 @@ pub async fn shutdown_completes_all_frames(
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
     const FRAMES: u64 = 64;
-    let (a, b) = start(driver, &factory, 2, ConnectionPolicy::Shared).await;
+    let buffers = [(MIB, 64)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, MIB as u32, FRAMES as u32);
     }
@@ -415,7 +476,13 @@ pub async fn flush_delivers_queued_frames(
     factory: impl AsyncFn(PairParams) -> BackendPair,
 ) {
     const FRAMES: u64 = 32;
-    let (a, b) = start(driver, &factory, 2, ConnectionPolicy::Shared).await;
+    let buffers = [(MIB, 32)];
+    let buffers = Buffers {
+        receive: &buffers,
+        send: &buffers,
+    };
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, buffers).await;
     for node in [&a, &b] {
         node.open(A, TrafficClass::Bulk, MIB as u32, FRAMES as u32);
         node.io.expect_close();
@@ -438,4 +505,198 @@ pub async fn flush_delivers_queued_frames(
         state.closed.sort();
         assert_eq!(state.closed, [0, 1]);
     });
+}
+
+const PLACEMENT_BUFFERS: Buffers<'_> = Buffers {
+    receive: &[(4096, 16)],
+    send: &[(4096, 16)],
+};
+
+fn pages(first: u64, count: u64) -> GuestRange {
+    GuestRange {
+        gpa: first * 4096,
+        len: count * 4096,
+    }
+}
+
+/// Guest memory is visible at the same address of the peer when the backend
+/// reports the placement. The peer gets no frame.
+///
+/// Does nothing if the backend does not support direct placement.
+pub async fn places_guest_memory(
+    driver: &DefaultDriver,
+    factory: impl AsyncFn(PairParams) -> BackendPair,
+) {
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, PLACEMENT_BUFFERS).await;
+    if a.description.direct_placement.is_none() {
+        return stop(a, b).await;
+    }
+    for node in [&a, &b] {
+        node.open_direct(A, 4096, 4);
+    }
+    let data = content(A, 1, GUEST_MEMORY_SIZE);
+    a.guest_memory.write_at(0, &data).unwrap();
+    const COUNT: u64 = 40;
+    for id in 1..=COUNT {
+        // More placements than the backend has permits. Some have two parts.
+        let page = (id - 1) * 8;
+        a.place(A, 0, id, &[pages(page, 3), pages(page + 4, 2)])
+            .await;
+    }
+    for id in 1..=COUNT {
+        let token = CompletionToken::Placement { channel: A, id };
+        a.wait(|state| state.placed.contains(&token)).await;
+        let page = (id as usize - 1) * 8;
+        let mut placed = vec![0; 8 * 4096];
+        b.guest_memory
+            .read_at(page as u64 * 4096, &mut placed)
+            .unwrap();
+        let mut expected = data[page * 4096..][..8 * 4096].to_vec();
+        for page in [3, 6, 7] {
+            expected[page * 4096..][..4096].fill(0);
+        }
+        assert!(placed == expected, "placement {id}");
+    }
+    b.state(|state| assert!(state.received.is_empty()));
+    a.state(|state| assert_eq!(state.completed.len(), COUNT as usize));
+    stop(a, b).await;
+}
+
+/// A frame arrives after its own guest memory. If the backend has an order, it
+/// also arrives after all earlier placements of its channel.
+///
+/// Does nothing if the backend does not support direct placement.
+pub async fn delivers_frames_after_their_placements(
+    driver: &DefaultDriver,
+    factory: impl AsyncFn(PairParams) -> BackendPair,
+) {
+    const ROUNDS: u64 = 16;
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 3, policy, PLACEMENT_BUFFERS).await;
+    let Some(ordering) = a.description.direct_placement else {
+        return stop(a, b).await;
+    };
+    for node in [&a, &b] {
+        node.open_direct(A, 4096, ROUNDS as u32);
+    }
+    a.guest_memory.fill_at(0, 1, GUEST_MEMORY_SIZE).unwrap();
+    // Large placements, so that the frames could overtake them.
+    for round in 0..ROUNDS {
+        a.place(A, 0, round + 1, &[pages(round * 64, 32)]).await;
+        a.place(A, round + 1, 0, &[pages(round * 64 + 32, 32)])
+            .await;
+    }
+    b.wait(|state| state.received.len() as u64 == ROUNDS).await;
+    a.wait(|state| state.placed.len() as u64 == 2 * ROUNDS)
+        .await;
+    b.state(|state| {
+        for frame in &state.received {
+            assert!(frame.payload.is_empty());
+            let round = frame.header.sequence.get() - 1;
+            let own = round * 64 + 32..round * 64 + 64;
+            let before = 0..round * 64 + 64;
+            let is_visible = |pages: std::ops::Range<u64>| {
+                let pages = pages.start as usize..pages.end as usize;
+                frame.pages[pages].iter().all(|&byte| byte == 1)
+            };
+            assert!(is_visible(own));
+            assert!(ordering == PlacementOrdering::Unordered || is_visible(before));
+        }
+    });
+    let expected = first_bytes(&a.guest_memory);
+    assert!(
+        first_bytes(&b.guest_memory)[..64 * ROUNDS as usize] == expected[..64 * ROUNDS as usize]
+    );
+    stop(a, b).await;
+}
+
+/// The backend gives out one permit for each free receive buffer of the peer,
+/// independently for each channel.
+///
+/// Does nothing if the transport counts the credits.
+pub async fn permits_match_the_receive_buffers(
+    driver: &DefaultDriver,
+    factory: impl AsyncFn(PairParams) -> BackendPair,
+) {
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 2, policy, PLACEMENT_BUFFERS).await;
+    if a.description.credit_owner == CreditOwner::Transport {
+        return stop(a, b).await;
+    }
+    for node in [&a, &b] {
+        node.open(A, TrafficClass::Bulk, 4096, 3);
+        node.open(B, TrafficClass::Bulk, 4096, 2);
+    }
+    let acquire = |channel| Box::pin(a.io.acquire_send_permit(channel));
+    let mut permits: Vec<_> = (0..3)
+        .map(|_| acquire(A).now_or_never().unwrap().unwrap())
+        .collect();
+    let mut waiting = acquire(A);
+    assert!(waiting.as_mut().now_or_never().is_none());
+    assert!(acquire(B).now_or_never().is_some());
+    // An unused permit returns. So does the place of a canceled wait.
+    permits.pop();
+    let permit = waiting.await.unwrap();
+    drop(permit);
+    let mut canceled = acquire(A);
+    let _granted = canceled.as_mut().now_or_never();
+    drop((canceled, _granted, permits));
+    // A used one returns when the peer has returned the buffer.
+    for sequence in 1..=30 {
+        let permit = acquire(A).await.unwrap();
+        drop(permit);
+        a.send(A, FrameClass::Bulk, sequence, &content(A, sequence, 100));
+        b.wait(|state| state.received.len() as u64 == sequence)
+            .await;
+    }
+    // None is lost, and none is added.
+    let mut permits = Vec::new();
+    for _ in 0..3 {
+        permits.push(acquire(A).await.unwrap());
+    }
+    assert!(acquire(A).now_or_never().is_none());
+    // The end of the backend ends the wait.
+    let waiting = acquire(A);
+    for node in [&a, &b] {
+        node.io.expect_close();
+    }
+    let stop = async { futures::join!(a.shutdown(false), b.shutdown(false)) };
+    let (result, _) = futures::join!(waiting, stop);
+    assert!(result.is_err());
+}
+
+/// Fixed buffer memory is limited, is used again, and stays valid after the
+/// backend is gone.
+///
+/// Does nothing if the backend allocates memory when it is needed.
+pub async fn fixed_buffer_memory_is_used_again(
+    driver: &DefaultDriver,
+    factory: impl AsyncFn(PairParams) -> BackendPair,
+) {
+    let policy = ConnectionPolicy::Shared;
+    let (a, b) = start(driver, &factory, 1, policy, PLACEMENT_BUFFERS).await;
+    if a.description.buffer_memory == BufferMemoryKind::Dynamic {
+        return stop(a, b).await;
+    }
+    let receive = |count| {
+        let class = BufferClass {
+            buffer_size: 4096,
+            count,
+            usage: BufferUsage::Receive,
+        };
+        BufferPool::allocate(a.io.memory(), class)
+    };
+    for _ in 0..3 {
+        let pool = receive(16).unwrap();
+        assert!(matches!(receive(1), Err(BackendError::ResourceExhausted)));
+        drop(pool);
+    }
+    let pool = allocate(&*a.io, 100, 1, BufferUsage::Send);
+    let mut lease = pool.try_acquire().unwrap();
+    lease.fill(7);
+    pool.disable_release_hook();
+    stop(a, b).await;
+    drop(pool);
+    assert!(lease.iter().all(|&byte| byte == 7));
 }

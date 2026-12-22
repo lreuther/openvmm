@@ -13,6 +13,7 @@ migration_transport_loopback.workspace = true
 migration_transport_protocol.workspace = true
 xtask_fuzz.workspace = true
 
+guestmem.workspace = true
 pal_async.workspace = true
 
 arbitrary = { workspace = true, features = ["derive"] }

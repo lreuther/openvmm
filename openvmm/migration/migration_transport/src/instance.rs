@@ -26,12 +26,16 @@ use crate::TransportError;
 use crate::backend::Backend;
 use crate::backend::BackendContext;
 use crate::backend::BackendDescription;
+use crate::backend::BufferMemoryKind;
 use crate::backend::IoLimits;
+use crate::buffer::BufferClass;
+use crate::buffer::BufferUsage;
 use crate::channel::abort;
 use crate::channel::generation;
 use crate::channel::table;
 use crate::codec;
 use crate::control::MAX_FRAMES_AHEAD;
+use crate::control::RESERVED_BUFFERS;
 use crate::core::Core;
 use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
@@ -39,6 +43,7 @@ use crate::stats::Rates;
 use crate::threads;
 use futures::FutureExt;
 use inspect::Inspect;
+use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
@@ -106,6 +111,25 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
     Ok(())
 }
 
+/// Returns the memory that a backend must allocate at setup.
+fn buffer_reservations(config: &InstanceConfig, backend: &BackendDescription) -> Vec<BufferClass> {
+    if backend.buffer_memory != BufferMemoryKind::FixedAtSetup {
+        return Vec::new();
+    }
+    let mut reservations = config.buffer_reservations.clone();
+    reservations.push(BufferClass {
+        buffer_size: MAX_CONTROL_PAYLOAD as u32,
+        count: config.limits.control_buffers + RESERVED_BUFFERS,
+        usage: BufferUsage::Control,
+    });
+    if let CompressionPolicy::Lz4 { block_size, .. } = config.compression {
+        let (output, staging) = codec::buffer_classes(config, block_size, backend.connections);
+        reservations.push(output);
+        reservations.extend((0..backend.connections).map(|_| staging));
+    }
+    reservations
+}
+
 impl TransportInstance {
     /// Starts a backend and negotiates with the peer.
     ///
@@ -134,6 +158,7 @@ impl TransportInstance {
         // Ends the instance if the caller drops this future.
         let instance = Self { core };
         let config = &instance.core.config;
+        let buffer_reservations = buffer_reservations(config, backend.description());
         let io = backend
             .start(BackendContext {
                 sink: Arc::new(Sink(Arc::downgrade(&instance.core))),
@@ -141,7 +166,7 @@ impl TransportInstance {
                 threading: config.threading.clone(),
                 thread_placement: config.thread_placement.clone(),
                 guest_memory: config.guest_memory.clone(),
-                buffer_reservations: config.buffer_reservations.clone(),
+                buffer_reservations,
                 limits: io_limits,
             })
             .await

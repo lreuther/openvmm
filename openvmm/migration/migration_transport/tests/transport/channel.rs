@@ -556,7 +556,7 @@ async fn cancelled_send_uses_no_sequence_number(driver: DefaultDriver) {
     let first = within(&driver, receiver.recv()).await.unwrap().unwrap();
     first.ack_now();
     let ticket = within(&driver, next).await.unwrap();
-    assert_eq!(ticket.sequence(), 2);
+    assert_eq!(ticket.sequence(), Some(2));
     let second = within(&driver, receiver.recv()).await.unwrap().unwrap();
     assert_eq!((second.sequence(), second.data()), (2, &b"2"[..]));
     second.ack();
@@ -830,8 +830,9 @@ async fn many_threads_share_a_channel(driver: DefaultDriver) {
                             .await
                             .unwrap();
                         // A thread that awaits its sends keeps their order.
-                        assert!(ticket.sequence() > last);
-                        last = ticket.sequence();
+                        let sequence = ticket.sequence().unwrap();
+                        assert!(sequence > last);
+                        last = sequence;
                         if i % 10 == 0 {
                             ticket.completed().await.unwrap();
                         }

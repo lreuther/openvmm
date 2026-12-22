@@ -94,6 +94,7 @@ fn frame(buffers: &[&[u8]], pieces: Vec<Piece>) -> OutboundFrame {
         permit: None,
         reservation: None,
         token: CompletionToken::Control,
+        backend_data: 0,
     }
 }
 

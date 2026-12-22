@@ -248,6 +248,9 @@ pub trait BackendIo: Inspect + Send + Sync {
     fn memory(&self) -> &dyn BufferMemory;
 
     /// Prepares for a channel. Frames of the channel can arrive from now on.
+    ///
+    /// If both nodes propose the same channel, the core binds the same buffers
+    /// twice, with different IDs. Only the channel of the last call is then used.
     fn bind_channel(&self, binding: ChannelBinding) -> Result<(), BackendError>;
 
     /// Reports the receive side of the peer. The core sends messages on the
@@ -438,6 +441,9 @@ pub struct OutboundFrame {
     pub reservation: Option<ControlReservation>,
     /// Identifies the frame in calls to the sink.
     pub token: CompletionToken,
+    /// Not used by the core. A backend can store a value here until it sends the
+    /// frame.
+    pub backend_data: u64,
 }
 
 impl OutboundFrame {
