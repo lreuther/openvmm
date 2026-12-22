@@ -28,6 +28,7 @@ use migration_transport_loopback::LoopbackConfig;
 use migration_transport_tcp::TcpBackendProvider;
 use migration_transport_tcp::establish::MigrationListener;
 use migration_transport_tcp::establish::connect_instance;
+use migration_transport_tcp::establish::raise_system_limits;
 use pal_async::DefaultPool;
 use pal_async::driver::SpawnDriver;
 use pal_async::task::Spawn;
@@ -35,6 +36,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Identifies the runs of the harness. There is one run at a time per listener.
@@ -75,6 +77,17 @@ pub struct TransportOptions {
     /// Only for Linux
     #[clap(long)]
     pub notsent_lowat: Option<ByteSize>,
+
+    /// The largest segmentation offload size of the network device, if it is
+    /// configured. Only for Linux
+    #[clap(long)]
+    pub gso_size: Option<ByteSize>,
+
+    /// Raise the limits of the system for socket buffers if they are too low.
+    /// Concurrent processes must use the same lock file. Only for Linux, and
+    /// needs root
+    #[clap(long, value_name = "LOCK_FILE")]
+    pub raise_system_limits: Option<PathBuf>,
 }
 
 impl Default for TransportOptions {
@@ -85,6 +98,8 @@ impl Default for TransportOptions {
             receive_buffer: None,
             send_buffer: None,
             notsent_lowat: None,
+            gso_size: None,
+            raise_system_limits: None,
         }
     }
 }
@@ -104,11 +119,15 @@ impl TransportOptions {
             (self.receive_buffer, &mut limits.receive_buffer),
             (self.send_buffer, &mut limits.send_buffer),
             (self.notsent_lowat, &mut limits.notsent_lowat),
+            (self.gso_size, &mut limits.gso_bytes),
         ] {
             if let Some(size) = option {
                 let size = u32::try_from(size.0).context("the socket limit is too large")?;
                 *limit = (size != 0).then_some(size);
             }
+        }
+        if let Some(lock_file) = &self.raise_system_limits {
+            raise_system_limits(&limits, lock_file)?;
         }
         Ok(limits)
     }

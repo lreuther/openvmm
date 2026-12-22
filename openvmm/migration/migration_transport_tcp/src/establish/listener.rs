@@ -612,7 +612,8 @@ mod tests {
                 assert_eq!(socket.send_buffer_size().unwrap(), 256 * 1024);
             }
             assert_eq!(connections.terms.receive_backlog, Some(128 * 1024));
-            assert_eq!(connections.terms.send_backlog, Some(256 * 1024));
+            let extra = if cfg!(target_os = "linux") { 512 } else { 0 };
+            assert_eq!(connections.terms.send_backlog, Some((256 + extra) * 1024));
         }
 
         let listener = MigrationListener::bind(
@@ -626,8 +627,10 @@ mod tests {
             listener.accept_instance(TOKEN, 1),
         )
         .unwrap();
-        assert_eq!(destination.terms.receive_backlog, None);
-        assert_eq!(destination.terms.send_backlog, None);
+        // Linux has a maximum for the automatic tuning.
+        let terms = destination.terms;
+        assert_eq!(terms.receive_backlog.is_some(), cfg!(target_os = "linux"));
+        assert_eq!(terms.send_backlog.is_some(), cfg!(target_os = "linux"));
     }
 
     #[cfg(target_os = "linux")]
@@ -643,6 +646,25 @@ mod tests {
             let socket = &connections.sockets[0];
             assert_eq!(socket.tcp_notsent_lowat().unwrap(), 128 * 1024);
             assert_eq!(connections.terms.send_backlog, Some((128 + 512) * 1024));
+        }
+    }
+
+    /// The size from the environment counts only if the device conforms to it.
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn segmentation_offload_size_is_verified(driver: DefaultDriver) {
+        let listener = listen(&driver, HANDSHAKE_TIMEOUT);
+        for (gso_bytes, expected) in [(500_000, 500_000), (1000, 512 * 1024)] {
+            let limits = TcpStreamLimits {
+                gso_bytes: Some(gso_bytes),
+                ..Default::default()
+            };
+            let (source, _destination) = futures::try_join!(
+                connect_instance(&driver, listener.local_addr(), TOKEN, 1, &limits),
+                listener.accept_instance(TOKEN, 1),
+            )
+            .unwrap();
+            assert_eq!(source.terms.send_backlog, Some(128 * 1024 + expected));
         }
     }
 }

@@ -71,7 +71,7 @@ impl Default for TcpStreamLimits {
 /// The most data that the kernel can hold per connection, as measured when the
 /// connections were established.
 ///
-/// `None` means that there is no configured maximum.
+/// `None` means that there is no maximum, or that it is unknown.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
 pub struct TcpStreamTerms {
     /// The maximum number of unsent bytes in the sending kernel.

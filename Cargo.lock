@@ -5177,6 +5177,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bitfield-struct 0.11.0",
+ "fs-err",
  "futures",
  "guestmem",
  "inspect",

@@ -12,11 +12,14 @@
 //! needs that, the management process must authenticate the sockets before it
 //! passes them on.
 
+mod gso;
 mod hello;
 mod listener;
 mod options;
+mod system;
 
 pub use listener::MigrationListener;
+pub use system::raise_system_limits;
 
 use futures::AsyncReadExt;
 use futures::AsyncWriteExt;
@@ -71,6 +74,18 @@ pub enum EstablishError {
     /// The number of connections is zero.
     #[error("an instance needs at least one connection")]
     NoConnections,
+    /// The system does not permit socket buffers of the requested size, and the
+    /// limit cannot be raised.
+    #[error("system setting net/{setting} must be at least {required}")]
+    SystemLimit {
+        /// The path of the setting below `/proc/sys/net`.
+        setting: &'static str,
+        /// The value that the buffers need.
+        required: u64,
+        /// Why the setting could not be read or changed.
+        #[source]
+        error: io::Error,
+    },
     /// Another call already waits for connections with the token.
     #[error("connection token is in use")]
     TokenInUse,
@@ -117,8 +132,14 @@ fn connection_set(
     limits: &TcpStreamLimits,
 ) -> Result<TcpConnectionSet, EstablishError> {
     // All connections have the same options. The control frames use the first.
-    let terms: TcpStreamTerms = options::effective_terms(&sockets[0], limits)
-        .map_err(io_error("query the buffer limits"))?;
+    let terms: TcpStreamTerms =
+        options::effective_terms(&sockets[0], limits, &system::SystemSettings)
+            .map_err(io_error("query the buffer limits"))?;
+    if let Some((requested, actual)) = limits.receive_buffer.zip(terms.receive_backlog)
+        && actual < u64::from(requested)
+    {
+        tracing::warn!(requested, actual, "the system limits the receive buffers");
+    }
     tracing::info!(
         ?role,
         connections = sockets.len(),
