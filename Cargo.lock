@@ -5180,6 +5180,7 @@ dependencies = [
  "futures",
  "guestmem",
  "inspect",
+ "libc",
  "mesh",
  "migration_transport",
  "migration_transport_conformance",
@@ -5195,6 +5196,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "unix_socket",
+ "windows-sys 0.61.0",
  "zerocopy",
 ]
 

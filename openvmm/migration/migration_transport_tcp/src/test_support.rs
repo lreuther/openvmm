@@ -3,13 +3,16 @@
 
 //! Streams and content for unit tests.
 
+use crate::raw_send::SendSlice;
+use crate::writer::Stream;
 use futures::AsyncRead;
-use futures::AsyncWrite;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::FrameType;
 use std::io;
-use std::io::IoSlice;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use zerocopy::FromZeros;
@@ -37,6 +40,9 @@ pub struct Script {
     /// The largest number of bytes that a call offered.
     pub largest_call: usize,
     pub blocked: bool,
+    /// The number of locked pages, and its value during each send.
+    pub locked: Option<Arc<AtomicUsize>>,
+    pub lock_history: Vec<usize>,
     sizes: Vec<usize>,
     position: usize,
     waited: bool,
@@ -49,14 +55,15 @@ impl Script {
             calls: 0,
             largest_call: 0,
             blocked: false,
+            locked: None,
+            lock_history: Vec::new(),
             sizes: sizes.to_vec(),
             position: 0,
             waited: false,
         }
     }
 
-    fn poll_call(&mut self, cx: &mut Context<'_>, len: usize) -> Poll<usize> {
-        self.largest_call = self.largest_call.max(len);
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         if self.blocked {
             return Poll::Pending;
         }
@@ -65,9 +72,15 @@ impl Script {
             return Poll::Pending;
         }
         self.waited = false;
+        Poll::Ready(())
+    }
+
+    /// Returns the number of bytes that the next call transfers.
+    fn next_size(&mut self, len: usize) -> usize {
+        self.largest_call = self.largest_call.max(len);
         let size = self.sizes[self.calls as usize % self.sizes.len()];
         self.calls += 1;
-        Poll::Ready(size.min(len))
+        size.min(len)
     }
 }
 
@@ -79,43 +92,42 @@ impl AsyncRead for Script {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         let rest = this.data.len() - this.position;
-        let n = std::task::ready!(this.poll_call(cx, buf.len())).min(rest);
+        std::task::ready!(this.poll_ready(cx));
+        let n = this.next_size(buf.len()).min(rest);
         buf[..n].copy_from_slice(&this.data[this.position..][..n]);
         this.position += n;
         Poll::Ready(Ok(n))
     }
 }
 
-impl AsyncWrite for Script {
-    fn poll_write(
-        self: Pin<&mut Self>,
+impl Stream for Script {
+    fn poll_send_with<R>(
+        &mut self,
         cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_write_vectored(cx, &[IoSlice::new(buf)])
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        slices: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let len = slices.iter().map(|slice| slice.len()).sum();
-        let n = std::task::ready!(this.poll_call(cx, len));
-        let end = this.data.len() + n;
-        for slice in slices {
-            let rest = end - this.data.len();
-            this.data.extend_from_slice(&slice[..slice.len().min(rest)]);
+        mut f: impl FnMut(&mut Self) -> io::Result<R>,
+    ) -> Poll<io::Result<R>> {
+        if self.poll_ready(cx).is_pending() {
+            return Poll::Pending;
         }
-        Poll::Ready(Ok(n))
+        Poll::Ready(f(self))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn send(&mut self, slices: &[SendSlice<'_>]) -> io::Result<usize> {
+        let locked = self
+            .locked
+            .iter()
+            .map(|locked| locked.load(Ordering::Relaxed));
+        self.lock_history.extend(locked);
+        let mut content = slices
+            .iter()
+            .flat_map(|slice| slice.to_vec())
+            .collect::<Vec<_>>();
+        content.truncate(self.next_size(content.len()));
+        self.data.extend_from_slice(&content);
+        Ok(content.len())
     }
 
-    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn close(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }

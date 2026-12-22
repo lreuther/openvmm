@@ -29,6 +29,12 @@ thiserror.workspace = true
 tracing.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 migration_transport_conformance.workspace = true
 

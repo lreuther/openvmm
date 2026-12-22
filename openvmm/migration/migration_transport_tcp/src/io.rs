@@ -142,7 +142,7 @@ impl Shared {
             }
             unit.complete();
         }
-        if let Err(error) = writer.close().await {
+        if let Err(error) = writer.close() {
             self.fail(error);
         }
     }
