@@ -18,6 +18,7 @@ mod topology;
 mod usage;
 mod workload;
 
+pub use measure::CompressionReport;
 pub use measure::ConnectionReport;
 pub use measure::Distribution;
 pub use measure::NodeReport;

@@ -87,6 +87,32 @@ async fn scattered_memory_over_several_channels_and_connections(driver: DefaultD
     }
 }
 
+#[async_test]
+async fn compressed_memory(driver: DefaultDriver) {
+    let transport = TransportOptions {
+        compress: true,
+        ..connections(2)
+    };
+    let driver = Arc::new(driver);
+    for range_size in [None, Some(ByteSize(4096))] {
+        let workload = WorkloadOptions {
+            range_size,
+            ..memory(32 * MIB)
+        };
+        let report = run_loopback(driver.clone(), BackendKind::Tcp, &transport, &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        check(&report);
+        let compression = report.source.transport.compression.unwrap();
+        assert!(compression.content_bytes >= report.source.data_bytes);
+        assert!(compression.encoded_bytes < compression.content_bytes);
+        let connections = &report.source.transport.connections;
+        let sent: u64 = connections.iter().map(|c| c.bytes_sent).sum();
+        assert!(sent < report.source.data_bytes);
+    }
+}
+
 /// Control frames and requests are measured under load.
 #[async_test]
 async fn latency_under_load(driver: DefaultDriver) {

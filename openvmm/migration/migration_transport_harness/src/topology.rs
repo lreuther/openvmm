@@ -13,6 +13,8 @@ use guestmem::GuestMemory;
 use mesh::MeshPayload;
 use mesh_process::Mesh;
 use mesh_process::ProcessConfig;
+use migration_transport::BlockSize;
+use migration_transport::CompressionPolicy;
 use migration_transport::ConnectionPolicy;
 use migration_transport::InstanceConfig;
 use migration_transport::LatencyProbes;
@@ -101,6 +103,27 @@ pub struct TransportOptions {
     #[clap(long, value_delimiter = ',')]
     pub processors: Vec<u32>,
 
+    /// Compress guest memory. Equal on both nodes
+    #[clap(long)]
+    pub compress: bool,
+
+    /// The size of the blocks that are compressed independently. Equal on both
+    /// nodes
+    #[clap(long, default_value_t = BLOCK_SIZE)]
+    pub block_size: ByteSize,
+
+    /// The number of threads for compression and decompression
+    #[clap(long, default_value_t = CODEC_THREADS)]
+    pub codec_threads: usize,
+
+    /// The size of the memory for compressed blocks
+    #[clap(long)]
+    pub codec_pool: Option<ByteSize>,
+
+    /// The processors for the threads for compression and decompression
+    #[clap(long, value_delimiter = ',')]
+    pub codec_processors: Vec<u32>,
+
     /// The largest number of bytes that can be ahead of a control frame. The
     /// run fails if the other options do not guarantee this
     #[clap(long)]
@@ -124,6 +147,10 @@ pub struct TransportOptions {
 
 const PROBE_INTERVAL_MS: u64 = 10;
 
+const BLOCK_SIZE: ByteSize = ByteSize(BlockSize::DEFAULT.get() as u64);
+
+const CODEC_THREADS: usize = 2;
+
 impl Default for TransportOptions {
     fn default() -> Self {
         Self {
@@ -135,6 +162,11 @@ impl Default for TransportOptions {
             gso_size: None,
             raise_system_limits: None,
             processors: Vec::new(),
+            compress: false,
+            block_size: BLOCK_SIZE,
+            codec_threads: CODEC_THREADS,
+            codec_pool: None,
+            codec_processors: Vec::new(),
             control_delay_limit: None,
             probe_interval_ms: PROBE_INTERVAL_MS,
             service_rate_mbps: None,
@@ -220,6 +252,18 @@ impl TransportOptions {
         config.limits.control_delay_limit = self.control_delay_limit.map(|limit| limit.0);
         config.thread_placement.connections = self.processors.iter().map(|&p| vec![p]).collect();
         config.latency_probes = self.latency_probes();
+        config.codec_threads = self.codec_threads;
+        config.thread_placement.codec = self.codec_processors.clone();
+        if let Some(size) = self.codec_pool {
+            config.limits.codec_pool_bytes = size.0.try_into()?;
+        }
+        if self.compress {
+            let block_size = u32::try_from(self.block_size.0)?;
+            config.compression = CompressionPolicy::Lz4 {
+                block_size: BlockSize::new(block_size).context("invalid block size")?,
+                required: true,
+            };
+        }
         TransportInstance::establish(backend, config)
             .await
             .context("failed to establish the transport")

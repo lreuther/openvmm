@@ -57,6 +57,23 @@ pub struct TransportReport {
     /// The number of round trips that exceeded the bounds, given the configured
     /// service of the network.
     pub control_delay_exceeded: u64,
+    /// The compression of the messages that the node sent.
+    pub compression: Option<CompressionReport>,
+}
+
+/// The effect of the compression.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CompressionReport {
+    /// The size of the messages, in bytes.
+    pub content_bytes: u64,
+    /// The size of the encoded blocks, in bytes.
+    pub encoded_bytes: u64,
+    /// The number of compressed blocks.
+    pub lz4_blocks: u64,
+    /// The number of blocks that did not shrink enough.
+    pub raw_blocks: u64,
+    /// The number of blocks that contained only zeros.
+    pub zero_blocks: u64,
 }
 
 /// The use of a connection.
@@ -188,6 +205,13 @@ impl Measurement {
                 connections: connections.collect(),
                 control_round_trips: (&stats.control_round_trips).into(),
                 control_delay_exceeded: stats.control_delay_exceeded,
+                compression: stats.compression.map(|stats| CompressionReport {
+                    content_bytes: stats.content_bytes,
+                    encoded_bytes: stats.encoded_bytes,
+                    lz4_blocks: stats.lz4_blocks,
+                    raw_blocks: stats.raw_blocks,
+                    zero_blocks: stats.zero_blocks,
+                }),
                 ..self.report
             },
         }

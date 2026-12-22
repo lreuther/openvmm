@@ -80,6 +80,14 @@ impl Display for RunReport {
                  {inbound} bytes to the source"
             )?;
         }
+        if let Some(compression) = &transport.compression {
+            let ratio = compression.content_bytes as f64 / compression.encoded_bytes.max(1) as f64;
+            writeln!(
+                f,
+                "compression ratio {ratio:.2}: {} compressed blocks, {} uncompressed, {} zero",
+                compression.lz4_blocks, compression.raw_blocks, compression.zero_blocks,
+            )?;
+        }
         if transport.connections.len() > 1 {
             let sent = transport.connections.iter().map(|c| c.bytes_sent);
             let total = sent.clone().sum::<u64>() as f64;

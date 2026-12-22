@@ -116,7 +116,7 @@ enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
     Ready,
-    Report(NodeReport),
+    Report(Box<NodeReport>),
     Error(String),
 }
 
@@ -205,7 +205,7 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     instance.shutdown().await?;
     Ok(Outcome {
         source: report,
-        destination,
+        destination: *destination,
         latency,
     })
 }
@@ -238,7 +238,7 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
     };
     let result = destination.verify(checksum);
     let response = match &result {
-        Ok(()) => Response::Report(report.clone()),
+        Ok(()) => Response::Report(Box::new(report.clone())),
         Err(error) => Response::Error(format!("{error:#}")),
     };
     respond(message, &response).await?;
