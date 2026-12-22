@@ -107,6 +107,8 @@ struct State {
     phase: Phase,
     /// The protocol version, after the `HELLO` of the peer arrived.
     version: Option<u32>,
+    /// The trace context of the peer.
+    peer_trace_context: Option<Vec<u8>>,
     setup_error: Option<SetupError>,
     error: Option<Arc<FatalError>>,
     /// No channels are opened any more. `GOODBYE` follows the last channel.
@@ -181,6 +183,7 @@ impl Core {
             state: Mutex::new(State {
                 phase: Phase::Negotiating,
                 version: None,
+                peer_trace_context: None,
                 setup_error: None,
                 error: None,
                 closing: false,
@@ -375,7 +378,11 @@ impl Core {
         .await
     }
 
-    fn handle_control(self: &Arc<Self>, message: ControlMessage<'_>) -> Result<(), ProtocolError> {
+    fn handle_control(
+        self: &Arc<Self>,
+        message: ControlMessage<'_>,
+        extensions: &Extensions<'_>,
+    ) -> Result<(), ProtocolError> {
         let frame_type = message.frame_type();
         let unexpected = Err(ProtocolError::UnexpectedFrame(frame_type));
         let (phase, version) = {
@@ -395,6 +402,7 @@ impl Core {
                 role,
                 instance_id,
             } if phase == Phase::Negotiating && version.is_none() => {
+                self.state.lock().peer_trace_context = negotiation::trace_context(extensions);
                 self.handle_hello(PeerHello {
                     versions: (min_version, max_version),
                     role,
@@ -498,7 +506,8 @@ impl Core {
     }
 
     fn handle_capabilities(&self, version: u32, peer: &Capabilities<'_>) {
-        match negotiation::negotiate(version, &self.offer, peer) {
+        let trace_context = self.state.lock().peer_trace_context.take();
+        match negotiation::negotiate(version, trace_context, &self.offer, peer) {
             Ok(config) => {
                 // Later frames can depend on the result, so it is ready before
                 // the reader continues.
@@ -573,7 +582,9 @@ impl Core {
 
     fn inbound(self: &Arc<Self>, frame: InboundFrame) -> Result<(), ProtocolError> {
         let InboundFrame {
-            header, payload, ..
+            header,
+            extensions,
+            payload,
         } = frame;
         match header.frame_type.kind() {
             Some(FrameKind::Message | FrameKind::Terminal) => {
@@ -600,8 +611,10 @@ impl Core {
                     return Err(ProtocolError::UnexpectedFrame(header.frame_type));
                 };
                 let payload = &buffer[..header.payload_len.get() as usize];
+                let message = ControlMessage::parse(header.frame_type, payload)?;
+                let extensions = Extensions::parse(extensions.as_bytes())?;
                 let _entered = self.span.enter();
-                self.handle_control(ControlMessage::parse(header.frame_type, payload)?)
+                self.handle_control(message, &extensions)
             }
         }
     }
@@ -732,15 +745,21 @@ async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc
             continue;
         }
         sequence += 1;
+        let extensions = if entry.frame_type == FrameType::HELLO {
+            negotiation::hello_extensions(&core.config)
+        } else {
+            ExtensionBytes::new()
+        };
         io.submit(OutboundFrame {
             header: FrameHeader {
                 frame_type: entry.frame_type,
+                ext_words: extensions.words(),
                 payload_len: (len as u32).into(),
                 content_len: (len as u32).into(),
                 sequence: sequence.into(),
                 ..FrameHeader::new_zeroed()
             },
-            extensions: ExtensionBytes::new(),
+            extensions,
             buffers: [buffer].into_iter().collect(),
             pieces: [Piece::Buffer {
                 buffer: 0,

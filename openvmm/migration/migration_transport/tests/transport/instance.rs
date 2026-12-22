@@ -8,6 +8,7 @@ use futures::FutureExt;
 use migration_transport::BlockSize;
 use migration_transport::CompressionPolicy;
 use migration_transport::FatalError;
+use migration_transport::MAX_TRACE_CONTEXT_LEN;
 use migration_transport::Protection;
 use migration_transport::ProtectionPolicy;
 use migration_transport::ProtocolError;
@@ -19,8 +20,14 @@ use migration_transport::TransportInstance;
 use migration_transport_loopback::LoopbackBackend;
 use migration_transport_loopback::LoopbackConfig;
 use migration_transport_loopback::Mutation;
+use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
+use migration_transport_protocol::capability::Capability;
 use migration_transport_protocol::capability::CapabilityId;
+use migration_transport_protocol::capability::OfferedCapability;
 use migration_transport_protocol::control::ControlMessage;
+use migration_transport_protocol::extension::Extension;
+use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::extension::ExtensionType;
 use migration_transport_protocol::header::FrameType;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
@@ -149,6 +156,7 @@ async fn rejects_invalid_configurations(driver: DefaultDriver) {
     };
     check(|config| config.instance_id.clear()).await;
     check(|config| config.instance_id = "x".repeat(129)).await;
+    check(|config| config.trace_context = Some(vec![0; MAX_TRACE_CONTEXT_LEN + 1])).await;
     check(|config| config.limits.max_connections = 1).await;
     check(|config| config.limits.control_buffers = 0).await;
 }
@@ -194,6 +202,67 @@ async fn negotiates_with_a_newer_peer(driver: DefaultDriver) {
         result.err(),
         Some(SetupError::CapabilityMissing(CapabilityId::CONNECTIONS))
     ));
+}
+
+#[async_test]
+async fn trace_contexts_are_exchanged(driver: DefaultDriver) {
+    let w3c = b"00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_vec();
+    let longest = vec![0xa5; MAX_TRACE_CONTEXT_LEN];
+    for (a, b) in [(Some(w3c.clone()), None), (Some(longest), Some(vec![]))] {
+        let mut source = config(&driver, Role::Source);
+        source.trace_context = a.clone();
+        let mut destination = config(&driver, Role::Destination);
+        destination.trace_context = b.clone();
+        let pair = LoopbackBackend::pair(&LoopbackConfig::default());
+        let nodes = within(&driver, try_establish(pair, source, destination)).await;
+        let nodes = (nodes.0.unwrap(), nodes.1.unwrap());
+        assert_eq!(nodes.0.negotiated().peer_trace_context, b);
+        assert_eq!(nodes.1.negotiated().peer_trace_context, a);
+        shut_down(&driver, nodes).await;
+    }
+
+    // The node uses the extension only if both nodes offer the capability.
+    for is_offered in [false, true] {
+        let mut offered = capabilities(1);
+        if is_offered {
+            offered.push(OfferedCapability {
+                capability: Capability::TraceContext,
+                required: false,
+            });
+            offered.sort_by_key(|offered| offered.capability.id().0);
+        }
+        let mut extensions = ExtensionBytes::new();
+        for (extension_type, data) in [
+            (ExtensionType(0x7fff), &b"unknown"[..]),
+            (ExtensionType::TRACE_CONTEXT, &w3c),
+        ] {
+            extensions
+                .push(Extension {
+                    extension_type,
+                    data,
+                })
+                .unwrap();
+        }
+        let hello = ControlMessage::Hello {
+            min_version: 1,
+            max_version: 1,
+            role: migration_transport_protocol::Role::Destination,
+            instance_id: INSTANCE_ID,
+        };
+        let mut payload = [0; MAX_CONTROL_PAYLOAD];
+        let len = hello.encode(&mut payload).unwrap();
+        let (backend, raw) = LoopbackBackend::with_raw_peer(&LoopbackConfig::default());
+        let peer = Peer::new(raw);
+        peer.send_extended(FrameType::HELLO, &extensions, &payload[..len]);
+        peer.send_capabilities(&offered);
+        let establish =
+            TransportInstance::establish(Box::new(backend), config(&driver, Role::Source));
+        let instance = within(&driver, establish).await.unwrap();
+        assert_eq!(
+            instance.negotiated().peer_trace_context,
+            is_offered.then(|| w3c.clone())
+        );
+    }
 }
 
 #[async_test]

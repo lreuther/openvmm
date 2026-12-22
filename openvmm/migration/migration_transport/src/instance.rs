@@ -17,6 +17,7 @@ use crate::FailureDetection;
 use crate::FatalError;
 use crate::InstanceConfig;
 use crate::InstanceStats;
+use crate::MAX_TRACE_CONTEXT_LEN;
 use crate::NegotiatedConfig;
 use crate::ProtectionPolicy;
 use crate::SetupError;
@@ -86,6 +87,13 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
                     .latency_probes
                     .is_none_or(|probes| !probes.interval.is_zero()),
             "intervals must not be zero",
+        ),
+        (
+            config
+                .trace_context
+                .as_ref()
+                .is_none_or(|context| context.len() <= MAX_TRACE_CONTEXT_LEN),
+            "the trace context is too long",
         ),
         (
             config.codec_threads != 0 || config.compression == CompressionPolicy::Off,

@@ -16,6 +16,7 @@ use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::ChannelProtection;
 use migration_transport_protocol::control::GuestMemoryMode;
 use migration_transport_protocol::control::TrafficClass;
+use migration_transport_protocol::extension::MAX_EXTENSION_DATA;
 use pal_async::driver::SpawnDriver;
 use std::fmt;
 use std::fmt::Debug;
@@ -150,6 +151,9 @@ pub enum CompressionOverride {
     On,
 }
 
+/// The maximum length of a trace context, in bytes.
+pub const MAX_TRACE_CONTEXT_LEN: usize = MAX_EXTENSION_DATA;
+
 /// The configuration of an instance.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -182,6 +186,13 @@ pub struct InstanceConfig {
     /// How to measure the round trips of control frames under load. `None`
     /// disables the measurement.
     pub latency_probes: Option<LatencyProbes>,
+    /// A trace context for the peer, e.g. the value of the W3C header
+    /// `traceparent`. It has at most [`MAX_TRACE_CONTEXT_LEN`] bytes.
+    ///
+    /// The transport does not interpret it. The user of the peer gets it from
+    /// [`NegotiatedConfig::peer_trace_context`](crate::NegotiatedConfig), and can
+    /// then relate the traces of both nodes to each other.
+    pub trace_context: Option<Vec<u8>>,
     /// Limits of the instance.
     pub limits: InstanceLimits,
     /// Timeouts of the instance.
@@ -202,6 +213,7 @@ impl InstanceConfig {
             thread_placement: ThreadPlacement::default(),
             buffer_reservations: Vec::new(),
             latency_probes: None,
+            trace_context: None,
             limits: InstanceLimits::default(),
             timeouts: InstanceTimeouts::default(),
         }

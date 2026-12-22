@@ -178,17 +178,28 @@ impl Peer {
 
     /// Sends a control frame with the next sequence number.
     pub fn send_payload(&self, frame_type: FrameType, payload: &[u8]) {
+        self.send_extended(frame_type, &ExtensionBytes::new(), payload);
+    }
+
+    /// Like [`Self::send_payload`], with extensions.
+    pub fn send_extended(
+        &self,
+        frame_type: FrameType,
+        extensions: &ExtensionBytes,
+        payload: &[u8],
+    ) {
         let sequence = self.sequence.get() + 1;
         self.sequence.set(sequence);
         let len = payload.len() as u32;
         let header = FrameHeader {
             frame_type,
+            ext_words: extensions.words(),
             payload_len: len.into(),
             content_len: len.into(),
             sequence: sequence.into(),
             ..FrameHeader::new_zeroed()
         };
-        self.raw.send(0, &header, &ExtensionBytes::new(), payload);
+        self.raw.send(0, &header, extensions, payload);
     }
 
     pub fn send(&self, message: &ControlMessage<'_>) {
