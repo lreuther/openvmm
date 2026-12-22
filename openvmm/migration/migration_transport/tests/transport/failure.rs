@@ -71,9 +71,9 @@ async fn failure(driver: &DefaultDriver, instance: &TransportInstance) -> Arc<Fa
 #[async_test]
 async fn silent_peer_fails_the_instance(driver: DefaultDriver) {
     let config = fast_config(&driver, Role::Source);
+    let start = Instant::now();
     let (instance, peer) = establish_with_peer(&driver, config, &capabilities(1)).await;
     let instance = instance.unwrap();
-    let start = Instant::now();
     // The instance asks before it gives up.
     within(&driver, peer.receive_type(FrameType::PING)).await;
     assert!(instance.signals().recv().now_or_never().is_none());

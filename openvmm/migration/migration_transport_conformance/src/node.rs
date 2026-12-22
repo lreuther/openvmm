@@ -45,6 +45,7 @@ use pal_async::DefaultPool;
 use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -99,6 +100,8 @@ impl Buffers<'_> {
 #[derive(Default)]
 pub struct SinkState {
     pools: HashMap<ChannelId, BufferPool>,
+    /// The channels whose payloads the node does not want.
+    pub discarded: HashSet<ChannelId>,
     /// The channels with direct placement, and the guest memory of the node.
     direct: HashMap<ChannelId, GuestMemory>,
     /// Bytes received on connection 0, including headers.
@@ -140,18 +143,25 @@ impl BackendSink for Sink {
         _extensions: &ExtensionBytes,
     ) -> Result<InboundTarget, ProtocolError> {
         let channel = ChannelId(header.channel_id.get());
+        let state = self.0.lock();
+        if state.discarded.contains(&channel) {
+            return Ok(InboundTarget::Discard);
+        }
         // The tests never exceed the pools, like a core with receive windows.
-        let pool = self.0.lock().pools[&channel].clone();
+        let pool = state.pools[&channel].clone();
+        drop(state);
         Ok(InboundTarget::Buffer(
             pool.try_acquire().expect("receive buffer is free"),
         ))
     }
 
     fn inbound(&self, connection: u32, frame: InboundFrame) -> Result<(), ProtocolError> {
-        let InboundPayload::Buffer(buffer) = &frame.payload else {
-            panic!("frame has no payload")
-        };
         let len = frame.header.payload_len.get() as usize;
+        let payload = match &frame.payload {
+            InboundPayload::Buffer(buffer) => buffer[..len].to_vec(),
+            InboundPayload::Discarded => Vec::new(),
+            _ => panic!("frame has an unexpected payload"),
+        };
         self.update(|state| {
             if connection == 0 {
                 state.connection_0_bytes +=
@@ -162,7 +172,7 @@ impl BackendSink for Sink {
             state.received.push(Received {
                 connection,
                 header: frame.header,
-                payload: buffer[..len].to_vec(),
+                payload,
                 pages,
             });
         });

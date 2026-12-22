@@ -148,6 +148,48 @@ pub async fn delivers_frames_of_all_sizes(
     stop(a, b).await;
 }
 
+/// A payload that the sink does not want does not affect the frames after it.
+pub async fn skips_discarded_payloads(
+    driver: &DefaultDriver,
+    factory: impl AsyncFn(PairParams) -> BackendPair,
+) {
+    let sizes = [0, 1, 4096, 64 * KIB - 64, 3, MIB + 1, 7];
+    let buffers = Buffers {
+        receive: &[(2 * MIB, 2 * sizes.len() as u32)],
+        send: &[(2 * MIB, 2 * sizes.len() as u32)],
+    };
+    let (a, b) = start(driver, &factory, 1, ConnectionPolicy::Shared, buffers).await;
+    for node in [&a, &b] {
+        for channel in [A, B] {
+            node.open(
+                channel,
+                TrafficClass::Bulk,
+                2 * MIB as u32,
+                sizes.len() as u32,
+            );
+        }
+    }
+    b.state(|state| state.discarded.insert(B));
+    for (sequence, size) in (1..).zip(sizes) {
+        a.send(B, FrameClass::Bulk, sequence, &content(B, sequence, size));
+        a.send(A, FrameClass::Bulk, sequence, &content(A, sequence, 1000));
+    }
+    b.wait(|state| state.received.len() == 2 * sizes.len())
+        .await;
+    b.state(|state| {
+        for frame in &state.received {
+            let sequence = frame.header.sequence.get();
+            if frame.header.channel_id.get() == A.0 {
+                assert!(frame.payload == content(A, sequence, 1000), "wrong content");
+            } else {
+                let len = frame.header.payload_len.get() as usize;
+                assert_eq!(len, sizes[sequence as usize - 1]);
+            }
+        }
+    });
+    stop(a, b).await;
+}
+
 /// Each message of many channels arrives exactly once, over all connections.
 pub async fn delivers_messages_of_many_channels_exactly_once(
     driver: &DefaultDriver,

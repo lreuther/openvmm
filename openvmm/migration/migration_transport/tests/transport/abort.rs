@@ -25,6 +25,8 @@ use migration_transport_protocol::control::ChannelAgreement;
 use migration_transport_protocol::control::ChannelProtection;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::GuestMemoryMode;
+use migration_transport_protocol::control::MAX_ABORT_CUT_ENTRIES;
+use migration_transport_protocol::control::MAX_ACK_ENTRIES;
 use migration_transport_protocol::control::ReceiveParameters;
 use migration_transport_protocol::control::TrafficClass;
 use migration_transport_protocol::extension::ExtensionBytes;
@@ -37,6 +39,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use test_with_tracing::test;
 use zerocopy::FromZeros;
 
@@ -542,4 +545,63 @@ async fn report_follows_one_abort(driver: DefaultDriver) {
             FatalError::Protocol(ProtocolError::UnexpectedFrame(actual)) if *actual == frame_type
         ));
     }
+}
+
+/// The acknowledgements of all channels, and the report of an abort, do not fit
+/// into one frame.
+#[async_test]
+async fn reports_of_many_channels_need_several_frames(driver: DefaultDriver) {
+    const COUNT: usize = MAX_ACK_ENTRIES + 10;
+    const { assert!(COUNT > MAX_ABORT_CUT_ENTRIES) };
+    let configs = [Role::Source, Role::Destination].map(|role| {
+        let mut config = config(&driver, role);
+        config.limits.max_channels = COUNT as u32;
+        config
+    });
+    let [a, b] = configs;
+    let pair = LoopbackBackend::pair(&LoopbackConfig::default());
+    let (a, b) = within(&driver, try_establish(pair, a, b)).await;
+    let nodes = (a.unwrap(), b.unwrap());
+    let options = SendOptions::default();
+    let (mut senders, mut receivers, mut unused) = (Vec::new(), Vec::new(), Vec::new());
+    for index in 0..COUNT {
+        let mut config = window(4, 16);
+        // Only this test decides when the acknowledgements are sent.
+        config.receive.ack.max_pending = Some(4);
+        config.receive.ack.max_delay = Duration::from_millis(1);
+        let key = format!("{index}");
+        let (a, b) = within(&driver, open(&nodes, &key, config, config)).await;
+        let ((sender, x), (y, receiver)) = (a.split(), b.split());
+        senders.push(sender);
+        receivers.push(receiver);
+        unused.push((x, y));
+    }
+    let mut messages = Vec::new();
+    for (sender, receiver) in senders.iter().zip(&mut receivers) {
+        let _ticket = within(&driver, sender.send(Message::new(), &options))
+            .await
+            .unwrap();
+        messages.push(within(&driver, receiver.recv()).await.unwrap().unwrap());
+    }
+    messages.into_iter().for_each(|message| message.ack());
+    for sender in &senders {
+        within(&driver, sender.flush()).await.unwrap();
+    }
+
+    let mut tickets = Vec::new();
+    for sender in &senders {
+        let send = sender.send(Message::new(), &options);
+        tickets.push(within(&driver, send).await.unwrap());
+    }
+    nodes.0.abort(reason(1));
+    for ticket in tickets {
+        assert!(is_aborted(
+            &within(&driver, ticket.completed()).await,
+            1,
+            false
+        ));
+    }
+    // The channels end only after both reports are complete.
+    drop((senders, receivers, unused));
+    shut_down(&driver, nodes).await;
 }

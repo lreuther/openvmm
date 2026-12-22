@@ -23,9 +23,11 @@ use migration_transport_protocol::control::AckEntry;
 use migration_transport_protocol::control::ChannelAgreement;
 use migration_transport_protocol::control::ChannelProtection;
 use migration_transport_protocol::control::CloseMode;
+use migration_transport_protocol::control::ControlError;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::GuestMemoryMode;
 use migration_transport_protocol::control::ReceiveParameters;
+use migration_transport_protocol::control::ReceiveProgress;
 use migration_transport_protocol::control::RejectReason;
 use migration_transport_protocol::control::TrafficClass;
 use migration_transport_protocol::extension::ExtensionBytes;
@@ -314,6 +316,39 @@ async fn acknowledgements(driver: DefaultDriver) {
         violation(ChannelViolation::InvalidAck(1)),
     )
     .await;
+}
+
+/// The peer must report on each connection.
+#[async_test]
+async fn probe_answers(driver: DefaultDriver) {
+    for count in [0, 2] {
+        let received = vec![
+            ReceiveProgress {
+                frames: 9.into(),
+                activity: 9.into(),
+            };
+            count
+        ];
+        check(
+            &driver,
+            async |_, peer, _| {
+                peer.send(&ControlMessage::Pong {
+                    nonce: 1,
+                    received: &received,
+                });
+            },
+            |error| {
+                matches!(
+                    error,
+                    FatalError::Protocol(ProtocolError::Control(ControlError::InvalidValue {
+                        field: "connection count",
+                        ..
+                    }))
+                )
+            },
+        )
+        .await;
+    }
 }
 
 #[async_test]
