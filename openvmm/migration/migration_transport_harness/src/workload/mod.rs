@@ -49,6 +49,9 @@ pub enum WorkloadKind {
     /// Guest memory, and a state whose generations depend on it. Measures how
     /// long the start of a generation takes.
     Generations,
+    /// Disturbs the transport while one of the other workloads runs. Only
+    /// without another host.
+    Faults,
 }
 
 /// The options of a workload.
@@ -212,6 +215,7 @@ impl Source {
         anyhow::ensure!(options.passes != 0, "the number of passes must not be zero");
         let memory = match options.workload {
             WorkloadKind::State => None,
+            WorkloadKind::Faults => anyhow::bail!("the workload \"faults\" runs only on one host"),
             _ => Some(memory::Source::new(options)?),
         };
         Ok(Self {
@@ -230,9 +234,19 @@ impl Source {
     }
 }
 
-/// Runs a workload on the source.
+/// Runs a workload on the source, and ends the instance.
 pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::Result<Outcome> {
-    let (sender, mut receiver) = open_control(&instance).await?.split();
+    let outcome = drive_source(&instance, &source).await?;
+    instance.shutdown().await?;
+    Ok(outcome)
+}
+
+/// Runs a workload on the source.
+pub async fn drive_source(
+    instance: &TransportInstance,
+    source: &Source,
+) -> anyhow::Result<Outcome> {
+    let (sender, mut receiver) = open_control(instance).await?.split();
     let start = Request::Start(source.options.clone());
     let Response::Ready = call(&sender, &start).await? else {
         anyhow::bail!("unexpected response");
@@ -240,23 +254,24 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     let mut latency = None;
     let mut times = BTreeMap::new();
     let report = match source.options.workload {
-        WorkloadKind::Memory => source.memory().run(&instance).await?,
+        WorkloadKind::Memory => source.memory().run(instance).await?,
         WorkloadKind::Latency => {
-            let probe = latency::Probe::start(&instance).await?;
-            let report = source.memory().run(&instance).await?;
+            let probe = latency::Probe::start(instance).await?;
+            let report = source.memory().run(instance).await?;
             latency = Some(probe.finish().await?);
             report
         }
         WorkloadKind::State => {
-            let (report, units) = state::send(&instance, &source.options).await?;
+            let (report, units) = state::send(instance, &source.options).await?;
             times.insert("state of a unit".into(), units.into());
             report
         }
         WorkloadKind::Generations => {
-            let (report, starts) = generations::send(&instance, source.memory()).await?;
+            let (report, starts) = generations::send(instance, source.memory()).await?;
             times.insert("start of a generation".into(), starts.into());
             report
         }
+        WorkloadKind::Faults => unreachable!("there is no source"),
     };
     // The bounds count only if the user states what the network guarantees.
     anyhow::ensure!(
@@ -272,7 +287,6 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     };
     sender.finish().await?;
     anyhow::ensure!(receiver.recv().await?.is_none(), "unexpected request");
-    instance.shutdown().await?;
     Ok(Outcome {
         source: report,
         destination: *destination,
@@ -281,9 +295,20 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     })
 }
 
-/// Runs the workload that the source requests.
+/// Runs the workload that the source requests, and ends the instance.
 pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<NodeReport> {
-    let (sender, mut receiver) = open_control(&instance).await?.split();
+    let (report, result) = drive_destination(&instance).await?;
+    instance.shutdown().await?;
+    result?;
+    Ok(report)
+}
+
+/// Runs the workload that the source requests. Also returns whether the
+/// destination got the right data.
+pub async fn drive_destination(
+    instance: &TransportInstance,
+) -> anyhow::Result<(NodeReport, anyhow::Result<()>)> {
+    let (sender, mut receiver) = open_control(instance).await?.split();
     let Some((Request::Start(options), message)) = next_request(&mut receiver).await? else {
         anyhow::bail!("unexpected request");
     };
@@ -297,15 +322,16 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
     };
     respond(message, &Response::Ready).await?;
     let report = match workload {
-        WorkloadKind::Memory => destination.run(&instance).await?,
+        WorkloadKind::Memory => destination.run(instance).await?,
         WorkloadKind::Latency => {
-            let responder = latency::respond(&instance).await?;
-            let report = destination.run(&instance).await?;
+            let responder = latency::respond(instance).await?;
+            let report = destination.run(instance).await?;
             responder.await?;
             report
         }
-        WorkloadKind::State => state::receive(&instance, &destination.options).await?,
-        WorkloadKind::Generations => generations::receive(&instance, &destination).await?,
+        WorkloadKind::State => state::receive(instance, &destination.options).await?,
+        WorkloadKind::Generations => generations::receive(instance, &destination).await?,
+        WorkloadKind::Faults => anyhow::bail!("unexpected workload"),
     };
     let Some((Request::Finish { checksum }, message)) = next_request(&mut receiver).await? else {
         anyhow::bail!("unexpected request");
@@ -318,7 +344,5 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
     respond(message, &response).await?;
     sender.finish().await?;
     anyhow::ensure!(receiver.recv().await?.is_none(), "unexpected request");
-    instance.shutdown().await?;
-    result?;
-    Ok(report)
+    Ok((report, result))
 }

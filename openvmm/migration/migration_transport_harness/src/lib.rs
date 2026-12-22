@@ -10,6 +10,7 @@
 //! - in two processes on one computer, see [`run_local`], or
 //! - on two hosts, see [`run_listener`] and [`run_connector`].
 
+mod faults;
 mod measure;
 mod memory;
 mod report;
@@ -18,6 +19,12 @@ mod topology;
 mod usage;
 mod workload;
 
+pub use faults::FaultKind;
+pub use faults::FaultOptions;
+pub use faults::FaultReport;
+pub use faults::Resources;
+pub use faults::run_local_faults;
+pub use faults::run_loopback_faults;
 pub use measure::CompressionReport;
 pub use measure::ConnectionReport;
 pub use measure::Distribution;

@@ -7,6 +7,7 @@ use crate::ByteSize;
 use crate::NodeReport;
 use crate::RunReport;
 use crate::WorkloadOptions;
+use crate::faults;
 use crate::workload;
 use anyhow::Context;
 use guestmem::GuestMemory;
@@ -16,6 +17,7 @@ use mesh_process::ProcessConfig;
 use migration_transport::BlockSize;
 use migration_transport::CompressionPolicy;
 use migration_transport::ConnectionPolicy;
+use migration_transport::FailureDetection;
 use migration_transport::InstanceConfig;
 use migration_transport::LatencyProbes;
 use migration_transport::Role;
@@ -143,6 +145,20 @@ pub struct TransportOptions {
     /// microseconds
     #[clap(long, default_value_t = 0, requires = "service_rate_mbps")]
     pub service_latency_us: u64,
+
+    /// The time without received data after which a node probes the other one,
+    /// in milliseconds
+    #[clap(long)]
+    pub ping_interval_ms: Option<u64>,
+
+    /// The time without received data after which a node fails, in milliseconds
+    #[clap(long)]
+    pub liveness_ms: Option<u64>,
+
+    /// The time without progress of a connection or a channel after which a node
+    /// fails, in milliseconds
+    #[clap(long)]
+    pub progress_ms: Option<u64>,
 }
 
 const PROBE_INTERVAL_MS: u64 = 10;
@@ -171,6 +187,9 @@ impl Default for TransportOptions {
             probe_interval_ms: PROBE_INTERVAL_MS,
             service_rate_mbps: None,
             service_latency_us: 0,
+            ping_interval_ms: None,
+            liveness_ms: None,
+            progress_ms: None,
         }
     }
 }
@@ -181,6 +200,29 @@ impl TransportOptions {
             ConnectionPolicy::DedicatedControl
         } else {
             ConnectionPolicy::Shared
+        }
+    }
+
+    /// Returns how the nodes detect failures.
+    pub(crate) fn failure_detection(&self) -> FailureDetection {
+        let mut detection = FailureDetection::default();
+        for (option, value) in [
+            (self.ping_interval_ms, &mut detection.ping_interval),
+            (self.liveness_ms, &mut detection.liveness),
+            (self.progress_ms, &mut detection.progress),
+        ] {
+            if let Some(time) = option {
+                *value = Duration::from_millis(time);
+            }
+        }
+        detection
+    }
+
+    pub(crate) fn loopback_config(&self) -> LoopbackConfig {
+        LoopbackConfig {
+            connections: self.connections,
+            connection_policy: self.connection_policy(),
+            ..Default::default()
         }
     }
 
@@ -237,7 +279,7 @@ impl TransportOptions {
         Ok(backend)
     }
 
-    async fn establish(
+    pub(crate) async fn establish(
         &self,
         role: Role,
         handle: BackendHandle,
@@ -252,6 +294,7 @@ impl TransportOptions {
         config.limits.control_delay_limit = self.control_delay_limit.map(|limit| limit.0);
         config.thread_placement.connections = self.processors.iter().map(|&p| vec![p]).collect();
         config.latency_probes = self.latency_probes();
+        config.timeouts.failure_detection = self.failure_detection();
         config.codec_threads = self.codec_threads;
         config.thread_placement.codec = self.codec_processors.clone();
         if let Some(size) = self.codec_pool {
@@ -279,14 +322,9 @@ pub async fn run_loopback(
 ) -> anyhow::Result<RunReport> {
     let source = workload::Source::new(options)?;
     let (a, b) = match backend {
-        BackendKind::Tcp => connect_locally(driver, transport).await?,
+        BackendKind::Tcp => connect_locally(driver, transport, Ok).await?,
         BackendKind::Memory => {
-            let config = LoopbackConfig {
-                connections: transport.connections,
-                connection_policy: transport.connection_policy(),
-                ..Default::default()
-            };
-            let (a, b) = LoopbackBackend::pair(&config);
+            let (a, b) = LoopbackBackend::pair(&transport.loopback_config());
             (a.into_handle(), b.into_handle())
         }
     };
@@ -306,20 +344,35 @@ pub async fn run_loopback(
     })
 }
 
+/// What a process of a destination gets.
+#[derive(MeshPayload)]
+pub(crate) enum HostMessage {
+    /// From [`run_local`].
+    Destination(LocalDestination),
+    /// From [`run_local_faults`](crate::run_local_faults).
+    Victim(faults::Victim),
+}
+
 /// What the process of the destination gets from [`run_local`].
 #[derive(MeshPayload)]
-struct LocalDestination {
+pub(crate) struct LocalDestination {
     /// The [`TransportOptions`] as JSON.
     transport: String,
     connections: BackendHandle,
     result: mesh::OneshotSender<Result<(), String>>,
 }
 
-/// Runs the destination if [`run_local`] started this process, and exits then.
+/// Runs the destination if [`run_local`] or
+/// [`run_local_faults`](crate::run_local_faults) started this process, and exits
+/// then.
 ///
 /// Must be called before the process creates threads.
 pub fn run_local_destination() -> anyhow::Result<()> {
-    mesh_process::try_run_mesh_host("harness", async |init: LocalDestination| {
+    mesh_process::try_run_mesh_host("harness", async |message: HostMessage| {
+        let init = match message {
+            HostMessage::Destination(init) => init,
+            HostMessage::Victim(victim) => return victim.run().await,
+        };
         let run = async {
             let transport: TransportOptions = serde_json::from_str(&init.transport)?;
             let instance = transport
@@ -347,7 +400,7 @@ pub async fn run_local(
     options: &WorkloadOptions,
 ) -> anyhow::Result<RunReport> {
     let source = workload::Source::new(options)?;
-    let (a, b) = connect_locally(driver, transport).await?;
+    let (a, b) = connect_locally(driver, transport, Ok).await?;
     let mesh = Mesh::new("migration-harness".into())?;
     let mut process = ProcessConfig::new("destination");
     if let Some(program) = program {
@@ -359,7 +412,8 @@ pub async fn run_local(
         connections: b,
         result: send,
     };
-    mesh.launch_host(process, init).await?;
+    mesh.launch_host(process, HostMessage::Destination(init))
+        .await?;
     let source = async {
         let guest_memory = source.guest_memory();
         let instance = transport.establish(Role::Source, a, guest_memory).await?;
@@ -374,17 +428,20 @@ pub async fn run_local(
     Ok(report("local", transport, options, outcome?))
 }
 
-/// Connects two nodes on this computer.
-async fn connect_locally(
+/// Connects two nodes on this computer. `forward` gets the address of the
+/// destination, and returns the one to which the source connects.
+pub(crate) async fn connect_locally(
     driver: Arc<dyn SpawnDriver>,
     transport: &TransportOptions,
+    forward: impl FnOnce(SocketAddr) -> std::io::Result<SocketAddr>,
 ) -> anyhow::Result<(BackendHandle, BackendHandle)> {
     let limits = transport.stream_limits()?;
     let address = (Ipv4Addr::LOCALHOST, 0).into();
     let listener = MigrationListener::bind(driver.clone(), address, &limits)?;
+    let address = forward(listener.local_addr())?;
     let count = transport.connections;
     let (a, b) = futures::try_join!(
-        connect_instance(&*driver, listener.local_addr(), TOKEN, count, &limits),
+        connect_instance(&*driver, address, TOKEN, count, &limits),
         listener.accept_instance(TOKEN, count),
     )?;
     Ok((a.into(), b.into()))
