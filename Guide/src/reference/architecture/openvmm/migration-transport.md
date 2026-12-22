@@ -69,6 +69,52 @@ key, in any order.
   backend reads it when it sends the message, so the content can be newer than
   the message.
 
+### Generations
+
+A state can depend on guest memory that another channel transfers. The
+destination must then not process the state before the memory. *Generations*
+guarantee this without a message between the users of the two channels.
+
+```mermaid
+sequenceDiagram
+    participant S as User of the state channel
+    participant T as Transport (source)
+    participant M as User of the memory channel
+    participant D as Destination
+    M->>D: Memory of generation 4
+    S->>T: Begin generation 5
+    T->>M: Request to end generation 4
+    M->>T: End generation 4
+    D-->>T: All memory of generation 4 is processed
+    T-->>S: Generation 5 has begun
+    S->>D: State of generation 5
+```
+
+The state channel depends on the memory channel here. Its generation 5 starts
+only after the destination processed all memory of generation 4. Until then, new
+messages on the state channel wait.
+
+A generation does not wait for earlier messages of its own channel. If the same
+guest memory is sent again on a channel, ask for delivery in order, or wait until
+the first message is processed.
+
+### Direct placement
+
+A backend can support *direct placement*: it writes guest memory of the source
+into the guest memory of the destination, without a receive buffer and without a
+message to the receiver. The TCP backend does not support it. The loopback
+backend simulates it for tests.
+
+## Compression
+
+If both nodes enable compression with the same block size, they compress
+messages with LZ4 on separate threads. It splits a message into blocks, so
+several threads can work on one message. A block that does not shrink enough is
+sent as it is, and a block of zeros needs almost no space.
+
+Compression helps if the network is slower than the codec. On a fast network, it
+can reduce the rate. A channel or a message can override the setting.
+
 ## Connections and security
 
 A management process establishes the TCP connections and passes the sockets to
@@ -83,15 +129,50 @@ must protect the network, or authenticate the sockets before it passes them on.
 ```
 
 The transport treats the peer as untrusted in one respect: invalid data ends the
-instance, but it does not cause a panic or an unlimited use of memory. There is
-no reconnection. If a connection fails, the instance fails, and the user decides
-how to continue.
+instance, but it does not cause a panic or an unlimited use of memory.
+
+## Aborts and failures
+
+An *abort* ends the transfer, but not the instance. All operations on the
+channels of the transfer end with an error on both nodes. Channels that both
+nodes opened as exempt still work, for example to agree on how to continue.
+
+A *failure* ends the instance and all its operations. There is no reconnection.
+The user decides how to continue. An instance fails if
+
+- a connection is closed or reports an error,
+- the peer sends invalid data,
+- no data arrives from the peer for the liveness timeout, although the instance
+  sent probes, or
+- a connection with data to send, or data that the peer has not received, makes
+  no progress for the progress timeout.
+
+The timeouts are 15 seconds by default. A user can shorten them while the
+instance runs, for example while the VM is stopped. The detection of a stalled
+connection can take a quarter of the timeout and two probe intervals longer.
+
+## Observing the transport
+
+| Source | Content |
+| --- | --- |
+| Statistics | Counters and rates of each connection and channel, the time that sends waited, and the round trips of control frames |
+| `Inspect` | The complete state of an instance. For a generation that has not started, this includes the channels that delay it |
+| Trace events | State changes and failures. Each instance and channel has a span |
+| [Metrics](../../openvmm/logging.md#metrics) | The statistics as periodic trace events, which OpenTelemetry can export |
+
+Control frames, for example acknowledgements, share connections with guest
+memory. The transport computes how many bytes can be ahead of a control frame in
+each direction. The number depends on the size of the messages and of the socket
+buffers. A user can set a limit for it, and measure the round trips during a
+transfer.
+
+To relate the traces of both nodes, a user can pass a trace context to the peer,
+for example a W3C `traceparent`.
 
 ## Running the transport without a VM
 
-`migration_transport_harness` transfers synthetic guest memory, compares the
-result, and measures the data rate and the CPU time. To run both nodes in one
-process:
+`migration_transport_harness` runs a workload, checks the result, and measures
+the data rate and the CPU time. To run both nodes in one process:
 
 ```bash
 cargo run --release -p migration_transport_harness -- loopback \
@@ -111,13 +192,49 @@ cargo run --release -p migration_transport_harness -- connect \
     --size 4GiB --message-size 4MiB --json path/to/result.json
 ```
 
-Both nodes must use the same number of connections. The destination gets all
-other parameters from the source. `--help` lists all parameters.
+Both nodes must use the same number of connections and the same compression
+settings. The destination gets the parameters of the workload from the source.
+`--help` lists all parameters.
 
 ```admonish note
 A result from connections within one host says nothing about the rate between
 two hosts.
 ```
+
+The command `local` runs the destination in a second process on the same
+computer. It passes the connections to this process like a management process
+does.
+
+### Workloads
+
+Select a workload with `--workload`:
+
+| Workload | Purpose |
+| --- | --- |
+| `memory` | Transfers guest memory. Measures the data rate |
+| `latency` | Also sends small requests. Measures how long they take without and with load |
+| `state` | Transfers the state of many devices at the same time, each on its own channel |
+| `generations` | Starts generations while guest memory is transferred. Checks that no state arrives too early |
+| `faults` | Aborts the transfer, or closes or stalls connections, at random points. Checks that both nodes notice it, that all operations end, and that no threads or handles are leaked. With `local`, it terminates the destination |
+
+For example, this command looks for problems for ten minutes:
+
+```bash
+cargo run --release -p migration_transport_harness -- loopback \
+    --workload faults --duration 10m --connections 3
+```
+
+### Tuning
+
+- **Connections:** Each connection has one thread on each node. The result shows
+  how busy the threads are. If one is busy all the time, add connections.
+  `--processors` binds these threads to processors.
+- **Compression:** `--compress` enables it. If the threads `migration-codec-<N>`
+  are busy all the time, increase `--codec-threads`.
+- **Socket buffers:** On Linux, the system limits the size of socket buffers. If
+  the limit is lower than the requested size, the harness logs a warning.
+  `--raise-system-limits` raises the limit. This needs root, affects the whole
+  system, and lasts until the next restart.
 
 ## Adding a backend
 
