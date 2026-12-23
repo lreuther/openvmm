@@ -66,7 +66,6 @@ impl Link {
 #[derive(Default)]
 struct Links {
     links: Vec<Arc<Link>>,
-    threads: Vec<JoinHandle<()>>,
 }
 
 /// Connects two nodes.
@@ -140,10 +139,11 @@ impl Links {
         self.links.push(link.clone());
         for from in 0..2 {
             let link = link.clone();
-            let thread = std::thread::Builder::new()
+            // Never joined: on Windows, `shutdown` does not wake a blocked
+            // `read`, so the thread can run until the node closes its end.
+            std::thread::Builder::new()
                 .name("proxy-forward".into())
                 .spawn(move || link.forward(from))?;
-            self.threads.push(thread);
         }
         Ok(())
     }
@@ -157,13 +157,12 @@ impl Drop for Proxy {
             std::thread::yield_now();
             self.acceptor = Some(acceptor);
         }
-        let Links { links, threads } = std::mem::take(&mut *self.links.lock());
-        for link in links {
+        for link in std::mem::take(&mut self.links.lock().links) {
             link.close();
             link.set_stalled(false);
         }
-        for thread in threads.into_iter().chain(self.acceptor.take()) {
-            thread.join().expect("the proxy does not panic");
+        if let Some(acceptor) = self.acceptor.take() {
+            acceptor.join().expect("the proxy does not panic");
         }
     }
 }
