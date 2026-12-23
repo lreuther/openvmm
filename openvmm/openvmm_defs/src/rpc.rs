@@ -57,6 +57,10 @@ pub enum VmRpc {
     /// handle to write to (typically a temporary file that gets renamed
     /// into place on success).
     DumpState(FailableRpc<File, ()>),
+    /// Starts a migration attempt. Completes when the worker accepted it.
+    StartMigration(crate::migration::StartMigrationRpc),
+    /// Runs the VM on this node after the transfer has ended.
+    ResumeMigratedVm(crate::migration::ResumeMigratedVmRpc),
 }
 
 #[derive(Debug, MeshPayload)]

@@ -8,6 +8,7 @@ mod dump;
 mod ecam_config_access;
 mod intel_vtd_wiring;
 mod ioapic_iommu_wiring;
+mod migration;
 mod pcie_topology;
 mod pcie_wiring;
 mod smmu_wiring;
@@ -71,6 +72,9 @@ use mesh::payload::message::ProtobufMessage;
 use mesh_worker::Worker;
 use mesh_worker::WorkerId;
 use mesh_worker::WorkerRpc;
+use migration::DestinationVm;
+use migration::SourceMigration;
+use migration::WorkerVm;
 use missing_dev::MissingDevManifest;
 use openvmm_defs::config::Aarch64TopologyConfig;
 use openvmm_defs::config::ArchTopologyConfig;
@@ -100,6 +104,7 @@ use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
+use openvmm_defs::worker::VmStartMode;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_pcat_locator::RomFileLocation;
 use pal_async::DefaultDriver;
@@ -325,7 +330,7 @@ static LOADED_VM: DebugPtr<LoadedVm> = DebugPtr::new();
 
 /// The VM worker, used to create and run a VM partition.
 pub struct VmWorker {
-    vm: LoadedVm,
+    vm: WorkerVm,
     rpc: mesh::Receiver<VmRpc>,
     device_thread: JoinHandle<()>,
 }
@@ -349,21 +354,33 @@ impl Worker for VmWorker {
             manifest,
             parameters.guest_ram,
         ))?;
-        let saved_state = parameters
-            .restore
-            .map(|restore| {
+        let saved_state = match parameters.start {
+            VmStartMode::Boot => None,
+            VmStartMode::Restore(restore) => {
                 tracing::info!(kind = ?restore.kind, "restoring VM from saved state");
-                restore.saved_state.parse()
-            })
-            .transpose()
-            .context("failed to decode saved state")?;
+                Some(
+                    restore
+                        .saved_state
+                        .parse()
+                        .context("failed to decode saved state")?,
+                )
+            }
+            VmStartMode::MigrationDestination => {
+                return Ok(Self {
+                    vm: WorkerVm::Destination(Box::new(DestinationVm {
+                        vm,
+                        notify: parameters.notify,
+                    })),
+                    rpc: parameters.rpc,
+                    device_thread,
+                });
+            }
+        };
 
         let vm = block_with_io(|_| vm.load(saved_state, parameters.notify))?;
 
-        LOADED_VM.store(&vm);
-
         Ok(Self {
-            vm,
+            vm: WorkerVm::Loaded(Box::new(vm)),
             rpc: parameters.rpc,
             device_thread,
         })
@@ -393,24 +410,31 @@ impl Worker for VmWorker {
         pal_async::local::block_on(async {
             let mut vm = vm.load(Some(saved_state), notify).await?;
 
-            LOADED_VM.store(&vm);
-
             if running {
                 vm.resume().await;
             }
             Ok(Self {
-                vm,
+                vm: WorkerVm::Loaded(Box::new(vm)),
                 rpc,
                 device_thread,
             })
         })
     }
 
-    fn run(self, worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
+    fn run(mut self, mut worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
         DefaultPool::run_with(async |driver| {
             let driver = driver;
-            self.vm.run(&driver, self.rpc, worker_rpc).await
-        });
+            let vm = match self.vm {
+                WorkerVm::Loaded(vm) => *vm,
+                WorkerVm::Destination(vm) => match vm.wait(&mut self.rpc, &mut worker_rpc).await? {
+                    Some(vm) => vm,
+                    None => return Ok(()),
+                },
+            };
+            LOADED_VM.store(&vm);
+            vm.run(&driver, self.rpc, worker_rpc).await;
+            anyhow::Ok(())
+        })?;
         self.device_thread.join().unwrap();
         Ok(())
     }
@@ -3898,6 +3922,7 @@ impl LoadedVm {
             VmRpc(Result<VmRpc, mesh::RecvError>),
             Halt(Result<HaltReason, mesh::RecvError>),
             DeviceRemoved,
+            Migration(openvmm_defs::migration::SourceRequest),
             AcpiPcieEjected(acpi_pcie::EjectCompletion),
         }
 
@@ -3922,6 +3947,7 @@ impl LoadedVm {
         let mut worker_rpc = worker_rpc_recv;
         let mut device_removal = DeviceRemovalState::default();
         let mut deferred = VecDeque::new();
+        let mut migration = SourceMigration::default();
 
         loop {
             let queued = if !device_removal.is_pending() {
@@ -3946,12 +3972,14 @@ impl LoadedVm {
                     }
                     std::future::pending().await
                 };
-                (a, b, c, d, e).race().await
+                let f = migration.next().map(Event::Migration);
+                (a, b, c, d, e, f).race().await
             };
 
             let wait_for_removal = match &event {
                 Event::WorkerRpc(Ok(WorkerRpc::Restart(_))) => true,
                 Event::AcpiPcieEjected(_) => true,
+                Event::Migration(_) => true,
                 Event::VmRpc(Ok(rpc)) => !can_run_during_device_removal(rpc),
                 _ => false,
             };
@@ -3962,6 +3990,7 @@ impl LoadedVm {
 
             match event {
                 Event::DeviceRemoved => {}
+                Event::Migration(request) => migration.handle(&mut self, request).await,
                 Event::AcpiPcieEjected((index, response)) => {
                     let port = &self.inner.acpi_pcie_hotplug[index as usize].port;
                     if let Some(index) = self.inner.pcie_hotplug_devices.iter()
@@ -3982,6 +4011,10 @@ impl LoadedVm {
                 Event::WorkerRpc(Err(_)) => break,
                 Event::WorkerRpc(Ok(message)) => match message {
                     WorkerRpc::Stop => break,
+                    WorkerRpc::Restart(rpc) if migration.is_active() => {
+                        let error = anyhow::anyhow!("a migration is active");
+                        rpc.complete(Err(RemoteError::new(error)));
+                    }
                     WorkerRpc::Restart(rpc) => {
                         let mut stopped = false;
                         // First run the non-destructive operations.
@@ -4028,8 +4061,16 @@ impl LoadedVm {
                     }),
                 },
                 Event::VmRpc(Err(_)) => break,
+                Event::VmRpc(Ok(message)) if migration.conflicts_with(&message) => {
+                    tracing::warn!("rejected an operation on a migrating VM");
+                }
                 Event::VmRpc(Ok(message)) => match message {
+                    VmRpc::StartMigration(rpc) => {
+                        rpc.handle_sync(|params| migration.start(&self, *params));
+                    }
+                    VmRpc::ResumeMigratedVm(rpc) => migration.resume(&mut self, rpc).await,
                     VmRpc::Reset(rpc) => {
+                        migration.guest_restarted();
                         rpc.handle_failable(async |()| self.reset(true).await).await
                     }
                     VmRpc::ResizeRam(rpc) => {
@@ -4048,6 +4089,7 @@ impl LoadedVm {
                         }).await;
                     }
                     VmRpc::ClearHalt(rpc) => {
+                        migration.guest_restarted();
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
                     }
@@ -4473,11 +4515,13 @@ impl LoadedVm {
                 },
                 Event::Halt(Err(_)) => break,
                 Event::Halt(Ok(reason)) => {
+                    migration.guest_halted(&reason);
                     self.inner.client_notify_send.send(reason);
                 }
             }
         }
 
+        migration.end().await;
         device_removal.drain().await;
         self.pause().await;
         self.teardown_chipset_devices().await;

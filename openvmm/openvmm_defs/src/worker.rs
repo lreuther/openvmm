@@ -51,6 +51,17 @@ pub enum GuestRamSource {
     MapPrivate(SharedMemoryFd),
 }
 
+/// How the VM worker starts the VM.
+#[derive(MeshPayload)]
+pub enum VmStartMode {
+    /// Boot the VM.
+    Boot,
+    /// Restore the VM from saved state.
+    Restore(RestoreParameters),
+    /// Allocate memory and the partition, and wait for a live migration.
+    MigrationDestination,
+}
+
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
 pub struct VmWorkerParameters {
@@ -58,8 +69,8 @@ pub struct VmWorkerParameters {
     pub hypervisor: Resource<HypervisorKind>,
     /// The initial configuration.
     pub cfg: Config,
-    /// Restore the VM from saved state instead of booting it, if set.
-    pub restore: Option<RestoreParameters>,
+    /// How the VM starts.
+    pub start: VmStartMode,
     /// How guest RAM is sourced. When `None`, fresh memory is allocated
     /// according to `cfg`.
     pub guest_ram: Option<GuestRamSource>,

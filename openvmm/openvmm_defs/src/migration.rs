@@ -60,8 +60,8 @@ pub struct VmSettings {
     pub serial_ports: Vec<u32>,
 }
 
-/// Starts an attempt.
-pub type StartMigrationRpc = Rpc<StartMigrationParams, Result<(), MigrationError>>;
+/// Starts an attempt. The box keeps other messages to the worker small.
+pub type StartMigrationRpc = Rpc<Box<StartMigrationParams>, Result<(), MigrationError>>;
 
 /// Runs the VM on this node after the transfer.
 pub type ResumeMigratedVmRpc = Rpc<(), Result<(), MigrationError>>;

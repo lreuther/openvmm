@@ -15,6 +15,7 @@ use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::RestoreParameters;
 use openvmm_defs::worker::VM_WORKER;
+use openvmm_defs::worker::VmStartMode;
 use openvmm_defs::worker::VmWorkerParameters;
 use vmm_core_defs::HaltReason;
 
@@ -36,7 +37,7 @@ impl Worker {
         let params = VmWorkerParameters {
             hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
             cfg,
-            restore,
+            start: restore.map_or(VmStartMode::Boot, VmStartMode::Restore),
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,

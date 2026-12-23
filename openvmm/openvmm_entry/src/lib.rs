@@ -98,6 +98,7 @@ use openvmm_defs::config::Vtl2Config;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
+use openvmm_defs::worker::VmStartMode;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
 use openvmm_helpers::disk::OpenDiskOptions;
@@ -3127,7 +3128,7 @@ async fn run_control_inner(
         let params = VmWorkerParameters {
             hypervisor,
             cfg: vm_config,
-            restore,
+            start: restore.map_or(VmStartMode::Boot, VmStartMode::Restore),
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
