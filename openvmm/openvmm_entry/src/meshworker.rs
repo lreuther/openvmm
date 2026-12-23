@@ -147,7 +147,8 @@ impl VmmMesh {
         name: impl Into<String>,
         log_file: Option<PathBuf>,
     ) -> anyhow::Result<WorkerHost> {
-        self.make_host_inner(name.into(), log_file, None).await
+        let (host, _) = self.make_host_inner(name.into(), log_file, None).await?;
+        Ok(host)
     }
 
     pub async fn make_worker_host(
@@ -155,6 +156,17 @@ impl VmmMesh {
         role: SandboxRole,
         log_file: Option<PathBuf>,
     ) -> anyhow::Result<WorkerHost> {
+        let (host, _) = self.make_worker_process(role, log_file).await?;
+        Ok(host)
+    }
+
+    /// Like [`Self::make_worker_host`], and returns the ID of the process, if
+    /// the host has its own.
+    pub async fn make_worker_process(
+        &self,
+        role: SandboxRole,
+        log_file: Option<PathBuf>,
+    ) -> anyhow::Result<(WorkerHost, Option<i32>)> {
         let sandbox_role = (self.worker_mode == WorkerMode::Sandboxed).then_some(role);
         self.make_host_inner(role.name().to_string(), log_file, sandbox_role)
             .await
@@ -165,7 +177,7 @@ impl VmmMesh {
         name: String,
         log_file: Option<PathBuf>,
         sandbox_role: Option<SandboxRole>,
-    ) -> anyhow::Result<WorkerHost> {
+    ) -> anyhow::Result<(WorkerHost, Option<i32>)> {
         let log_file: Option<std::fs::File> = if let Some(file) = &log_file {
             Some(
                 std::fs::File::create(file)
@@ -195,13 +207,21 @@ impl VmmMesh {
             } else {
                 process_config
             };
-            mesh.launch_host(process_config, MeshHostParams { runner })
+            let pid = mesh
+                .launch_host(process_config, MeshHostParams { runner })
                 .await?;
-            host
+            (host, Some(pid))
         } else {
-            self.local_host.clone()
+            (self.local_host.clone(), None)
         };
         Ok(host)
+    }
+
+    /// Lets a worker process crash that does not react any more.
+    pub fn crash(&self, pid: i32) {
+        if let Some(mesh) = &self.mesh {
+            mesh.crash(pid);
+        }
     }
 
     pub async fn shutdown(self) {

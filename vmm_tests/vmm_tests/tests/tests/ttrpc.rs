@@ -162,6 +162,7 @@ exec /bin/busybox poweroff -f
                         ..Default::default()
                     }),
                     log_id: String::new(),
+                    migration_destination: None,
                 },
             )
             .await
@@ -355,6 +356,7 @@ async fn test_ttrpc_shutdown_windows_guest(
                     ..Default::default()
                 }),
                 log_id: String::new(),
+                migration_destination: None,
             },
         )
         .await
@@ -551,6 +553,7 @@ async fn test_ttrpc_no_vmbus(
                         ..Default::default()
                     }),
                     log_id: String::new(),
+                    migration_destination: None,
                 },
             )
             .await
@@ -869,6 +872,7 @@ async fn test_ttrpc_interface(
             vmservice::CreateVmRequest {
                 config: Some(vmservice::VmConfig::default()),
                 log_id: String::new(),
+                migration_destination: None,
             },
         )
         .await
@@ -1303,6 +1307,7 @@ async fn test_ttrpc_interface(
                 vmservice::CreateVmRequest {
                     config: Some(vm_config),
                     log_id: String::new(),
+                    migration_destination: None,
                 },
             )
             .await
@@ -2397,6 +2402,7 @@ async fn test_ttrpc_uefi_boot(
                         ..Default::default()
                     }),
                     log_id: String::new(),
+                    migration_destination: None,
                 },
             )
             .await
@@ -2992,6 +2998,7 @@ fn create_vm_request(
             ..config
         }),
         log_id: String::new(),
+        migration_destination: None,
     }
 }
 

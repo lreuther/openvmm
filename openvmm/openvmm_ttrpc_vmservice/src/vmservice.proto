@@ -86,6 +86,37 @@ service VM {
     // an unknown or previously removed instance ID returns an error.
     rpc RemoveVpciDevice(RemoveVpciDeviceRequest) returns (google.protobuf.Empty);
 
+    // StartMigration starts one attempt to migrate the VM. Call it on both
+    // nodes, in any order. It returns when the attempt was accepted, not when
+    // the transfer ends. Use WaitMigrationEvents to observe the attempt. It
+    // fails with ALREADY_EXISTS if this node already knows the migration ID. If
+    // it fails, the VM is unchanged.
+    rpc StartMigration(StartMigrationRequest) returns (google.protobuf.Empty);
+
+    // CancelMigration ends the transfer of an attempt, and revokes a
+    // FinalizeMigration that has not taken effect. It returns when the transfer
+    // has ended on this node, and can be repeated. If it succeeds on the
+    // destination, the VM did not run there and cannot run there any more. It
+    // fails with FAILED_PRECONDITION if the transfer completed first or the VM
+    // already runs on the destination.
+    rpc CancelMigration(CancelMigrationRequest) returns (google.protobuf.Empty);
+
+    // FinalizeMigration restores the VM on this node, or stops it. It returns
+    // when the transition is complete. A deadline ends only the wait.
+    //
+    // On the destination, RESUME can be called before the transfer has ended.
+    // It takes effect when the source has confirmed that the ownership can be
+    // transferred and the destination has the required state. It fails if the
+    // transfer fails before.
+    rpc FinalizeMigration(FinalizeMigrationRequest) returns (google.protobuf.Empty);
+
+    // GetMigrationStatus returns the current status of the latest attempt.
+    rpc GetMigrationStatus(GetMigrationStatusRequest) returns (MigrationStatus);
+
+    // WaitMigrationEvents returns the events after a sequence number. If there
+    // are none, it waits for the next event or until the wait time ends.
+    rpc WaitMigrationEvents(WaitMigrationEventsRequest) returns (WaitMigrationEventsResponse);
+
     // Quit will shutdown the process hosting the ttrpc server.
     rpc Quit(google.protobuf.Empty) returns (google.protobuf.Empty);
 }
@@ -994,6 +1025,11 @@ message CreateVMRequest {
     // server/virtstack to make use of this field. Useful for debugging to be able to
     // correlate events in the virtstack for a given vm that the client launched.
     string log_id = 2;
+
+    // Create the VM as the destination of a live migration. Memory and the
+    // partition are allocated, but the VM does not boot and no external
+    // resource is opened until FinalizeMigration.
+    optional MigrationDestinationConfig migration_destination = 3;
 }
 
 message SaveVMRequest {
@@ -1077,6 +1113,10 @@ message PropertiesVMResponse {
     // Included when Memory is requested. Not host commitment/RSS or guest-OS
     // onlined-memory measurements. Each node is sampled separately.
     repeated NodeMemoryState memory = 5;
+
+    // Set while a migration attempt exists. The state is Paused while the VM
+    // is stopped for the migration.
+    optional MigrationStatus migration = 6;
 }
 
 message CapabilitiesVMResponse {
@@ -1103,6 +1143,9 @@ message CapabilitiesVMResponse {
     }
     repeated SupportedResource supported_resources = 1;
     repeated SupportedGuestOS supported_guest_os = 2;
+
+    // Set if this build supports live migration.
+    optional MigrationCapabilities migration = 3;
 }
 
 //
@@ -1389,4 +1432,324 @@ message AddVpciDeviceRequest {
 message RemoveVpciDeviceRequest {
     // Instance ID supplied to AddVpciDevice.
     string instance_id = 1;
+}
+
+// Settings for a VM that is created as the destination of a migration.
+message MigrationDestinationConfig {
+}
+
+message MigrationCapabilities {
+    // The transports that StartMigration accepts, e.g. "tcp".
+    repeated string transports = 1;
+}
+
+message StartMigrationRequest {
+    // Identifies the attempt. The client chooses it and uses it on both nodes.
+    // OpenVMM does not interpret it. It has 1 to 128 bytes.
+    string migration_id = 1;
+    // The role of this node. It must match the VM.
+    oneof role {
+        MigrationSourceOptions source = 2;
+        MigrationDestinationOptions destination = 3;
+    }
+    // The transport, with the established connections to the other node.
+    MigrationTransport transport = 4;
+    MigrationTimeouts timeouts = 5;
+}
+
+message MigrationSourceOptions {
+}
+
+message MigrationDestinationOptions {
+}
+
+message MigrationTransport {
+    oneof backend {
+        TcpMigrationConnections tcp = 1;
+    }
+}
+
+// Established and authenticated TCP connections of one attempt.
+message TcpMigrationConnections {
+    // The 16-byte token with which the connections were established.
+    bytes token = 1;
+    // Names registered through the resource-passing protocol, in connection
+    // order. An accepted request consumes the names.
+    repeated string socket_names = 2;
+    // Limits measured when the connections were established. Not set if the
+    // platform reports no limit.
+    optional uint64 send_backlog_bytes = 3;
+    optional uint64 receive_backlog_bytes = 4;
+}
+
+// If a timeout is not set, OpenVMM uses its default. 0 is invalid.
+message MigrationTimeouts {
+    // How long to wait until both nodes are ready to transfer the VM.
+    optional uint32 setup_ms = 1;
+    // How long the other node can be silent before the attempt fails.
+    optional uint32 peer_ms = 2;
+    // How long the other node can take for one step, e.g. to save the state.
+    optional uint32 step_ms = 3;
+}
+
+message CancelMigrationRequest {
+    string migration_id = 1;
+}
+
+enum MigrationFinalizeAction {
+    // Rejected: the caller must choose.
+    MIGRATION_FINALIZE_ACTION_UNSPECIFIED = 0;
+    // Restore the VM on this node, and run it if it ran before the migration.
+    MIGRATION_FINALIZE_ACTION_RESUME = 1;
+    // Stop the VM worker on this node and release everything it holds.
+    MIGRATION_FINALIZE_ACTION_STOP = 2;
+}
+
+message FinalizeMigrationRequest {
+    string migration_id = 1;
+    MigrationFinalizeAction action = 2;
+}
+
+message GetMigrationStatusRequest {
+    string migration_id = 1;
+}
+
+enum MigrationPhase {
+    MIGRATION_PHASE_UNSPECIFIED = 0;
+    // The nodes connect and check that they are compatible.
+    MIGRATION_PHASE_SETUP = 1;
+    // Guest memory is transferred. The VM can run on the source.
+    MIGRATION_PHASE_TRANSFER = 2;
+    // The source stopped the VM. The rest of its state is transferred.
+    MIGRATION_PHASE_BLACKOUT = 3;
+    // The transfer ended. The VM waits for FinalizeMigration.
+    MIGRATION_PHASE_AWAITING_FINALIZE = 4;
+    // FinalizeMigration takes effect.
+    MIGRATION_PHASE_FINALIZING = 5;
+    // The attempt has ended on this node.
+    MIGRATION_PHASE_ENDED = 6;
+}
+
+enum MigrationResult {
+    // The transfer has not ended.
+    MIGRATION_RESULT_UNSPECIFIED = 0;
+    MIGRATION_RESULT_SUCCEEDED = 1;
+    // See the error in the status.
+    MIGRATION_RESULT_FAILED = 2;
+    // Cancelled by a client on either node.
+    MIGRATION_RESULT_CANCELLED = 3;
+    // The guest shut down, reset, or crashed during the transfer.
+    MIGRATION_RESULT_GUEST_INITIATED = 4;
+}
+
+message MigrationStatus {
+    string migration_id = 1;
+    MigrationPhase phase = 2;
+    // The result of the transfer on this node.
+    MigrationResult result = 3;
+    // The actions that FinalizeMigration accepts now.
+    repeated MigrationFinalizeAction allowed_actions = 4;
+    // The action that FinalizeMigration accepted and that is not complete.
+    MigrationFinalizeAction pending_action = 5;
+    // The source has done everything that must precede the transfer of the
+    // ownership. The source no longer continues the VM by itself.
+    bool ownership_transfer_ready = 6;
+    // The virtual processors have run on this node since the VM was stopped on
+    // the source, or this is unknown. If set on the destination, the client
+    // must not resume the VM on the source.
+    bool vm_has_run = 7;
+    // The latest error of the attempt. Always set if the result is not
+    // SUCCEEDED, also after a cancellation.
+    optional MigrationError error = 8;
+    // The time when the transfer last made progress on this node, in
+    // milliseconds since the Unix epoch.
+    uint64 last_progress_unix_ms = 9;
+    // The sequence number of the latest event.
+    uint64 last_sequence = 10;
+}
+
+// Why a call was rejected, or why an attempt or an action failed. Each value has
+// one meaning. `items` in MigrationError always names the affected parts.
+enum MigrationErrorReason {
+    // Not used. A client of an older version gets it for new reasons.
+    MIGRATION_ERROR_REASON_UNSPECIFIED = 0;
+
+    // ----- An attempt or an action failed -----
+
+    // The nodes or the VMs do not match. An item for each difference, with the
+    // values of the source (expected) and of the destination (actual).
+    MIGRATION_ERROR_REASON_INCOMPATIBLE = 1;
+    // The other node was not ready in time. The item names the step.
+    MIGRATION_ERROR_REASON_SETUP_TIMEOUT = 2;
+    // The connection was lost, or the other node was silent for too long. The
+    // item names the connection.
+    MIGRATION_ERROR_REASON_CONNECTION_LOST = 3;
+    // The other node sent invalid data. The item names the channel.
+    MIGRATION_ERROR_REASON_PROTOCOL_VIOLATION = 4;
+    // The state of the VM could not be saved. An item for each state unit that
+    // failed.
+    MIGRATION_ERROR_REASON_SAVE_FAILED = 5;
+    // External resources could not be released. An item for each resource.
+    MIGRATION_ERROR_REASON_RELEASE_FAILED = 6;
+    // External resources could not be opened. An item for each resource.
+    MIGRATION_ERROR_REASON_RESOURCE_UNAVAILABLE = 7;
+    // The state of the VM could not be restored. An item for each state unit
+    // that failed.
+    MIGRATION_ERROR_REASON_RESTORE_FAILED = 8;
+    // The VM worker terminated. The item contains its error.
+    MIGRATION_ERROR_REASON_WORKER_TERMINATED = 9;
+    // The destination could not decode the state.
+    MIGRATION_ERROR_REASON_STATE_INVALID = 10;
+    // The other node is connected, but did not complete a step in time. The item
+    // names the step.
+    MIGRATION_ERROR_REASON_PEER_TIMEOUT = 11;
+    // The guest changed its power state. See `guest_event`.
+    MIGRATION_ERROR_REASON_GUEST_INITIATED = 12;
+    // A client ended the attempt. On the node where this happened, the item
+    // names the call.
+    MIGRATION_ERROR_REASON_CANCELLED = 13;
+    // The VM worker did not stop in time. This process is not usable any more.
+    MIGRATION_ERROR_REASON_WORKER_NOT_STOPPED = 14;
+    // The guest memory could not be read or written. The item names the range.
+    MIGRATION_ERROR_REASON_GUEST_MEMORY_ACCESS = 15;
+    // The destination could not create the devices of the VM.
+    MIGRATION_ERROR_REASON_DEVICE_SETUP_FAILED = 16;
+    // An error in OpenVMM.
+    MIGRATION_ERROR_REASON_INTERNAL = 17;
+
+    // ----- A call was rejected, and had no effect -----
+
+    // This host or build does not support migration.
+    MIGRATION_ERROR_REASON_NOT_SUPPORTED = 100;
+    // The item names a field that must be set. It can also contain a value that
+    // this version does not know.
+    MIGRATION_ERROR_REASON_MISSING_FIELD = 101;
+    // The item names a field with an invalid value.
+    MIGRATION_ERROR_REASON_INVALID_VALUE = 102;
+    // An item for each socket that cannot be used.
+    MIGRATION_ERROR_REASON_SOCKET_NOT_USABLE = 103;
+    // StartMigration was already called with this migration ID.
+    MIGRATION_ERROR_REASON_MIGRATION_ID_IN_USE = 104;
+    // The latest attempt has another migration ID.
+    MIGRATION_ERROR_REASON_MIGRATION_ID_UNKNOWN = 105;
+    MIGRATION_ERROR_REASON_NO_VM = 106;
+    // The item contains the state of the VM.
+    MIGRATION_ERROR_REASON_INVALID_VM_STATE = 107;
+    // An item for each setting of the VM that does not support migration.
+    MIGRATION_ERROR_REASON_UNSUPPORTED_VM = 108;
+    // The devices or the memory size were changed after the creation of the VM.
+    // The item names the call.
+    MIGRATION_ERROR_REASON_DEVICES_CHANGED = 109;
+    // The role does not match the VM.
+    MIGRATION_ERROR_REASON_ROLE_MISMATCH = 110;
+    // The item contains the ID of the active attempt.
+    MIGRATION_ERROR_REASON_MIGRATION_ACTIVE = 111;
+    // The VM waits for StartMigration or for the transfer.
+    MIGRATION_ERROR_REASON_WAITING_FOR_MIGRATION = 112;
+    // The item contains the accepted actions.
+    MIGRATION_ERROR_REASON_ACTION_NOT_ACCEPTED = 113;
+    // It is too late for a cancellation.
+    MIGRATION_ERROR_REASON_TRANSFER_COMPLETED = 114;
+    MIGRATION_ERROR_REASON_TOO_MANY_WAITERS = 115;
+    // The previous VM is not stopped yet.
+    MIGRATION_ERROR_REASON_STOP_PENDING = 116;
+}
+
+// How the guest changed its power state.
+enum MigrationGuestEvent {
+    // The error has another reason.
+    MIGRATION_GUEST_EVENT_UNSPECIFIED = 0;
+    MIGRATION_GUEST_EVENT_SHUTDOWN = 1;
+    MIGRATION_GUEST_EVENT_RESET = 2;
+    MIGRATION_GUEST_EVENT_HIBERNATE = 3;
+    // The item names the virtual processor.
+    MIGRATION_GUEST_EVENT_CRASH = 4;
+    MIGRATION_GUEST_EVENT_WATCHDOG_TIMEOUT = 5;
+    // A debugger stopped the guest.
+    MIGRATION_GUEST_EVENT_DEBUG_STOP = 6;
+}
+
+enum MigrationNode {
+    // For example if the connection between the nodes was lost.
+    MIGRATION_NODE_UNSPECIFIED = 0;
+    MIGRATION_NODE_SOURCE = 1;
+    MIGRATION_NODE_DESTINATION = 2;
+}
+
+// Describes a failure completely. It is a part of the status, and of the details
+// of the RPC status if a migration call fails.
+message MigrationError {
+    MigrationErrorReason reason = 1;
+    // The node on which the error occurred.
+    MigrationNode node = 2;
+    // The phase of this node when it learned of the error.
+    MigrationPhase phase = 3;
+    // What failed, in one sentence. Clients must not interpret it.
+    string message = 4;
+    // Each part that failed.
+    repeated MigrationErrorItem items = 5;
+    // The number of items that the other node did not send, because they exceed
+    // the size limit. Its own status contains them.
+    uint32 omitted_items = 6;
+    // Only for the reason GUEST_INITIATED.
+    MigrationGuestEvent guest_event = 7;
+}
+
+// A part that failed.
+message MigrationErrorItem {
+    // For example a state unit, a field of the request, or a socket.
+    string name = 1;
+    // The exact error, with all of its causes. Clients must not interpret it.
+    string error = 2;
+    // The required and the actual value, if the error is about a value.
+    optional string expected = 3;
+    optional string actual = 4;
+    // The error code of the operating system: errno or a Windows error code.
+    optional int32 os_error = 5;
+}
+
+// New kinds can be added. Clients must ignore kinds that they do not know.
+enum MigrationEventKind {
+    MIGRATION_EVENT_KIND_UNSPECIFIED = 0;
+    // Both nodes are ready to transfer the VM.
+    MIGRATION_EVENT_KIND_SETUP_DONE = 1;
+    // The source started to send guest memory.
+    MIGRATION_EVENT_KIND_MEMORY_TRANSFER_STARTED = 2;
+    // The source sent all guest memory once. The blackout can start soon.
+    MIGRATION_EVENT_KIND_FIRST_MEMORY_PASS_DONE = 3;
+    // The source stopped the VM.
+    MIGRATION_EVENT_KIND_BLACKOUT_STARTED = 4;
+    // The client can transfer the ownership of the shared resources.
+    MIGRATION_EVENT_KIND_OWNERSHIP_TRANSFER_READY = 5;
+    // The transfer ended. See the result in the status.
+    MIGRATION_EVENT_KIND_TRANSFER_ENDED = 6;
+    // The VM continues on this node.
+    MIGRATION_EVENT_KIND_BLACKOUT_ENDED = 7;
+    // The attempt ended on this node. This is the last event.
+    MIGRATION_EVENT_KIND_ENDED = 8;
+}
+
+message MigrationEvent {
+    // Increases by 1 with each event of the attempt.
+    uint64 sequence = 1;
+    MigrationEventKind kind = 2;
+    // The time of the event on this node, in milliseconds since the Unix epoch.
+    uint64 time_unix_ms = 3;
+    // The status directly after the event.
+    MigrationStatus status = 4;
+}
+
+message WaitMigrationEventsRequest {
+    string migration_id = 1;
+    // Return only events with a higher sequence number. 0 returns all.
+    uint64 after_sequence = 2;
+    // How long to wait if there is no such event. The server limits the value.
+    uint32 max_wait_ms = 3;
+}
+
+message WaitMigrationEventsResponse {
+    // In ascending order. Empty if the wait time ended.
+    repeated MigrationEvent events = 1;
+    // The current status.
+    MigrationStatus status = 2;
 }

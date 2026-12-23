@@ -34,6 +34,17 @@ mod grpc {
     }
 
     impl std::error::Error for Code {}
+
+    impl Status {
+        /// Adds a message to the details. `name` is its full protobuf name.
+        pub fn with_detail(mut self, name: &str, message: &impl prost::Message) -> Self {
+            self.details.push(prost_types::Any {
+                type_url: format!("type.googleapis.com/{name}"),
+                value: message.encode_to_vec(),
+            });
+            self
+        }
+    }
 }
 
 /// A generic RPC value.

@@ -38,6 +38,15 @@ impl Resource for OwnedHandle {
     fn duplicate(&self) -> io::Result<Self> {
         self.try_clone()
     }
+
+    /// Closes a socket with `closesocket`, and other handles normally.
+    ///
+    /// Winsock keeps state for each handle value that it has seen. If
+    /// `CloseHandle` closes a socket, the state stays, and is applied to the
+    /// next socket that gets the same value.
+    fn close(self) {
+        let _ = pal::windows::socket::into_socket(self);
+    }
 }
 
 /// A handle-passing connection.
@@ -91,6 +100,7 @@ mod tests {
     use std::io::Read as _;
     use std::io::Write as _;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::AsRawSocket;
     use test_with_tracing::test;
 
     /// A blocking client, as an external process would implement.
@@ -177,5 +187,40 @@ mod tests {
         drop(client);
         futures::executor::block_on(task).unwrap();
         registry.resolve("t1").unwrap_err();
+    }
+
+    /// The values of closed handles are used again. State that Winsock keeps for
+    /// a closed socket must not affect the next one.
+    #[test]
+    fn closed_sockets_do_not_affect_new_ones() {
+        let registry = ResourceRegistry::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Returns whether the server considers the socket as connected.
+        let is_connected = |socket: &dyn AsRawSocket| {
+            let value = socket.as_raw_socket().to_le_bytes();
+            let passed = Connection::decode_inline(&value).unwrap().unwrap();
+            registry.register("s".into(), passed).unwrap();
+            let result = registry.take_all(&["s".into()], |passed| {
+                let socket = pal::windows::socket::as_socket(passed)?;
+                socket2::SockRef::from(&socket).peer_addr()?;
+                Ok(())
+            });
+            // An unusable socket stays registered.
+            registry.deregister("s");
+            match result {
+                Ok(sockets) => {
+                    sockets.into_iter().for_each(Resource::close);
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        // Exist before, so that only the duplicates use the values again.
+        let _peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        for round in 0..100 {
+            assert!(!is_connected(&listener), "round {round}");
+            assert!(is_connected(&socket), "round {round}");
+        }
     }
 }
