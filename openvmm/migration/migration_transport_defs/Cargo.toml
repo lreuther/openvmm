@@ -1,0 +1,20 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "migration_transport_defs"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport_protocol.workspace = true
+
+mesh = { workspace = true, features = ["socket2"] }
+
+socket2.workspace = true
+
+[dev-dependencies]
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,66 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Data transport for live migration.
+//!
+//! The transport moves opaque messages and guest memory between the source and
+//! the destination of a live migration. It knows nothing about the migration
+//! itself: passes, dirty pages, ownership of the VM and recovery belong to the
+//! orchestration that uses the transport.
+//!
+//! # Layers
+//!
+//! - The message layer provides instances, channels, buffers, requests and
+//!   signals.
+//! - The synchronization layer provides receive windows, acknowledgements,
+//!   in-order delivery and generation barriers.
+//! - A [backend] moves frames between the nodes, e.g. over TCP. A
+//!   migration selects its backend through the [registry].
+//!
+//! # Trust
+//!
+//! The peer is not trusted. Invalid data from the peer fails the instance and
+//! never causes a panic.
+
+pub mod backend;
+pub mod buffer;
+mod config;
+mod error;
+mod message;
+pub mod registry;
+mod wake;
+
+pub use config::AckPolicy;
+pub use config::ChannelConfig;
+pub use config::ChannelId;
+pub use config::ChannelKey;
+pub use config::CompressionOverride;
+pub use config::CompressionPolicy;
+pub use config::InstanceConfig;
+pub use config::InstanceLimits;
+pub use config::InstanceTimeouts;
+pub use config::ReceiveConfig;
+pub use config::SendConfig;
+pub use config::Threading;
+pub use error::AbortReason;
+pub use error::ChannelOpenError;
+pub use error::ChannelViolation;
+pub use error::FatalError;
+pub use error::ProtocolError;
+pub use error::SetupError;
+pub use error::TransportError;
+pub use message::GuestRange;
+pub use message::Message;
+pub use message::Segment;
+pub use message::SendBuffer;
+pub use message::SendOptions;
+pub use migration_transport_defs::Role;
+pub use migration_transport_protocol::block::BlockSize;
+pub use migration_transport_protocol::capability::ConnectionPolicy;
+pub use migration_transport_protocol::capability::PlacementOrdering;
+pub use migration_transport_protocol::capability::ProtectionPolicy;
+pub use migration_transport_protocol::control::AbortScope;
+pub use migration_transport_protocol::control::ChannelProtection;
+pub use migration_transport_protocol::control::GuestMemoryMode;
+pub use migration_transport_protocol::control::RejectReason;
+pub use migration_transport_protocol::control::TrafficClass;
