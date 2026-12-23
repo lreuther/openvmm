@@ -40,6 +40,7 @@ macro_rules! backend_conformance_tests {
         $crate::backend_conformance_tests! {
             $factory:
             delivers_frames_of_all_sizes,
+            skips_discarded_payloads,
             delivers_messages_of_many_channels_exactly_once,
             delivers_control_frames_in_order,
             control_frames_overtake_bulk_frames,

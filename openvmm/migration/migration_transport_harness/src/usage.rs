@@ -63,6 +63,12 @@ impl Usage {
     }
 }
 
+/// Returns the number of threads of this process.
+#[cfg(windows)]
+pub(crate) fn thread_count() -> Option<u64> {
+    platform::thread_count()
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use super::ThreadUsage;
@@ -214,6 +220,10 @@ mod platform {
             name
         };
         Ok((name, thread_usage(user, kernel)))
+    }
+
+    pub fn thread_count() -> Option<u64> {
+        Some(thread_ids().ok()?.len() as u64)
     }
 
     pub fn now() -> Option<Usage> {

@@ -35,6 +35,7 @@ use crate::backend::PeerReceive;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::core::Core;
+use crate::metrics;
 use crate::stats::ChannelCounters;
 use crate::sync::receive::AckRule;
 use crate::sync::receive::AckTime;
@@ -244,6 +245,26 @@ impl ChannelShared {
         }
     }
 
+    /// Emits what happened since the last call.
+    pub fn emit_metrics(&self) {
+        let _entered = self.span.enter();
+        metrics::emit_channel(
+            self.core.config.role,
+            &self.key,
+            self.config.class,
+            &self.counters.reported,
+            || {
+                let mut stats = self.stats();
+                let state = self.state.lock();
+                if state.retired || state.failed {
+                    // The last value of a gauge remains.
+                    stats.outstanding = 0;
+                }
+                stats
+            },
+        );
+    }
+
     fn io(&self) -> &Arc<dyn BackendIo> {
         self.core.io()
     }
@@ -294,14 +315,13 @@ impl ChannelShared {
             match (token, kind) {
                 (CompletionToken::Message { sequence, .. }, None) => {
                     // The peer will not answer a request that it did not get.
-                    let error = state
-                        .send
-                        .closed()
-                        .cloned()
-                        .unwrap_or(TransportError::ChannelReset);
-                    state
-                        .send
-                        .end_request(sequence, Outcome::Failed(error), &mut wakes);
+                    // If the direction has not failed, another thread is about to
+                    // report a failure of the instance, which ends all requests.
+                    if let Some(error) = state.send.failure().cloned() {
+                        state
+                            .send
+                            .end_request(sequence, Outcome::Failed(error), &mut wakes);
+                    }
                 }
                 (CompletionToken::Message { sequence, .. }, Some(CompletionKind::Placed)) => {
                     state.send.on_message_placed(sequence, &mut wakes);
@@ -457,6 +477,7 @@ impl ChannelShared {
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);
+        self.emit_metrics();
         tracing::debug!(parent: &self.span, "channel is closed");
         self.core.try_goodbye();
         self.check_unbound();

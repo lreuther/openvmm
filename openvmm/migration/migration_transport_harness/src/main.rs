@@ -8,10 +8,13 @@
 
 use clap::Parser;
 use migration_transport_harness::BackendKind;
-use migration_transport_harness::RunReport;
+use migration_transport_harness::FaultOptions;
 use migration_transport_harness::TransportOptions;
+use migration_transport_harness::WorkloadKind;
 use migration_transport_harness::WorkloadOptions;
 use pal_async::DefaultPool;
+use serde::Serialize;
+use std::fmt::Display;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,6 +34,8 @@ enum Cli {
         #[clap(flatten)]
         workload: WorkloadOptions,
         #[clap(flatten)]
+        faults: FaultOptions,
+        #[clap(flatten)]
         output: Output,
     },
     /// Run the destination in another process on this computer
@@ -39,6 +44,8 @@ enum Cli {
         transport: TransportOptions,
         #[clap(flatten)]
         workload: WorkloadOptions,
+        #[clap(flatten)]
+        faults: FaultOptions,
         #[clap(flatten)]
         output: Output,
     },
@@ -75,7 +82,7 @@ struct Output {
 }
 
 impl Output {
-    fn write(&self, report: &RunReport) -> anyhow::Result<()> {
+    fn write(&self, report: &(impl Serialize + Display)) -> anyhow::Result<()> {
         let json = serde_json::to_string_pretty(report)?;
         match &self.json {
             Some(path) if path.as_os_str() == "-" => println!("{json}"),
@@ -102,8 +109,16 @@ fn main() -> anyhow::Result<()> {
             backend,
             transport,
             workload,
+            faults,
             output,
         } => {
+            if workload.workload == WorkloadKind::Faults {
+                let report = migration_transport_harness::run_loopback_faults(
+                    driver, backend, &transport, &workload, &faults,
+                )
+                .await?;
+                return output.write(&report);
+            }
             let report = migration_transport_harness::run_loopback(
                 Arc::new(driver),
                 backend,
@@ -116,8 +131,16 @@ fn main() -> anyhow::Result<()> {
         Cli::Local {
             transport,
             workload,
+            faults,
             output,
         } => {
+            if workload.workload == WorkloadKind::Faults {
+                let report = migration_transport_harness::run_local_faults(
+                    driver, None, &transport, &workload, &faults,
+                )
+                .await?;
+                return output.write(&report);
+            }
             let report = migration_transport_harness::run_local(
                 Arc::new(driver),
                 None,

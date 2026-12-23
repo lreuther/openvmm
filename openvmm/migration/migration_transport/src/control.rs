@@ -487,7 +487,10 @@ mod tests {
         queue.send_urgent(&ControlMessage::Ping { nonce: 1 });
         assert_eq!(next(&queue, &pools), Some((FrameType::PING, 1)));
         assert_eq!(next(&queue, &pools), Some((FrameType::GOODBYE, 0)));
-        queue.send_urgent(&ControlMessage::Pong { nonce: 2 });
+        queue.send_urgent(&ControlMessage::Pong {
+            nonce: 2,
+            received: &[],
+        });
         queue.send_internal(&signal(3));
         assert!(matches!(queue.next(&pools).now_or_never(), Some(None)));
     }
@@ -543,8 +546,14 @@ mod tests {
         let mut waiting = std::pin::pin!(queue.next(&pools));
         assert!(waiting.as_mut().now_or_never().is_none());
 
-        queue.send_urgent(&ControlMessage::Pong { nonce: 1 });
-        queue.send_urgent(&ControlMessage::Pong { nonce: 2 });
+        queue.send_urgent(&ControlMessage::Pong {
+            nonce: 1,
+            received: &[],
+        });
+        queue.send_urgent(&ControlMessage::Pong {
+            nonce: 2,
+            received: &[],
+        });
         queue.send_urgent(&ControlMessage::Abort { code: 3, text: "" });
         let (entry, _abort_buffer) = waiting.now_or_never().unwrap().unwrap();
         assert_eq!(entry.frame_type, FrameType::ABORT);

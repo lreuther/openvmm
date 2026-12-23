@@ -7,6 +7,8 @@
 
 use migration_transport_harness::BackendKind;
 use migration_transport_harness::ByteSize;
+use migration_transport_harness::FaultKind;
+use migration_transport_harness::FaultReport;
 use migration_transport_harness::Fill;
 use migration_transport_harness::RunReport;
 use migration_transport_harness::TransportOptions;
@@ -20,6 +22,7 @@ use pal_async::DefaultDriver;
 use pal_async::async_test;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use test_with_tracing::test;
 
@@ -148,6 +151,115 @@ async fn latency_under_load(driver: DefaultDriver) {
     let result = run_loopback(Arc::new(driver), BackendKind::Tcp, &transport, &workload).await;
     let error = format!("{:#}", result.err().unwrap());
     assert!(error.contains("exceeded the bounds"), "{error}");
+}
+
+#[async_test]
+async fn state_of_many_units(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::State,
+        passes: 2,
+        ..Default::default()
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(2), &workload)
+            .await
+            .unwrap();
+        assert_eq!(report.source.times["state of a unit"].count, 2 * 42);
+        assert_eq!(report.source.messages, report.destination.messages);
+        assert_eq!(report.source.data_bytes, report.destination.data_bytes);
+        assert!(report.source.data_bytes > 4 * MIB);
+    }
+}
+
+#[async_test]
+async fn destination_requests_memory(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::Pull,
+        message_size: ByteSize(64 * 1024),
+        range_size: Some(ByteSize(4096)),
+        ..memory(32 * MIB)
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(2), &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        check(&report);
+        let times = &report.destination.times["answers to requests for memory"];
+        assert_eq!(times.count, report.source.messages);
+    }
+}
+
+/// The destination checks that no state arrives before its guest memory.
+#[async_test]
+async fn generations_under_load(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        workload: WorkloadKind::Generations,
+        generations: 30,
+        ..memory(32 * MIB)
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &connections(3), &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        assert_eq!(report.source.times["start of a generation"].count, 30);
+        assert_eq!(report.source.messages, report.destination.messages);
+        assert!(report.source.data_bytes >= 32 * MIB);
+    }
+}
+
+/// Runs the workload "faults" in its own process, because it checks that the
+/// process leaks no resources.
+fn run_faults(args: &str) -> FaultReport {
+    let output = Command::new(env!("CARGO_BIN_EXE_migration_transport_harness"))
+        .args(args.split(' '))
+        .args(["--workload", "faults", "--json", "-"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{args}: {error}");
+    let report: FaultReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report.resources.is_some(),
+        cfg!(any(target_os = "linux", windows))
+    );
+    report
+}
+
+#[test]
+fn faults_are_detected() {
+    let faults = "connection-loss,stalled-connection,stalled-peer";
+    for backend in ["tcp", "memory"] {
+        let report = run_faults(&format!(
+            "loopback --backend {backend} --connections 3 --passes 6 --faults {faults}"
+        ));
+        assert_eq!(report.rounds.values().sum::<u64>(), 6);
+        // Both nodes detect a fault, unless it had no effect.
+        let detections = report.detection.values().map(|times| times.count);
+        assert_eq!(detections.sum::<u64>(), 2 * (6 - report.unused_connections));
+    }
+}
+
+/// An abort must not cause a failure, even if the computer is slow.
+#[test]
+fn aborts_are_no_failures() {
+    let timeouts = "--ping-interval-ms 1000 --liveness-ms 15000 --progress-ms 15000";
+    for backend in ["tcp --compress", "memory"] {
+        let report = run_faults(&format!(
+            "loopback --backend {backend} --connections 2 --passes 10 --faults abort {timeouts}"
+        ));
+        assert_eq!(report.rounds[&FaultKind::Abort], 10);
+    }
+}
+
+#[test]
+fn terminated_process_is_detected() {
+    let report = run_faults("local --connections 2 --passes 6");
+    assert_eq!(report.detection[&FaultKind::PeerTermination].count, 6);
 }
 
 /// The destination is another process, which gets its sockets through mesh.

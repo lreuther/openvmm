@@ -17,6 +17,7 @@ use crate::FailureDetection;
 use crate::FatalError;
 use crate::InstanceConfig;
 use crate::InstanceStats;
+use crate::MAX_TRACE_CONTEXT_LEN;
 use crate::NegotiatedConfig;
 use crate::ProtectionPolicy;
 use crate::SetupError;
@@ -46,6 +47,7 @@ use inspect::Inspect;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
+use migration_transport_protocol::control::MAX_CONNECTIONS;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
 use pal_async::timer::PolledTimer;
 use std::sync::Arc;
@@ -72,6 +74,10 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
             "the backend has too many connections",
         ),
         (
+            backend.connections as usize <= MAX_CONNECTIONS,
+            "the protocol does not support so many connections",
+        ),
+        (
             limits.max_message_size != 0 && limits.max_message_size <= backend.max_frame_payload,
             "the backend does not support the maximum message size",
         ),
@@ -86,6 +92,13 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
                     .latency_probes
                     .is_none_or(|probes| !probes.interval.is_zero()),
             "intervals must not be zero",
+        ),
+        (
+            config
+                .trace_context
+                .as_ref()
+                .is_none_or(|context| context.len() <= MAX_TRACE_CONTEXT_LEN),
+            "the trace context is too long",
         ),
         (
             config.codec_threads != 0 || config.compression == CompressionPolicy::Off,
@@ -262,7 +275,7 @@ impl TransportInstance {
     }
 
     /// Changes how the instance detects failures, for example to detect them
-    /// earlier while the VM does not run.
+    /// earlier with [`FailureDetection::BLACKOUT`] while the VM does not run.
     ///
     /// The settings apply only to this node.
     pub fn set_failure_detection(&self, detection: FailureDetection) -> Result<(), TransportError> {

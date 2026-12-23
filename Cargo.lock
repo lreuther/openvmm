@@ -5091,6 +5091,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
+ "tracing-subscriber",
  "zerocopy",
 ]
 
@@ -5126,6 +5127,7 @@ dependencies = [
  "fs-err",
  "futures",
  "guestmem",
+ "inspect",
  "mesh",
  "mesh_process",
  "migration_transport",
@@ -5133,6 +5135,7 @@ dependencies = [
  "migration_transport_loopback",
  "migration_transport_tcp",
  "pal_async",
+ "parking_lot",
  "serde",
  "serde_json",
  "test_with_tracing",

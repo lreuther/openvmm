@@ -100,17 +100,21 @@ impl Permits {
     }
 }
 
-/// Reports a unit when all its placements are done.
-pub(crate) struct PendingUnit(Mutex<Option<SendUnit>>);
+/// A part of a unit, i.e. a placement or the frames for the connection.
+///
+/// The unit is reported when all parts are done. If a part is dropped before,
+/// the unit has failed.
+#[derive(Clone)]
+pub(crate) struct UnitPart(Option<Arc<Mutex<Option<SendUnit>>>>);
 
-impl PendingUnit {
-    pub fn new(unit: SendUnit) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(Some(unit))))
+impl UnitPart {
+    pub fn new(unit: SendUnit) -> Self {
+        Self(Some(Arc::new(Mutex::new(Some(unit)))))
     }
 
-    /// Reports success if this is the last reference.
-    pub fn done(self: Arc<Self>) {
-        if let Some(Self(unit)) = Arc::into_inner(self)
+    /// Reports success if this is the last part.
+    pub fn done(mut self) {
+        if let Some(unit) = self.0.take().and_then(Arc::into_inner)
             && let Some(unit) = unit.into_inner()
         {
             unit.complete();
@@ -118,11 +122,19 @@ impl PendingUnit {
     }
 }
 
+impl Drop for UnitPart {
+    fn drop(&mut self) {
+        let unit = self.0.take().and_then(|unit| unit.lock().take());
+        // Reports the failure without the lock.
+        drop(unit);
+    }
+}
+
 /// Guest memory on its way to the peer.
 pub(crate) struct Placement {
     pub id: u64,
     pub content: Vec<(GuestRange, Vec<u8>)>,
-    pub unit: Arc<PendingUnit>,
+    pub unit: UnitPart,
 }
 
 /// A frame that arrived before its placements.
@@ -289,6 +301,8 @@ impl PlacementLink {
             if result.is_ok() {
                 self.finish(placement.id);
                 placement.unit.done();
+            } else {
+                drop(placement);
             }
             self.update(|state| state.busy -= 1);
             result?;

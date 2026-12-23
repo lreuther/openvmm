@@ -46,9 +46,27 @@ struct Head {
 
 #[repr(C)]
 #[derive(Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct Range {
+pub struct Range {
     gpa: U64,
     len: U64,
+}
+
+impl Range {
+    pub fn get(&self) -> GuestRange {
+        GuestRange {
+            gpa: self.gpa.get(),
+            len: self.len.get(),
+        }
+    }
+}
+
+impl From<GuestRange> for Range {
+    fn from(range: GuestRange) -> Self {
+        Self {
+            gpa: range.gpa.into(),
+            len: range.len.into(),
+        }
+    }
 }
 
 /// How the memory is divided into messages.
@@ -122,19 +140,16 @@ impl Layout {
     }
 }
 
-async fn open_channels(
+async fn open(
     instance: &TransportInstance,
-    options: &WorkloadOptions,
+    index: u32,
     config: ChannelConfig,
-) -> anyhow::Result<Vec<Channel>> {
-    let open = async |index| {
-        let key = ChannelKey::new(&format!("memory/{index}"))?;
-        instance
-            .open_channel(&key, config)
-            .await
-            .context("failed to open a memory channel")
-    };
-    futures::future::try_join_all((0..options.channels).map(open)).await
+) -> anyhow::Result<Channel> {
+    let key = ChannelKey::new(&format!("memory/{index}"))?;
+    instance
+        .open_channel(&key, config)
+        .await
+        .context("failed to open a memory channel")
 }
 
 /// The source of the memory.
@@ -151,8 +166,8 @@ impl Source {
     pub fn new(options: &WorkloadOptions) -> anyhow::Result<Self> {
         let layout = Layout::new(options)?;
         anyhow::ensure!(
-            options.channels != 0 && options.writers != 0 && options.passes != 0,
-            "the number of channels, writers and passes must not be zero"
+            options.channels != 0 && options.writers != 0,
+            "the number of channels and writers must not be zero"
         );
         let size = options.size.0 as usize;
         let memory = memory::allocate(size, &options.fill)?;
@@ -167,8 +182,11 @@ impl Source {
         })
     }
 
-    /// Sends the memory.
-    pub async fn run(&self, instance: &TransportInstance) -> anyhow::Result<NodeReport> {
+    pub async fn open_channel(
+        &self,
+        instance: &TransportInstance,
+        index: u32,
+    ) -> anyhow::Result<Channel> {
         let config = ChannelConfig {
             receive: ReceiveConfig::none(),
             send: SendConfig {
@@ -178,12 +196,31 @@ impl Source {
             guest_memory: GuestMemoryMode::Buffered,
             ..Default::default()
         };
-        let channels = open_channels(instance, &self.options, config).await?;
+        open(instance, index, config).await
+    }
+
+    /// Returns the number of messages that contain the whole memory.
+    pub fn messages(&self) -> u64 {
+        self.layout.messages()
+    }
+
+    /// Returns the size of the memory in a message.
+    pub fn message_bytes(&self, message: u64) -> u64 {
+        self.layout.message(message).map(|range| range.len).sum()
+    }
+
+    /// Sends the memory.
+    pub async fn run(&self, instance: &TransportInstance) -> anyhow::Result<NodeReport> {
+        let channels = (0..self.options.channels).map(|index| self.open_channel(instance, index));
+        let channels = futures::future::try_join_all(channels).await?;
         let measurement = Measurement::start(instance);
         let send = async |(index, channel): (u64, Channel)| {
             let (sender, mut receiver) = channel.split();
+            let step = self.options.channels as usize;
             for _ in 0..self.options.passes {
-                self.send(&sender, index).await?;
+                for message in (index..self.messages()).step_by(step) {
+                    self.send(&sender, message).await?;
+                }
             }
             sender.finish().await?;
             let seconds = measurement.seconds();
@@ -200,30 +237,35 @@ impl Source {
         ))
     }
 
-    /// Sends the part of the memory that belongs to a channel.
-    async fn send(&self, sender: &ChannelSender, channel: u64) -> anyhow::Result<()> {
-        let mut head = Vec::new();
-        let step = self.options.channels as usize;
-        for message in (channel..self.layout.messages()).step_by(step) {
-            let ranges = self.layout.message(message);
-            head.clear();
-            let range_count = ranges.clone().count() as u64;
-            head.extend_from_slice(
-                Head {
-                    range_count: range_count.into(),
-                }
-                .as_bytes(),
-            );
-            for range in ranges.clone() {
-                let range = Range {
-                    gpa: range.gpa.into(),
-                    len: range.len.into(),
-                };
-                head.extend_from_slice(range.as_bytes());
+    /// Returns the size of the list of ranges in the largest message.
+    pub fn head_size(&self) -> u32 {
+        self.layout.head_size()
+    }
+
+    /// Sends a message.
+    pub async fn send(&self, sender: &ChannelSender, message: u64) -> anyhow::Result<()> {
+        self.send_ranges(sender, self.layout.message(message)).await
+    }
+
+    /// Sends ranges of the memory in one message.
+    pub async fn send_ranges(
+        &self,
+        sender: &ChannelSender,
+        ranges: impl Iterator<Item = GuestRange> + Clone,
+    ) -> anyhow::Result<()> {
+        let mut head = Vec::with_capacity(self.layout.head_size() as usize);
+        let range_count = ranges.clone().count() as u64;
+        head.extend_from_slice(
+            Head {
+                range_count: range_count.into(),
             }
-            let message = Message::new().copy(&head).guest_ranges(ranges);
-            let _ticket = sender.send(message, &SendOptions::default()).await?;
+            .as_bytes(),
+        );
+        for range in ranges.clone() {
+            head.extend_from_slice(Range::from(range).as_bytes());
         }
+        let message = Message::new().copy(&head).guest_ranges(ranges);
+        let _ticket = sender.send(message, &SendOptions::default()).await?;
         Ok(())
     }
 }
@@ -249,17 +291,30 @@ impl Destination {
         })
     }
 
-    /// Receives the memory.
-    pub async fn run(&self, instance: &TransportInstance) -> anyhow::Result<NodeReport> {
+    pub async fn open_channel(
+        &self,
+        instance: &TransportInstance,
+        index: u32,
+        in_order: bool,
+    ) -> anyhow::Result<Channel> {
         let message_size =
             u32::try_from(self.options.message_size.0).context("message size is too large")?;
+        let mut receive = ReceiveConfig::window(self.options.window, message_size);
+        receive.in_order = in_order;
         let config = ChannelConfig {
-            receive: ReceiveConfig::window(self.options.window, message_size),
+            receive,
             send: SendConfig::buffers(0),
             guest_memory: GuestMemoryMode::Buffered,
             ..Default::default()
         };
-        let channels = open_channels(instance, &self.options, config).await?;
+        open(instance, index, config).await
+    }
+
+    /// Receives the memory.
+    pub async fn run(&self, instance: &TransportInstance) -> anyhow::Result<NodeReport> {
+        let open = |index| self.open_channel(instance, index, false);
+        let channels = (0..self.options.channels).map(open);
+        let channels = futures::future::try_join_all(channels).await?;
         let measurement = Measurement::start(instance);
         let counts =
             futures::future::try_join_all(channels.into_iter().map(|c| self.receive(c))).await?;
@@ -320,20 +375,36 @@ impl Destination {
         Ok((messages, bytes.into_iter().sum()))
     }
 
-    /// Writes the content of a message to the memory.
     fn process(&self, message: ReceivedMessage) -> anyhow::Result<u64> {
         let bytes = self.write(message.data())?;
         message.ack();
         Ok(bytes)
     }
 
-    fn write(&self, data: &[u8]) -> anyhow::Result<u64> {
+    /// Returns the ranges of all messages that contain the whole memory.
+    pub fn messages(
+        &self,
+    ) -> anyhow::Result<impl Iterator<Item = impl Iterator<Item = GuestRange> + use<>> + use<>>
+    {
+        let layout = Layout::new(&self.options)?;
+        Ok((0..layout.messages()).map(move |message| layout.message(message)))
+    }
+
+    /// Writes the content of a message to the memory. Returns its size.
+    pub fn write(&self, data: &[u8]) -> anyhow::Result<u64> {
+        Ok(self.write_ranges(data)?.1)
+    }
+
+    /// Writes the content of a message to the memory. Returns the address of its
+    /// first range and its size.
+    pub fn write_ranges(&self, data: &[u8]) -> anyhow::Result<(u64, u64)> {
         let invalid = || anyhow::anyhow!("invalid message");
         let (head, data) = Head::read_from_prefix(data).map_err(|_| invalid())?;
         let count = usize::try_from(head.range_count.get())?;
         let (ranges, mut data) =
             <[Range]>::ref_from_prefix_with_elems(data, count).map_err(|_| invalid())?;
         let bytes = data.len() as u64;
+        let first = ranges.first().ok_or_else(invalid)?.gpa.get();
         for range in ranges {
             let len = usize::try_from(range.len.get())?;
             let (content, rest) = data.split_at_checked(len).ok_or_else(invalid)?;
@@ -343,7 +414,7 @@ impl Destination {
             data = rest;
         }
         anyhow::ensure!(data.is_empty(), "invalid message");
-        Ok(bytes)
+        Ok((first, bytes))
     }
 
     /// Compares the memory with the checksum of the source.

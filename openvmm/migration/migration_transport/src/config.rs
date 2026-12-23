@@ -16,6 +16,7 @@ use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::ChannelProtection;
 use migration_transport_protocol::control::GuestMemoryMode;
 use migration_transport_protocol::control::TrafficClass;
+use migration_transport_protocol::extension::MAX_EXTENSION_DATA;
 use pal_async::driver::SpawnDriver;
 use std::fmt;
 use std::fmt::Debug;
@@ -150,6 +151,9 @@ pub enum CompressionOverride {
     On,
 }
 
+/// The maximum length of a trace context, in bytes.
+pub const MAX_TRACE_CONTEXT_LEN: usize = MAX_EXTENSION_DATA;
+
 /// The configuration of an instance.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -182,6 +186,13 @@ pub struct InstanceConfig {
     /// How to measure the round trips of control frames under load. `None`
     /// disables the measurement.
     pub latency_probes: Option<LatencyProbes>,
+    /// A trace context for the peer, e.g. the value of the W3C header
+    /// `traceparent`. It has at most [`MAX_TRACE_CONTEXT_LEN`] bytes.
+    ///
+    /// The transport does not interpret it. The user of the peer gets it from
+    /// [`NegotiatedConfig::peer_trace_context`](crate::NegotiatedConfig), and can
+    /// then relate the traces of both nodes to each other.
+    pub trace_context: Option<Vec<u8>>,
     /// Limits of the instance.
     pub limits: InstanceLimits,
     /// Timeouts of the instance.
@@ -202,6 +213,7 @@ impl InstanceConfig {
             thread_placement: ThreadPlacement::default(),
             buffer_reservations: Vec::new(),
             latency_probes: None,
+            trace_context: None,
             limits: InstanceLimits::default(),
             timeouts: InstanceTimeouts::default(),
         }
@@ -287,10 +299,25 @@ pub struct FailureDetection {
     pub liveness: Duration,
     /// The time without progress of a connection that has data to send, or of a
     /// gap in a channel, after which the instance fails.
+    ///
+    /// If a connection stalls after it accepted the last message, the instance
+    /// learns of it from a probe. This takes up to two `ping_interval`s more.
     pub progress: Duration,
 }
 
 impl FailureDetection {
+    /// Settings for the time while the VM does not run.
+    ///
+    /// The instance fails after 5 seconds without data or progress. Shorter
+    /// timeouts could mistake a busy computer or network for a failure. The
+    /// instance detects each stall after at most 6.25 seconds, plus the round
+    /// trip time.
+    pub const BLACKOUT: Self = Self {
+        ping_interval: Duration::from_millis(500),
+        liveness: Duration::from_secs(5),
+        progress: Duration::from_secs(5),
+    };
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.ping_interval.is_zero() || self.progress.is_zero() {
             return Err("timeouts must not be zero");
@@ -378,6 +405,10 @@ pub struct ReceiveConfig {
     pub buffer_size: u32,
     /// The number of buffers, i.e. the receive window. With 0, the peer cannot
     /// send messages or requests.
+    ///
+    /// The peer can use the buffer of a message again only after this node
+    /// processed the message and all earlier ones, even if messages are delivered
+    /// in any order.
     pub buffer_count: u32,
     /// The number of buffers for responses to requests of this node. `None` is
     /// 2 for `Control`-class channels and 0 for other channels.

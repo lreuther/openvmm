@@ -9,10 +9,10 @@ use crate::PlacementEndpoint;
 use crate::link::Link;
 use crate::link::WireFrame;
 use crate::placement::HeldFrame;
-use crate::placement::PendingUnit;
 use crate::placement::Permits;
 use crate::placement::Placement;
 use crate::placement::PlacementLink;
+use crate::placement::UnitPart;
 use async_trait::async_trait;
 use guestmem::GuestMemory;
 use inspect::Inspect;
@@ -292,13 +292,13 @@ impl Shared {
                 Ok(frames) => frames,
                 Err(error) => return self.fail(error),
             };
-            // The placements hold references, so the unit completes after them.
-            let pending = PendingUnit::new(unit);
+            // The unit completes after its placements.
+            let part = UnitPart::new(unit);
             for (wire, placed) in frames {
                 if let Some((id, content)) = placed {
                     let len = content.iter().map(|(range, _)| range.len);
                     counters.bytes_sent.add(len.sum());
-                    let unit = pending.clone();
+                    let unit = part.clone();
                     self.placement()
                         .endpoint
                         .outgoing
@@ -316,7 +316,7 @@ impl Shared {
                     counters.frames_sent.increment();
                 }
             }
-            pending.done();
+            part.done();
             // Let other connections take frames, as if this one was busy.
             yield_now().await;
         }

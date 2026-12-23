@@ -43,7 +43,7 @@ fn write_times(f: &mut fmt::Formatter<'_>, name: &str, times: &Distribution) -> 
     }
     writeln!(
         f,
-        "round trips of {name}: median {:.0} us, 99% {:.0} us, 99.9% {:.0} us, \
+        "{name}: median {:.0} us, 99% {:.0} us, 99.9% {:.0} us, \
          maximum {:.0} us ({} samples)",
         times.p50, times.p99, times.p99_9, times.max, times.count,
     )
@@ -62,12 +62,15 @@ impl Display for RunReport {
         )?;
         write_times(
             f,
-            "control frames",
+            "round trips of control frames",
             &self.source.transport.control_round_trips,
         )?;
         if let Some(latency) = &self.latency {
-            write_times(f, "requests, idle", &latency.idle)?;
-            write_times(f, "requests, loaded", &latency.loaded)?;
+            write_times(f, "round trips of requests, idle", &latency.idle)?;
+            write_times(f, "round trips of requests, loaded", &latency.loaded)?;
+        }
+        for (name, times) in self.source.times.iter().chain(&self.destination.times) {
+            write_times(f, name, times)?;
         }
         let transport = &self.source.transport;
         if let Some((outbound, inbound)) = transport

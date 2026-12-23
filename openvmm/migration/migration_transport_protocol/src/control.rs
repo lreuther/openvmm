@@ -30,6 +30,11 @@ pub const MAX_ACK_ENTRIES: usize = MAX_CONTROL_PAYLOAD / size_of::<AckEntry>();
 pub const MAX_ABORT_CUT_ENTRIES: usize =
     (MAX_CONTROL_PAYLOAD - size_of::<AbortCutWire>()) / size_of::<AbortCutEntry>();
 
+/// The maximum number of connections, which is also the maximum number of entries
+/// in a `PONG` frame.
+pub const MAX_CONNECTIONS: usize =
+    (MAX_CONTROL_PAYLOAD - size_of::<U64>()) / size_of::<ReceiveProgress>();
+
 /// The maximum length of the payload of a signal, in bytes.
 pub const MAX_SIGNAL_PAYLOAD: usize = MAX_CONTROL_PAYLOAD - size_of::<CodeWire>();
 
@@ -192,6 +197,19 @@ pub struct AbortCutEntry {
     pub terminal_frames: U64,
 }
 
+/// What a node has received on a connection. An entry of a `PONG` frame.
+#[repr(C)]
+#[derive(
+    Debug, Copy, Clone, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+pub struct ReceiveProgress {
+    /// The number of complete frames.
+    pub frames: U64,
+    /// A value that changes when any data arrives, for example a part of a large
+    /// frame.
+    pub activity: U64,
+}
+
 /// A control message.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ControlMessage<'a> {
@@ -287,6 +305,9 @@ pub enum ControlMessage<'a> {
     Pong {
         /// The value of the `PING`.
         nonce: u64,
+        /// What the node has received on each connection, in the order of their
+        /// index.
+        received: &'a [ReceiveProgress],
     },
     /// See [`FrameType::GOODBYE`].
     Goodbye,
@@ -582,15 +603,15 @@ impl<'a> ControlMessage<'a> {
                     entries: reader.entries()?,
                 }
             }
-            FrameType::PING | FrameType::PONG => {
+            FrameType::PING => {
                 let nonce = reader.read::<U64>()?.get();
                 reader.finish()?;
-                if frame_type == FrameType::PING {
-                    Self::Ping { nonce }
-                } else {
-                    Self::Pong { nonce }
-                }
+                Self::Ping { nonce }
             }
+            FrameType::PONG => Self::Pong {
+                nonce: reader.read::<U64>()?.get(),
+                received: reader.entries()?,
+            },
             FrameType::GOODBYE => {
                 reader.finish()?;
                 Self::Goodbye
@@ -698,7 +719,11 @@ impl<'a> ControlMessage<'a> {
                 })?;
                 writer.write(entries)?;
             }
-            Self::Ping { nonce } | Self::Pong { nonce } => writer.write(&U64::from(nonce))?,
+            Self::Ping { nonce } => writer.write(&U64::from(nonce))?,
+            Self::Pong { nonce, received } => {
+                writer.write(&U64::from(nonce))?;
+                writer.write(received)?;
+            }
             Self::Goodbye => {}
         }
         Ok(writer.len())
@@ -838,7 +863,7 @@ mod tests {
             data_frames: 2.into(),
             terminal_frames: 3.into(),
         }];
-        let cases: [(ControlMessage<'_>, &[u8]); 12] = [
+        let cases: [(ControlMessage<'_>, &[u8]); 13] = [
             (
                 hello("abc"),
                 b"\x01\0\0\0\x02\0\0\0\x02\0\0\0\0\0\x03\0abc\0\0\0\0\0",
@@ -908,6 +933,16 @@ mod tests {
                   \x02\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0",
             ),
             (ControlMessage::Ping { nonce: 1 }, b"\x01\0\0\0\0\0\0\0"),
+            (
+                ControlMessage::Pong {
+                    nonce: 1,
+                    received: &[ReceiveProgress {
+                        frames: 2.into(),
+                        activity: 3.into(),
+                    }],
+                },
+                b"\x01\0\0\0\0\0\0\0\x02\0\0\0\0\0\0\0\x03\0\0\0\0\0\0\0",
+            ),
             (ControlMessage::Goodbye, b""),
         ];
         for (message, bytes) in cases {
@@ -932,6 +967,10 @@ mod tests {
             data_frames: 1.into(),
             terminal_frames: 1.into(),
         }; MAX_ABORT_CUT_ENTRIES + 1];
+        let received = [ReceiveProgress {
+            frames: 1.into(),
+            activity: 1.into(),
+        }; MAX_CONNECTIONS + 1];
         let text = "x".repeat(MAX_ABORT_TEXT + 1);
         let messages = |extra: usize| {
             [
@@ -941,6 +980,10 @@ mod tests {
                 ControlMessage::AbortCut {
                     last: false,
                     entries: &cut[..MAX_ABORT_CUT_ENTRIES + extra],
+                },
+                ControlMessage::Pong {
+                    nonce: 1,
+                    received: &received[..MAX_CONNECTIONS + extra],
                 },
                 ControlMessage::Signal {
                     code: 0,
@@ -997,7 +1040,7 @@ mod tests {
                 sequence: 6,
                 code: 7,
             },
-            ControlMessage::Pong { nonce: 1 },
+            ControlMessage::Ping { nonce: 1 },
         ] {
             let mut bytes = encode(&message);
             for len in 0..bytes.len() {

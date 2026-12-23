@@ -16,6 +16,9 @@ pub const MAX_EXTENSION_WORDS: u8 = 32;
 /// The maximum length of all extensions of a frame, in bytes.
 pub const MAX_EXTENSION_BYTES: usize = MAX_EXTENSION_WORDS as usize * WORD;
 
+/// The maximum length of the data of an extension, in bytes.
+pub const MAX_EXTENSION_DATA: usize = MAX_EXTENSION_BYTES - ENTRY_HEADER;
+
 const WORD: usize = 8;
 const ENTRY_HEADER: usize = 4;
 

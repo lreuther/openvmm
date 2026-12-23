@@ -91,6 +91,7 @@ pub(crate) struct Core {
     pub monitor: MonitorSettings,
     pub probes: Probes,
     pub connection_rates: Vec<Rates>,
+    pub reported: metrics::Reported,
     /// Set if the nodes negotiated compression.
     pub codec: OnceLock<Arc<Codec>>,
     io: OnceLock<Arc<dyn BackendIo>>,
@@ -106,6 +107,8 @@ struct State {
     phase: Phase,
     /// The protocol version, after the `HELLO` of the peer arrived.
     version: Option<u32>,
+    /// The trace context of the peer.
+    peer_trace_context: Option<Vec<u8>>,
     setup_error: Option<SetupError>,
     error: Option<Arc<FatalError>>,
     /// No channels are opened any more. `GOODBYE` follows the last channel.
@@ -170,6 +173,7 @@ impl Core {
             monitor: MonitorSettings::new(config.timeouts.failure_detection),
             probes: Probes::default(),
             connection_rates: (0..backend.connections).map(|_| Rates::default()).collect(),
+            reported: Default::default(),
             codec: OnceLock::new(),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
@@ -179,6 +183,7 @@ impl Core {
             state: Mutex::new(State {
                 phase: Phase::Negotiating,
                 version: None,
+                peer_trace_context: None,
                 setup_error: None,
                 error: None,
                 closing: false,
@@ -305,7 +310,6 @@ impl Core {
                 return false;
             }
             state.error = Some(error.clone());
-            state.stop = Some(Stop::Now);
             true
         });
         if !is_first {
@@ -327,6 +331,9 @@ impl Core {
         if let Some(codec) = self.codec.get() {
             codec.close();
         }
+        // This ends the codec and the backend, so all channels must know the
+        // error before.
+        self.update(|state| state.stop = Some(Stop::Now));
     }
 
     /// Ends the setup with an error. The peer still gets the frames that it
@@ -373,7 +380,11 @@ impl Core {
         .await
     }
 
-    fn handle_control(self: &Arc<Self>, message: ControlMessage<'_>) -> Result<(), ProtocolError> {
+    fn handle_control(
+        self: &Arc<Self>,
+        message: ControlMessage<'_>,
+        extensions: &Extensions<'_>,
+    ) -> Result<(), ProtocolError> {
         let frame_type = message.frame_type();
         let unexpected = Err(ProtocolError::UnexpectedFrame(frame_type));
         let (phase, version) = {
@@ -381,7 +392,7 @@ impl Core {
             if state.goodbye_received {
                 return unexpected;
             }
-            if state.stop.is_some() {
+            if state.stop.is_some() || state.error.is_some() {
                 return Ok(());
             }
             (state.phase, state.version)
@@ -393,6 +404,7 @@ impl Core {
                 role,
                 instance_id,
             } if phase == Phase::Negotiating && version.is_none() => {
+                self.state.lock().peer_trace_context = negotiation::trace_context(extensions);
                 self.handle_hello(PeerHello {
                     versions: (min_version, max_version),
                     role,
@@ -411,9 +423,13 @@ impl Core {
                 payload: payload.to_vec(),
             }),
             ControlMessage::Ping { nonce } => {
-                self.control.send_urgent(&ControlMessage::Pong { nonce });
+                let received = probe::receive_progress(&self.io().connection_stats());
+                self.control.send_urgent(&ControlMessage::Pong {
+                    nonce,
+                    received: &received,
+                });
             }
-            ControlMessage::Pong { nonce } => probe::on_pong(self, nonce),
+            ControlMessage::Pong { nonce, received } => probe::on_pong(self, nonce, received)?,
             ControlMessage::Ack(entries) => {
                 for entry in entries {
                     let id = ChannelId(entry.channel.get());
@@ -496,7 +512,8 @@ impl Core {
     }
 
     fn handle_capabilities(&self, version: u32, peer: &Capabilities<'_>) {
-        match negotiation::negotiate(version, &self.offer, peer) {
+        let trace_context = self.state.lock().peer_trace_context.take();
+        match negotiation::negotiate(version, trace_context, &self.offer, peer) {
             Ok(config) => {
                 // Later frames can depend on the result, so it is ready before
                 // the reader continues.
@@ -571,7 +588,9 @@ impl Core {
 
     fn inbound(self: &Arc<Self>, frame: InboundFrame) -> Result<(), ProtocolError> {
         let InboundFrame {
-            header, payload, ..
+            header,
+            extensions,
+            payload,
         } = frame;
         match header.frame_type.kind() {
             Some(FrameKind::Message | FrameKind::Terminal) => {
@@ -598,8 +617,10 @@ impl Core {
                     return Err(ProtocolError::UnexpectedFrame(header.frame_type));
                 };
                 let payload = &buffer[..header.payload_len.get() as usize];
+                let message = ControlMessage::parse(header.frame_type, payload)?;
+                let extensions = Extensions::parse(extensions.as_bytes())?;
                 let _entered = self.span.enter();
-                self.handle_control(ControlMessage::parse(header.frame_type, payload)?)
+                self.handle_control(message, &extensions)
             }
         }
     }
@@ -701,6 +722,9 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) 
     }
     core.control.close();
     io.shutdown(false).await;
+    if core.negotiated.get().is_some() {
+        metrics::emit(&core, &*io);
+    }
     sender.cancel().await;
     ack_timer.cancel().await;
     core.acks.clear();
@@ -727,15 +751,21 @@ async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc
             continue;
         }
         sequence += 1;
+        let extensions = if entry.frame_type == FrameType::HELLO {
+            negotiation::hello_extensions(&core.config)
+        } else {
+            ExtensionBytes::new()
+        };
         io.submit(OutboundFrame {
             header: FrameHeader {
                 frame_type: entry.frame_type,
+                ext_words: extensions.words(),
                 payload_len: (len as u32).into(),
                 content_len: (len as u32).into(),
                 sequence: sequence.into(),
                 ..FrameHeader::new_zeroed()
             },
-            extensions: ExtensionBytes::new(),
+            extensions,
             buffers: [buffer].into_iter().collect(),
             pieces: [Piece::Buffer {
                 buffer: 0,

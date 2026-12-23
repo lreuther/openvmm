@@ -27,6 +27,10 @@ use migration_transport_protocol::capability::CapabilityId;
 use migration_transport_protocol::capability::ControlPath;
 use migration_transport_protocol::capability::LinkCoverage;
 use migration_transport_protocol::capability::OfferedCapability;
+use migration_transport_protocol::extension::Extension;
+use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::extension::ExtensionType;
+use migration_transport_protocol::extension::Extensions;
 
 /// The size up to which small frames are sent as one unit.
 pub(crate) const COALESCING_LIMIT: u32 = 64 * 1024;
@@ -64,6 +68,10 @@ pub struct NegotiatedConfig {
     pub direct_placement: Option<PlacementOrdering>,
     /// Whether the backend limits the number of messages in flight.
     pub backend_credits: bool,
+    /// The [trace context](InstanceConfig::trace_context) of the peer, if it
+    /// sent one. It can have any content.
+    #[inspect(with = "|x| x.as_ref().map(|x| x.escape_ascii().to_string())")]
+    pub peer_trace_context: Option<Vec<u8>>,
     #[inspect(skip)]
     pub(crate) local_control_path: ControlPath,
     #[inspect(skip)]
@@ -140,6 +148,7 @@ pub(crate) fn local_capabilities(
         },
         true,
     );
+    offer(Capability::TraceContext, false);
     offer(Capability::ProtectionPolicy(config.protection), true);
     offer(Capability::ControlPath(control_path(config, backend)), true);
     capabilities
@@ -170,6 +179,28 @@ pub(crate) struct PeerHello<'a> {
     pub versions: (u32, u32),
     pub role: migration_transport_protocol::Role,
     pub instance_id: &'a str,
+}
+
+/// Returns the extensions of the `HELLO` frame.
+pub(crate) fn hello_extensions(config: &InstanceConfig) -> ExtensionBytes {
+    let mut extensions = ExtensionBytes::new();
+    if let Some(data) = &config.trace_context {
+        extensions
+            .push(Extension {
+                extension_type: ExtensionType::TRACE_CONTEXT,
+                data,
+            })
+            .expect("the length was checked");
+    }
+    extensions
+}
+
+/// Returns the trace context in the extensions of a `HELLO` frame.
+pub(crate) fn trace_context(extensions: &Extensions<'_>) -> Option<Vec<u8>> {
+    extensions
+        .iter()
+        .find(|extension| extension.extension_type == ExtensionType::TRACE_CONTEXT)
+        .map(|extension| extension.data.to_vec())
 }
 
 /// Returns the highest common version.
@@ -240,8 +271,10 @@ const NO_CONTROL_PATH: ControlPath = ControlPath {
 };
 
 /// Computes the configuration from the capabilities of both nodes.
+/// `trace_context` is the one in the `HELLO` frame of the peer.
 pub(crate) fn negotiate(
     version: u32,
+    trace_context: Option<Vec<u8>>,
     local: &[OfferedCapability],
     peer: &Capabilities<'_>,
 ) -> Result<NegotiatedConfig, SetupError> {
@@ -271,6 +304,7 @@ pub(crate) fn negotiate(
         protection: Protection::None,
         direct_placement: None,
         backend_credits: false,
+        peer_trace_context: None,
         local_control_path: NO_CONTROL_PATH,
         peer_control_path: NO_CONTROL_PATH,
     };
@@ -285,7 +319,8 @@ pub(crate) fn negotiate(
             Capability::Connections { count } => config.connections = count,
             Capability::ProtectionPolicy(policy) => peer_policy = Some(policy),
             Capability::ControlPath(path) => config.peer_control_path = path,
-            Capability::Generations | Capability::TraceContext => {}
+            Capability::TraceContext => config.peer_trace_context = trace_context.clone(),
+            Capability::Generations => {}
         }
     }
     let mut local_policy = None;

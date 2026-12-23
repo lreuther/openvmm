@@ -66,6 +66,7 @@ pub use config::InstanceConfig;
 pub use config::InstanceLimits;
 pub use config::InstanceTimeouts;
 pub use config::LatencyProbes;
+pub use config::MAX_TRACE_CONTEXT_LEN;
 pub use config::ReceiveConfig;
 pub use config::SendConfig;
 pub use config::ServiceGuarantees;

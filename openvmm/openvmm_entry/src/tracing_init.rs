@@ -4,6 +4,7 @@
 use anyhow::Context as _;
 use anyhow::anyhow;
 use std::io::IsTerminal;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::FilterFn;
 use tracing_subscriber::filter::filter_fn;
@@ -13,6 +14,9 @@ use tracing_subscriber::fmt::time::uptime;
 
 const PERF_TARGET: &str = "openvmm::perf";
 const PERF_TARGET_PREFIX: &str = "openvmm::perf::";
+
+/// The target of periodic events that contain metrics as fields.
+const METRICS_TARGET: &str = "migration_transport::metrics";
 
 #[cfg(windows)]
 const OPENVMM_PROVIDER_GUID: guid::Guid = guid::guid!("22bc55fe-2116-5adc-12fb-3fadfd7e360c");
@@ -36,14 +40,26 @@ fn legacy_openvmm_env(name: &str) -> Result<String, std::env::VarError> {
     })
 }
 
-fn exclude_perf_targets() -> FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
-    fn enabled(metadata: &tracing::Metadata<'_>) -> bool {
-        let target = metadata.target();
-
-        target != PERF_TARGET && !target.starts_with(PERF_TARGET_PREFIX)
+/// Returns the filter for all outputs. `log` overrides the default level.
+fn global_filter(log: Option<&str>, enable_metrics: bool) -> anyhow::Result<EnvFilter> {
+    // Enable tracing for paravisor_log by default since this is passed through
+    // from the guest (but still allow it to be disabled via OPENVMM_LOG).
+    let mut directives = "paravisor_log=trace".to_owned();
+    if enable_metrics {
+        directives += &format!(",{METRICS_TARGET}=debug");
     }
+    directives += &format!(",{}", log.unwrap_or("info"));
+    EnvFilter::try_new(directives).context("invalid OPENVMM_LOG")
+}
 
-    filter_fn(enabled)
+/// Returns the filter for stderr. Excludes events for other outputs.
+fn stderr_filter(log_metrics: bool) -> FilterFn<impl Fn(&tracing::Metadata<'_>) -> bool> {
+    filter_fn(move |metadata| {
+        let target = metadata.target();
+        target != PERF_TARGET
+            && !target.starts_with(PERF_TARGET_PREFIX)
+            && (log_metrics || target != METRICS_TARGET)
+    })
 }
 
 /// Enables tracing output to stderr.
@@ -56,17 +72,9 @@ pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
         result.is_ok_and(|v| !v.is_empty() && v != "0")
     }
 
-    // Enable tracing for paravisor_log by default since this is passed through
-    // from the guest (but still allow it to be disabled via OPENVMM_LOG).
-    let base = "paravisor_log=trace";
-    let filter = if let Ok(filter) = legacy_openvmm_env("OPENVMM_LOG") {
-        tracing_subscriber::EnvFilter::try_new(format!("{base},{filter}"))
-            .context("invalid OPENVMM_LOG")?
-    } else {
-        tracing_subscriber::EnvFilter::default()
-            .add_directive(tracing::metadata::LevelFilter::INFO.into())
-            .add_directive(base.parse().unwrap())
-    };
+    let log_metrics = env_bool(std::env::var("OPENVMM_LOG_METRICS"));
+    let log = legacy_openvmm_env("OPENVMM_LOG").ok();
+    let filter = global_filter(log.as_deref(), log_metrics)?;
 
     if env_bool(legacy_openvmm_env("OPENVMM_DISABLE_TRACING_RATELIMITS")) {
         tracelimit::disable_rate_limiting(true);
@@ -95,7 +103,7 @@ pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
         .fmt_fields(tracing_helpers::formatter::FieldFormatter)
         .log_internal_errors(true)
         .with_writer(writer)
-        .with_filter(exclude_perf_targets());
+        .with_filter(stderr_filter(log_metrics));
 
     let sub = tracing_subscriber::Registry::default()
         .with(fmt_layer)
@@ -135,4 +143,69 @@ pub fn enable_tracing() -> anyhow::Result<TracingGuard> {
         #[cfg(feature = "otel")]
         _otel: otel_guard,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use tracing_subscriber::layer::Context;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// Records the targets of all events.
+    #[derive(Clone, Default)]
+    struct Targets(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Targets {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            self.0.lock().push(event.metadata().target().to_owned());
+        }
+    }
+
+    /// Returns the targets of the events in stderr and in the other outputs.
+    fn outputs(
+        log: Option<&str>,
+        enable_metrics: bool,
+        log_metrics: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let (stderr, others) = (Targets::default(), Targets::default());
+        let subscriber = tracing_subscriber::registry()
+            .with(stderr.clone().with_filter(stderr_filter(log_metrics)))
+            .with(global_filter(log, enable_metrics).unwrap())
+            .with(others.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: METRICS_TARGET, value = 1);
+            tracing::info!(target: PERF_TARGET, "perf");
+            tracing::info!(target: "info", "info");
+            tracing::debug!(target: "debug", "debug");
+            tracing::trace!(target: "paravisor_log", "paravisor");
+        });
+        let targets = |targets: Targets| std::mem::take(&mut *targets.0.lock());
+        (targets(stderr), targets(others))
+    }
+
+    #[test]
+    fn metrics_reach_only_the_requested_outputs() {
+        const DEFAULT: [&str; 2] = ["info", "paravisor_log"];
+        let (stderr, others) = outputs(None, false, false);
+        assert_eq!(stderr, DEFAULT);
+        assert!(!others.iter().any(|target| target == METRICS_TARGET));
+
+        // Metrics for other outputs do not appear in stderr.
+        let (stderr, others) = outputs(None, true, false);
+        assert_eq!(stderr, DEFAULT);
+        assert_eq!(others[0], METRICS_TARGET);
+        let (stderr, _) = outputs(Some("debug"), false, false);
+        assert_eq!(stderr, ["info", "debug", "paravisor_log"]);
+
+        let (stderr, _) = outputs(None, true, true);
+        assert_eq!(stderr, [METRICS_TARGET, "info", "paravisor_log"]);
+
+        // OPENVMM_LOG has priority.
+        let log = format!("info,{METRICS_TARGET}=off,paravisor_log=off");
+        let (stderr, others) = outputs(Some(&log), true, true);
+        assert_eq!(stderr, ["info"]);
+        assert_eq!(others, [PERF_TARGET, "info"]);
+    }
 }
