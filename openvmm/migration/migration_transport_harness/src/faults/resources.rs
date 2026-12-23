@@ -11,6 +11,11 @@ use serde::Serialize;
 use std::time::Duration;
 use std::time::Instant;
 
+// Windows creates thread-pool workers and handles on demand, so the counts of
+// a process vary even without a leak. These increases are tolerated.
+const THREAD_TOLERANCE: u64 = if cfg!(windows) { 2 } else { 0 };
+const HANDLE_TOLERANCE: u64 = if cfg!(windows) { 8 } else { 0 };
+
 /// The resources that this process uses.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
@@ -28,8 +33,8 @@ impl Resources {
         platform::now()
     }
 
-    /// Waits until the process uses no more threads and handles than before.
-    /// Returns the current values.
+    /// Waits until the process uses no more threads and handles than before,
+    /// except for what the platform tolerates. Returns the current values.
     pub async fn wait_for_release(
         &self,
         driver: &DefaultDriver,
@@ -39,7 +44,9 @@ impl Resources {
         let start = Instant::now();
         loop {
             let now = Self::now().context("failed to count the resources")?;
-            if now.threads <= self.threads && now.handles <= self.handles {
+            if now.threads <= self.threads + THREAD_TOLERANCE
+                && now.handles <= self.handles + HANDLE_TOLERANCE
+            {
                 return Ok(now);
             }
             anyhow::ensure!(

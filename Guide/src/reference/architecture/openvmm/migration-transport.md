@@ -218,7 +218,7 @@ Select a workload with `--workload`:
 | `pull` | Transfers the guest memory that the destination requests. Measures how long each request takes |
 | `state` | Transfers the state of many devices at the same time, each on its own channel |
 | `generations` | Starts generations while guest memory is transferred. Checks that no state arrives too early |
-| `faults` | Aborts the transfer, or closes or stalls connections, at random points. Checks that both nodes notice it, that all operations end, and that no threads or handles are leaked. With `local`, it terminates the destination |
+| `faults` | Aborts the transfer, or closes or stalls connections, at random points. Checks that both nodes notice it, that all operations end, and that no threads or handles are leaked (on Windows, it tolerates a few more). With `local`, it terminates the destination |
 
 For example, this command looks for problems for ten minutes:
 
