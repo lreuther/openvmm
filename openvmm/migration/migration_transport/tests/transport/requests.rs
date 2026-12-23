@@ -3,14 +3,17 @@
 
 //! Requests and responses.
 
+use crate::support;
 use crate::support::*;
 use futures::FutureExt;
 use migration_transport::ABANDONED;
 use migration_transport::ChannelConfig;
 use migration_transport::Message;
+use migration_transport::Role;
 use migration_transport::SendOptions;
 use migration_transport::TrafficClass;
 use migration_transport::TransportError;
+use migration_transport_loopback::LoopbackBackend;
 use migration_transport_loopback::LoopbackConfig;
 use pal_async::DefaultDriver;
 use pal_async::async_test;
@@ -279,5 +282,40 @@ async fn request_of_a_reset_channel_is_answered(driver: DefaultDriver) {
     let response = within(&driver, first).await.unwrap();
     assert_eq!(response.data(), b"answer");
     drop(response);
+    shut_down(&driver, nodes).await;
+}
+
+/// A channel releases its memory even if a status is its last frame.
+#[async_test]
+async fn last_status_releases_the_channel(driver: DefaultDriver) {
+    let mut configs = [Role::Source, Role::Destination].map(|role| support::config(&driver, role));
+    for config in &mut configs {
+        config.limits.memory_budget = 1024 * 1024;
+    }
+    let [source, destination] = configs;
+    let pair = LoopbackBackend::pair(&LoopbackConfig::default());
+    let (a, b) = within(&driver, try_establish(pair, source, destination)).await;
+    let nodes = (a.unwrap(), b.unwrap());
+    let (a, b) = within(&driver, open(&nodes, "channel", config(1), config(1))).await;
+    let (sender, _receiver) = a.split();
+    let (_other_sender, mut other_receiver) = b.split();
+    let options = SendOptions::default();
+    let mut request = Box::pin(sender.request(Message::new(), &options));
+    assert!(request.as_mut().now_or_never().is_none());
+    let received = within(&driver, other_receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // Everything else ends before the status arrives.
+    drop(request);
+    drop((sender, _receiver, _other_sender, other_receiver));
+    idle().await;
+    drop(received);
+    idle().await;
+    for node in [&nodes.0, &nodes.1] {
+        let everything = window(1, 1024 * 1024);
+        let key = key("everything");
+        assert!(node.open_channel(&key, everything).now_or_never().is_none());
+    }
     shut_down(&driver, nodes).await;
 }

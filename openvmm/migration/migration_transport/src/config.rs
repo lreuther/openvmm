@@ -4,9 +4,11 @@
 //! Configuration of instances and channels.
 
 use crate::Role;
+use crate::ServiceGuarantee;
 use crate::buffer::BufferClass;
 use crate::error::ChannelOpenError;
 use guestmem::GuestMemory;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_CHANNEL_KEY_LEN;
 use migration_transport_protocol::block::BlockSize;
 use migration_transport_protocol::capability::ProtectionPolicy;
@@ -30,6 +32,12 @@ pub(crate) const MAX_CONTROL_CLASS_MESSAGE: u32 = 16 * KIB;
 /// Identifies an open channel of an instance.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelId(pub u32);
+
+impl Inspect for ChannelId {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        req.value(self.to_string());
+    }
+}
 
 impl Debug for ChannelId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -139,6 +147,9 @@ pub struct InstanceConfig {
     pub threading: Threading,
     /// The buffers that a backend with fixed buffer memory allocates at setup.
     pub buffer_reservations: Vec<BufferClass>,
+    /// How to measure the round trips of control frames under load. `None`
+    /// disables the measurement.
+    pub latency_probes: Option<LatencyProbes>,
     /// Limits of the instance.
     pub limits: InstanceLimits,
     /// Timeouts of the instance.
@@ -157,10 +168,31 @@ impl InstanceConfig {
             codec_threads: 2,
             threading: Threading::Dedicated,
             buffer_reservations: Vec::new(),
+            latency_probes: None,
             limits: InstanceLimits::default(),
             timeouts: InstanceTimeouts::default(),
         }
     }
+}
+
+/// How to measure the round trips of control frames.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct LatencyProbes {
+    /// The time between two measurements.
+    pub interval: Duration,
+    /// What the environment guarantees for the connection that carries control
+    /// frames. The instance reports round trips that are longer than the
+    /// control delay bounds allow then.
+    pub service: Option<ServiceGuarantees>,
+}
+
+/// The service guarantees of both directions.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ServiceGuarantees {
+    /// For data that this node sends.
+    pub outbound: ServiceGuarantee,
+    /// For data that this node receives.
+    pub inbound: ServiceGuarantee,
 }
 
 /// Limits of an instance.
@@ -209,6 +241,44 @@ impl Default for InstanceLimits {
     }
 }
 
+/// How an instance detects that the peer or a connection does not work any more.
+///
+/// The transport checks several times per timeout, so it detects a failure up to
+/// a quarter of the shortest of these values later.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
+pub struct FailureDetection {
+    /// The time without received data after which the instance probes the peer.
+    pub ping_interval: Duration,
+    /// The time without received data after which the instance fails. It must be
+    /// longer than `ping_interval`.
+    pub liveness: Duration,
+    /// The time without progress of a connection that has data to send, or of a
+    /// gap in a channel, after which the instance fails.
+    pub progress: Duration,
+}
+
+impl FailureDetection {
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.ping_interval.is_zero() || self.progress.is_zero() {
+            return Err("timeouts must not be zero");
+        }
+        if self.liveness <= self.ping_interval {
+            return Err("the liveness timeout must be longer than the ping interval");
+        }
+        Ok(())
+    }
+}
+
+impl Default for FailureDetection {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(5),
+            liveness: Duration::from_secs(15),
+            progress: Duration::from_secs(15),
+        }
+    }
+}
+
 /// Timeouts of an instance.
 ///
 /// Operations of channels have no timeout. A caller applies one with
@@ -217,22 +287,14 @@ impl Default for InstanceLimits {
 pub struct InstanceTimeouts {
     /// The maximum duration of the negotiation.
     pub negotiation: Duration,
-    /// The time without received data after which the instance probes the peer.
-    pub ping_interval: Duration,
-    /// The time without received data after which the instance fails.
-    pub liveness: Duration,
-    /// The time without progress of a connection that has data to send, or of a
-    /// gap in a channel, after which the instance fails.
-    pub progress: Duration,
+    /// The initial settings to detect failures.
+    pub failure_detection: FailureDetection,
     /// The maximum duration of the abort procedure.
     pub abort: Duration,
     /// The maximum duration of a graceful shutdown after all channels are
     /// closed.
     pub shutdown: Duration,
-    /// The interval at which the instance measures the round trip of control
-    /// frames, even under load. `None` disables the measurement.
-    pub latency_probe_interval: Option<Duration>,
-    /// The interval at which the instance emits metrics.
+    /// The interval at which the instance computes rates and emits metrics.
     pub metrics_interval: Duration,
 }
 
@@ -240,12 +302,9 @@ impl Default for InstanceTimeouts {
     fn default() -> Self {
         Self {
             negotiation: Duration::from_secs(15),
-            ping_interval: Duration::from_secs(5),
-            liveness: Duration::from_secs(15),
-            progress: Duration::from_secs(15),
+            failure_detection: FailureDetection::default(),
             abort: Duration::from_secs(5),
             shutdown: Duration::from_secs(5),
-            latency_probe_interval: None,
             metrics_interval: Duration::from_secs(1),
         }
     }

@@ -110,6 +110,8 @@ struct ChannelQueue {
 #[derive(Default)]
 struct Progress {
     in_progress: u32,
+    /// Frames that are sent, but not reported to the sink yet.
+    completing: u32,
     transmitted: u64,
 }
 
@@ -134,6 +136,13 @@ impl ChannelQueue {
         }
     }
 
+    /// Returns whether the sink knows about all frames in `scope`.
+    fn is_reported(&self, scope: CutScope) -> bool {
+        self.is_idle(scope)
+            && self.data.completing == 0
+            && (scope == CutScope::DataAndRequests || self.terminal.completing == 0)
+    }
+
     fn is_idle(&self, scope: CutScope) -> bool {
         self.data.in_progress == 0
             && (scope == CutScope::DataAndRequests || self.terminal.in_progress == 0)
@@ -141,6 +150,11 @@ impl ChannelQueue {
 }
 
 impl State {
+    /// Returns the channel of a frame, if it is bound.
+    fn channel_mut(&mut self, token: &CompletionToken) -> Option<&mut ChannelQueue> {
+        self.channels.get_mut(&channel_of(token)?)
+    }
+
     fn accepts(&self, token: &CompletionToken) -> bool {
         let is_cut = channel_of(token).is_some_and(|id| {
             let channel = self.channels.get(&id).expect("channel is bound");
@@ -417,10 +431,10 @@ impl SendQueue {
 
         poll_fn(|cx| {
             let mut state = self.0.state.lock();
-            let is_idle = channels
+            let is_done = channels
                 .iter()
-                .all(|id| state.channels[id].is_idle(scope) || state.phase == Phase::Closed);
-            if !is_idle {
+                .all(|id| state.channels[id].is_reported(scope) || state.phase == Phase::Closed);
+            if !is_done {
                 state.cut_waiters.push(cx.waker().clone());
                 return Poll::Pending;
             }
@@ -488,25 +502,30 @@ impl SendUnit {
 
     fn finish(&mut self, transmitted: bool) {
         let frames = std::mem::take(&mut self.frames);
+        let tokens: SmallVec<[_; 4]> = frames.iter().map(|frame| frame.token).collect();
         {
-            let mut wakes = WakeList::new();
             let mut state = self.queue.state.lock();
-            let state = &mut *state;
             for frame in &frames {
-                let Some(channel) =
-                    channel_of(&frame.token).and_then(|id| state.channels.get_mut(&id))
-                else {
-                    continue;
-                };
-                let progress = channel.progress(&frame.token);
-                progress.in_progress -= 1;
-                progress.transmitted += u64::from(transmitted && frame.has_frame());
+                if let Some(channel) = state.channel_mut(&frame.token) {
+                    let progress = channel.progress(&frame.token);
+                    progress.in_progress -= 1;
+                    progress.completing += 1;
+                    progress.transmitted += u64::from(transmitted && frame.has_frame());
+                }
+            }
+        }
+        self.queue.complete(frames, transmitted);
+        // The sink can have unbound the channel when it got the last frame.
+        let mut wakes = WakeList::new();
+        let mut state = self.queue.state.lock();
+        for token in &tokens {
+            if let Some(channel) = state.channel_mut(token) {
+                channel.progress(token).completing -= 1;
                 if channel.cut.is_some() {
                     wakes.extend(state.cut_waiters.drain(..));
                 }
             }
         }
-        self.queue.complete(frames, transmitted);
     }
 }
 
@@ -562,6 +581,10 @@ mod tests {
         ) {
             self.0.lock().push((token, result.is_ok()));
         }
+        fn closed(&self, _connection: u32) {
+            unreachable!()
+        }
+
         fn failed(&self, _: BackendError) {
             unreachable!()
         }

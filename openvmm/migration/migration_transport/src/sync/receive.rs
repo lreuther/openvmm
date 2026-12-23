@@ -6,6 +6,7 @@
 use crate::ChannelViolation;
 use crate::TransportError;
 use crate::wake::WakeList;
+use inspect::Inspect;
 use migration_transport_protocol::control::CloseMode;
 use pal_async::timer::Instant;
 use std::collections::VecDeque;
@@ -82,6 +83,10 @@ pub(crate) struct ReceiveState<B> {
     arriving: u64,
     /// The number of frames that were received.
     received: u64,
+    /// The highest sequence number of a frame that was received.
+    highest: u64,
+    /// The number of messages that arrived after a later one.
+    out_of_order: u64,
     /// Messages to deliver, in the order of their arrival. Not used for
     /// in-order delivery.
     ready: VecDeque<Arrival<B>>,
@@ -108,6 +113,37 @@ pub(crate) struct ReceiveState<B> {
     pending_since: Option<Instant>,
 }
 
+impl<B> Inspect for ReceiveState<B> {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let count = |status| {
+            self.slots
+                .iter()
+                .filter(|slot| slot.status == status)
+                .count()
+        };
+        let waiting = self
+            .slots
+            .iter()
+            .filter(|slot| slot.early.is_some())
+            .count();
+        req.respond()
+            .field("window", self.rule.window)
+            .field("in_order", self.rule.in_order)
+            .field("highest_received", self.highest)
+            .field("missing", self.gap())
+            .field("processed_through", self.processed_through)
+            .field("acknowledged_through", self.reported_through)
+            .field("arriving", count(SlotStatus::Reserved))
+            // Not delivered, or not acknowledged by the user.
+            .field("unprocessed", count(SlotStatus::Arrived))
+            .field("undelivered", self.ready.len() + waiting)
+            .field("processed_early", count(SlotStatus::Processed))
+            .field("generation", self.processed_generation)
+            .field("expected_frames", self.transmitted)
+            .field("ended", self.ended.as_ref().map(inspect::AsDisplay));
+    }
+}
+
 impl<B> ReceiveState<B> {
     pub fn new(rule: ReceiveRule) -> Self {
         let slots = (0..rule.window).map(|_| Slot::new()).collect();
@@ -118,6 +154,8 @@ impl<B> ReceiveState<B> {
             slots,
             arriving: 0,
             received: 0,
+            highest: 0,
+            out_of_order: 0,
             ready: VecDeque::new(),
             next_in_order: 1,
             unsettled: None,
@@ -183,6 +221,22 @@ impl<B> ReceiveState<B> {
         Ok(())
     }
 
+    pub fn out_of_order(&self) -> u64 {
+        self.out_of_order
+    }
+
+    /// Returns the first message that was not received although a later one was.
+    pub fn gap(&self) -> Option<u64> {
+        if self.received == self.highest {
+            return None;
+        }
+        let index = self
+            .slots
+            .iter()
+            .position(|slot| matches!(slot.status, SlotStatus::Free | SlotStatus::Reserved))?;
+        Some(self.processed_through + 1 + index as u64)
+    }
+
     /// Returns whether the payload of new messages is discarded.
     pub fn is_ended(&self) -> bool {
         self.ended.is_some()
@@ -195,6 +249,8 @@ impl<B> ReceiveState<B> {
         slot.status = SlotStatus::Arrived;
         self.arriving -= 1;
         self.received += 1;
+        self.out_of_order += u64::from(sequence < self.highest);
+        self.highest = self.highest.max(sequence);
         self.credit_exhausted |= credit_exhausted;
     }
 
@@ -218,6 +274,11 @@ impl<B> ReceiveState<B> {
     }
 
     fn next_arrival(&mut self) -> Option<Arrival<B>> {
+        // Requests that arrive after the end are answered without a delivery, so
+        // the watermark can pass the next message.
+        if self.is_ended() {
+            return None;
+        }
         if !self.rule.in_order {
             return self.ready.pop_front();
         }
@@ -353,6 +414,12 @@ impl<B> ReceiveState<B> {
         self.closed_gracefully = mode == CloseMode::Graceful;
         wakes.extend(self.waker.take());
         Ok(())
+    }
+
+    /// Returns the number of messages that the peer sent, if it closed the
+    /// direction.
+    pub fn transmitted(&self) -> Option<u64> {
+        self.transmitted
     }
 
     /// Returns whether the peer closed the direction.
@@ -556,6 +623,11 @@ mod tests {
             ));
             // The consumer can still finish the message that it has.
             channel.process(1, false, 0);
+            // A request that arrives later is answered without a delivery.
+            channel.arrive(2).unwrap();
+            channel.process(2, false, 0);
+            channel.process(3, false, 0);
+            assert!(channel.0.poll_receive(Waker::noop()).is_ready());
         }
     }
 

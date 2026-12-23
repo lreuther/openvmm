@@ -29,19 +29,27 @@ use crate::buffer::BufferPool;
 use crate::buffer::BufferUsage;
 use crate::buffer::HeapMemory;
 use crate::channel::ChannelShared;
+use crate::channel::abort;
 use crate::channel::table;
 use crate::channel::table::ChannelTable;
 use crate::control::Content;
 use crate::control::ControlPools;
 use crate::control::ControlQueue;
 use crate::control::RESERVED_BUFFERS;
+use crate::metrics;
+use crate::monitor;
+use crate::monitor::MonitorSettings;
 use crate::negotiation;
 use crate::negotiation::PeerHello;
 use crate::negotiation::VERSIONS;
+use crate::probe;
+use crate::probe::Probes;
 use crate::signal::SignalQueue;
+use crate::stats::Rates;
 use crate::wake::WakeList;
 use crate::wake::register;
 use futures::FutureExt;
+use inspect::Inspect;
 use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::capability::Capabilities;
 use migration_transport_protocol::capability::OfferedCapability;
@@ -65,16 +73,23 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::task::Waker;
+use tracing::Instrument;
+use tracing::Span;
 use zerocopy::FromZeros;
 
 /// The shared state of an instance.
 pub(crate) struct Core {
     pub config: InstanceConfig,
+    /// Exists as long as the instance.
+    pub span: Span,
     pub driver: Arc<dyn SpawnDriver>,
     pub control: ControlQueue,
     pub signals: Arc<SignalQueue>,
     pub table: Mutex<ChannelTable>,
     pub acks: AckList,
+    pub monitor: MonitorSettings,
+    pub probes: Probes,
+    pub connection_rates: Vec<Rates>,
     io: OnceLock<Arc<dyn BackendIo>>,
     offer: Vec<OfferedCapability>,
     /// Buffers into which a stream backend reads control frames.
@@ -98,7 +113,7 @@ struct State {
     wakers: Vec<Waker>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 enum Phase {
     Negotiating,
     Active,
@@ -132,17 +147,26 @@ impl Core {
         // The first frame of the peer can arrive as soon as the backend starts,
         // and this node answers it. Its own first frame must be ahead of that.
         let control = ControlQueue::new(config.limits.max_control_calls);
-        control.send_internal(&ControlMessage::Hello {
+        control.send_setup(&ControlMessage::Hello {
             min_version: VERSIONS.0,
             max_version: VERSIONS.1,
             role: config.role.into(),
             instance_id: &config.instance_id,
         });
+        let span = tracing::info_span!(
+            "migration_transport",
+            instance_id = config.instance_id,
+            role = ?config.role,
+        );
         Ok(Arc::new(Self {
+            span,
             control,
             signals: Default::default(),
             table: Mutex::new(ChannelTable::new(config.role)),
             acks: AckList::default(),
+            monitor: MonitorSettings::new(config.timeouts.failure_detection),
+            probes: Probes::default(),
+            connection_rates: (0..backend.connections).map(|_| Rates::default()).collect(),
             io: OnceLock::new(),
             offer: negotiation::local_capabilities(&config, backend),
             control_receive,
@@ -170,9 +194,23 @@ impl Core {
         self.control.set_io(io.clone());
         let _ = self.io.set(io.clone());
         self.driver
-            .spawn("migration-lifecycle", run(self.clone(), io, pools))
+            .spawn(
+                "migration-lifecycle",
+                run(self.clone(), io, Arc::new(pools)).instrument(self.span.clone()),
+            )
             .detach();
         Ok(())
+    }
+
+    /// Shows the state of the lifecycle.
+    pub fn inspect_lifecycle(&self, req: inspect::Request<'_>) {
+        let state = self.state.lock();
+        req.respond()
+            .field("phase", state.phase)
+            .field("closing", state.closing)
+            .field("goodbye_sent", state.goodbye_queued)
+            .field("goodbye_received", state.goodbye_received)
+            .field("error", state.error.as_ref().map(inspect::AsDisplay));
     }
 
     /// Returns the backend.
@@ -182,7 +220,9 @@ impl Core {
 
     /// Runs `future` in the background.
     pub fn spawn(&self, name: &'static str, future: impl Future<Output = ()> + Send + 'static) {
-        self.driver.spawn(name, future).detach();
+        self.driver
+            .spawn(name, future.instrument(self.span.clone()))
+            .detach();
     }
 
     /// Returns the negotiated configuration. The instance must be active.
@@ -292,18 +332,19 @@ impl Core {
 
     /// Queues `GOODBYE` if the instance is closing and all channels are gone.
     pub fn try_goodbye(&self) {
-        let is_empty = self.table.lock().is_empty();
-        let begin = self.update(|state| {
-            let begin = is_empty && state.closing && state.phase == Phase::Active;
-            if begin {
-                state.phase = Phase::Closing;
+        {
+            let mut wakes = WakeList::new();
+            // Nothing can use the table between the check and the frame.
+            let mut table = self.table.lock();
+            let mut state = self.state.lock();
+            if !state.closing || state.phase != Phase::Active || !table.begin_goodbye() {
+                return;
             }
-            begin
-        });
-        if begin {
+            state.phase = Phase::Closing;
+            wakes.extend(state.wakers.drain(..));
             self.control.send_internal(&ControlMessage::Goodbye);
-            self.update(|state| state.goodbye_queued = true);
         }
+        self.update(|state| state.goodbye_queued = true);
     }
 
     /// Waits until the backend is shut down.
@@ -357,7 +398,7 @@ impl Core {
             ControlMessage::Ping { nonce } => {
                 self.control.send_urgent(&ControlMessage::Pong { nonce });
             }
-            ControlMessage::Pong { .. } => {}
+            ControlMessage::Pong { nonce } => probe::on_pong(self, nonce),
             ControlMessage::Ack(entries) => {
                 for entry in entries {
                     let id = ChannelId(entry.channel.get());
@@ -399,7 +440,14 @@ impl Core {
                         .map_err(|violation| violation.on(id))?;
                 }
             }
+            ControlMessage::Abort { code, text } => abort::on_abort(self, code, text)?,
+            ControlMessage::AbortCut { last, entries } => {
+                abort::on_abort_cut(self, last, entries)?;
+            }
             ControlMessage::Goodbye => {
+                // The peer has no more channels, so it reports nothing.
+                abort::peer_reported(self);
+                table::on_goodbye(self);
                 self.update(|state| state.goodbye_received = true);
                 self.begin_close();
             }
@@ -426,7 +474,7 @@ impl Core {
                     .expect("the capabilities of this node are valid");
                 let message = ControlMessage::parse(FrameType::CAPABILITIES, &payload[..len])
                     .expect("the capabilities of this node are valid");
-                self.control.send_internal(&message);
+                self.control.send_setup(&message);
             }
             Err(error) => self.fail_setup(error),
         }
@@ -511,6 +559,7 @@ impl Core {
                     return Err(ProtocolError::UnexpectedFrame(header.frame_type));
                 };
                 let payload = &buffer[..header.payload_len.get() as usize];
+                let _entered = self.span.enter();
                 self.handle_control(ControlMessage::parse(header.frame_type, payload)?)
             }
         }
@@ -539,17 +588,51 @@ impl Core {
     }
 }
 
+/// Measures the round trips of control frames, if the user wants that.
+async fn run_probes(core: &Core) {
+    let Some(probes) = core.config.latency_probes else {
+        return;
+    };
+    let mut timer = PolledTimer::new(&*core.driver);
+    loop {
+        // One probe at a time, so that a measurement contains no other probe.
+        if !core.probes.is_pending() {
+            core.probes.send(core);
+        }
+        timer.sleep(probes.interval).await;
+    }
+}
+
 /// Runs an instance until it ends, and shuts the backend down.
-async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
+async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) {
     let mut sender = core.driver.spawn(
         "migration-control",
-        send_control_frames(core.clone(), io.clone(), pools),
+        send_control_frames(core.clone(), io.clone(), pools.clone()).instrument(core.span.clone()),
     );
     let ack_timer = core.driver.spawn("migration-acks", {
         let core = core.clone();
         async move { core.acks.run_timer(&core).await }
     });
+    let monitor = core.driver.spawn("migration-monitor", {
+        let (core, io) = (core.clone(), io.clone());
+        async move {
+            // The negotiation has its own timeout.
+            core.wait(|state| (state.phase != Phase::Negotiating).then_some(()))
+                .await;
+            futures::join!(
+                monitor::run(&core, &*io),
+                run_probes(&core),
+                metrics::run(&core, &*io),
+            );
+        }
+        .instrument(Span::current())
+    });
     let stop = core.wait(|state| state.stop).await;
+    monitor.cancel().await;
+    // From now on, a backend with registered memory takes buffers back without
+    // using its connections.
+    pools.disable_release_hooks();
+    table::disable_release_hooks(&core);
     if stop == Stop::Flush {
         core.control.finish();
         let mut timer = PolledTimer::new(&*core.driver);
@@ -579,7 +662,7 @@ async fn run(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
 }
 
 /// Sends the queued control frames in order.
-async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: ControlPools) {
+async fn send_control_frames(core: Arc<Core>, io: Arc<dyn BackendIo>, pools: Arc<ControlPools>) {
     let mut sequence = 0u64;
     while let Some((entry, mut buffer)) = core.control.next(&pools).await {
         if entry.frame_type == FrameType::GOODBYE {
@@ -660,6 +743,16 @@ impl BackendSink for Sink {
     ) {
         if let Some(core) = self.0.upgrade() {
             core.completed(token, result);
+        }
+    }
+
+    fn closed(&self, connection: u32) {
+        // `GOODBYE` is the last frame of the first connection.
+        if let Some(core) = self.0.upgrade()
+            && connection == 0
+            && !core.state.lock().goodbye_received
+        {
+            core.fail(BackendError::ConnectionClosed(connection).into());
         }
     }
 

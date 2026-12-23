@@ -54,7 +54,6 @@ pub const LIMITS: IoLimits = IoLimits {
     io_chunk: 1024 * 1024,
     coalescing_limit: 64 * 1024,
     control_burst: 70,
-    progress_timeout: Duration::from_secs(30),
 };
 
 /// A received frame.
@@ -73,6 +72,8 @@ pub struct SinkState {
     pub on_wire: Vec<CompletionToken>,
     pub completed: Vec<(CompletionToken, bool)>,
     pub failures: Vec<BackendError>,
+    /// The connections that the peer closed as expected.
+    pub closed: Vec<u32>,
     /// Set after the shutdown. Later calls are errors.
     stopped: bool,
     wakers: Vec<Waker>,
@@ -140,6 +141,10 @@ impl BackendSink for Sink {
     ) {
         assert_eq!(kind, CompletionKind::Transmitted);
         self.update(|state| state.completed.push((token, result.is_ok())));
+    }
+
+    fn closed(&self, connection: u32) {
+        self.update(|state| state.closed.push(connection));
     }
 
     fn failed(&self, error: BackendError) {

@@ -3,8 +3,10 @@
 
 //! Channels.
 
+pub(crate) mod abort;
 mod api;
 mod frames;
+pub(crate) mod generation;
 pub(crate) mod table;
 
 pub use api::ABANDONED;
@@ -13,10 +15,13 @@ pub use api::ChannelReceiver;
 pub use api::ChannelSender;
 pub use api::ReceivedMessage;
 pub use api::SendTicket;
+pub use generation::DependencyError;
+pub use generation::GenerationRequests;
 
 use crate::ChannelConfig;
 use crate::ChannelId;
 use crate::ChannelKey;
+use crate::ChannelStats;
 use crate::ChannelViolation;
 use crate::Signal;
 use crate::TrafficClass;
@@ -28,6 +33,7 @@ use crate::backend::PeerReceive;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::core::Core;
+use crate::stats::ChannelCounters;
 use crate::sync::receive::AckRule;
 use crate::sync::receive::AckTime;
 use crate::sync::receive::Arrival;
@@ -36,6 +42,8 @@ use crate::sync::receive::ReceiveState;
 use crate::sync::send::Outcome;
 use crate::sync::send::SendState;
 use crate::wake::WakeList;
+use abort::ChannelAbort;
+use inspect::Inspect;
 use migration_transport_protocol::control::CloseMode;
 use migration_transport_protocol::control::ControlMessage;
 use pal_async::timer::Instant;
@@ -43,21 +51,26 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::task::Waker;
+use tracing::Span;
 
 /// The state of a channel that its users and the backend share.
 ///
 /// Lock order: the lock of the channel table, then the lock of a channel, then
-/// the locks of the control queue and the buffer pools. No code of the user
-/// runs under a lock.
+/// the locks of the control queue and the buffer pools. The locks of two
+/// channels are never held at the same time. No code of the user runs under a
+/// lock.
 pub(crate) struct ChannelShared {
     core: Arc<Core>,
     id: ChannelId,
     key: ChannelKey,
+    /// Exists as long as the channel.
+    span: Span,
     config: ChannelConfig,
     receive_pool: Option<BufferPool>,
     response_pool: Option<BufferPool>,
     /// Set when the peer reports its receive side.
     peer: OnceLock<PeerSide>,
+    counters: ChannelCounters,
     state: Mutex<ChannelState>,
 }
 
@@ -73,6 +86,9 @@ struct PeerSide {
 struct ChannelState {
     send: SendState<PoolBuffer>,
     receive: ReceiveState<PoolBuffer>,
+    /// The channels whose generations must end before one of this channel
+    /// starts. They never form a cycle.
+    dependencies: Vec<Arc<ChannelShared>>,
     /// How this node closes its direction.
     send_close: SendClose,
     /// A node closed its direction with a reset.
@@ -81,6 +97,10 @@ struct ChannelState {
     tokens: u64,
     /// The number of requests of the peer without a terminal frame.
     peer_requests: u64,
+    /// The number of terminal frames that arrived.
+    received_terminals: u64,
+    /// Set when the channel is aborted. Nothing is sent any more.
+    abort: Option<ChannelAbort>,
     /// The instance failed. Nothing is sent any more.
     failed: bool,
     /// The channel is removed from the table.
@@ -88,7 +108,7 @@ struct ChannelState {
     unbound: bool,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Inspect)]
 enum SendClose {
     Open,
     /// The user closed the direction, and messages are still in flight.
@@ -97,6 +117,65 @@ enum SendClose {
     Resetting,
     /// `CHANNEL_CLOSE` is queued.
     Closed,
+}
+
+impl ChannelState {
+    /// Returns whether the channel sends no more frames.
+    fn is_silent(&self) -> bool {
+        self.failed || self.abort.is_some()
+    }
+
+    /// Returns whether no more frames can arrive or be sent.
+    fn is_done(&self) -> bool {
+        let is_closed = self.send_close == SendClose::Closed && self.receive.is_drained();
+        is_closed
+            && self.tokens == 0
+            && match &self.abort {
+                None => !self.send.has_requests() && self.peer_requests == 0,
+                // Requests end without an answer, but the answers that the peer
+                // sent must have arrived. If the peer does not report the
+                // channel, it has answered all requests.
+                Some(abort) => {
+                    abort.reported
+                        && (!self.send.has_requests()
+                            || abort.peer_terminals == Some(self.received_terminals))
+                }
+            }
+    }
+}
+
+impl Inspect for ChannelShared {
+    fn inspect(&self, req: inspect::Request<'_>) {
+        let pending = self.pending_generation();
+        let peer = self.peer.get();
+        let available = |pool: Option<&BufferPool>| pool.map(BufferPool::available);
+        let mut resp = req.respond();
+        resp.field("key", self.key.as_str())
+            .field("class", inspect::AsDebug(self.config.class))
+            .field("abort_scope", inspect::AsDebug(self.config.abort_scope))
+            .field("counters", &self.counters)
+            .field("pending_generation", pending)
+            .field(
+                "available_buffers",
+                inspect::adhoc(|req| {
+                    req.respond()
+                        .field(
+                            "send",
+                            available(peer.and_then(|peer| peer.send_pool.as_ref())),
+                        )
+                        .field("receive", available(self.receive_pool.as_ref()))
+                        .field("response", available(self.response_pool.as_ref()));
+                }),
+            );
+        let state = self.state.lock();
+        resp.field("send", &state.send)
+            .field("receive", &state.receive)
+            .field("send_close", state.send_close)
+            .field("is_reset", state.is_reset)
+            .field("is_aborted", state.abort.is_some())
+            .field("frames_in_backend", state.tokens)
+            .field("unanswered_requests", state.peer_requests);
+    }
 }
 
 impl ChannelShared {
@@ -110,7 +189,9 @@ impl ChannelShared {
     ) -> Arc<Self> {
         let window = config.receive.buffer_count;
         let ack = config.receive.ack;
+        let span = tracing::info_span!(parent: &core.span, "migration_channel", %key, %id);
         Arc::new(Self {
+            span,
             state: Mutex::new(ChannelState {
                 send: SendState::new(0),
                 receive: ReceiveState::new(ReceiveRule {
@@ -121,10 +202,13 @@ impl ChannelShared {
                         max_delay: ack.max_delay,
                     },
                 }),
+                dependencies: Vec::new(),
                 send_close: SendClose::Open,
                 is_reset: false,
                 tokens: 0,
                 peer_requests: 0,
+                received_terminals: 0,
+                abort: None,
                 failed: false,
                 retired: false,
                 unbound: false,
@@ -136,11 +220,26 @@ impl ChannelShared {
             receive_pool,
             response_pool,
             peer: OnceLock::new(),
+            counters: ChannelCounters::default(),
         })
     }
 
     pub fn id(&self) -> ChannelId {
         self.id
+    }
+
+    pub fn counters(&self) -> &ChannelCounters {
+        &self.counters
+    }
+
+    fn stats(&self) -> ChannelStats {
+        let state = self.state.lock();
+        ChannelStats {
+            outstanding: state.send.outstanding(),
+            window: state.send.window(),
+            received_out_of_order: state.receive.out_of_order(),
+            ..self.counters.stats()
+        }
     }
 
     fn io(&self) -> &Arc<dyn BackendIo> {
@@ -210,6 +309,7 @@ impl ChannelShared {
     // --- Control frames of the peer ---
 
     pub fn on_ack(&self, processed_through: u64) -> Result<(), ChannelViolation> {
+        self.counters.acks_received.increment();
         let mut wakes = WakeList::new();
         self.state.lock().send.on_ack(processed_through, &mut wakes)
     }
@@ -219,6 +319,9 @@ impl ChannelShared {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.send.on_error(sequence, code, &mut wakes)?;
+            if state.abort.is_some() {
+                return Ok(());
+            }
         }
         self.close_send_pool();
         self.core.signals.send(Signal::ChannelRejected {
@@ -262,7 +365,9 @@ impl ChannelShared {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.send.fail(error, &mut wakes);
-            if state.failed || !matches!(state.send_close, SendClose::Open | SendClose::Finishing) {
+            if state.is_silent()
+                || !matches!(state.send_close, SendClose::Open | SendClose::Finishing)
+            {
                 return;
             }
             state.send_close = SendClose::Resetting;
@@ -280,7 +385,8 @@ impl ChannelShared {
     fn send_close_frame(self: &Arc<Self>, mode: CloseMode, frames_transmitted: u64) {
         {
             let mut state = self.state.lock();
-            if state.failed {
+            // The report of an abort replaces the close.
+            if state.is_silent() {
                 return;
             }
             state.send_close = SendClose::Closed;
@@ -326,22 +432,23 @@ impl ChannelShared {
 
     /// Removes the channel when no more frames can arrive or be sent.
     fn check_retired(self: &Arc<Self>) {
+        let _dependencies;
         {
+            let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            let is_done = state.send_close == SendClose::Closed
-                && state.receive.is_drained()
-                && !state.send.has_requests()
-                && state.peer_requests == 0
-                && state.tokens == 0;
-            if !is_done || state.retired || state.failed {
+            if !state.is_done() || state.retired || state.failed {
                 drop(state);
                 return self.check_unbound();
             }
             state.retired = true;
+            _dependencies = std::mem::take(&mut state.dependencies);
+            // Returns the buffers for answers that the peer did not send.
+            let error = TransportError::ChannelReset;
+            state.send.fail_requests(&error, &mut wakes);
         }
         let wakers = self.core.table.lock().remove(self.id);
         wakers.into_iter().for_each(Waker::wake);
-        tracing::debug!(channel = %self.id, key = %self.key, "channel is retired");
+        tracing::debug!(parent: &self.span, "channel is closed");
         self.core.try_goodbye();
         self.check_unbound();
     }
@@ -391,6 +498,11 @@ impl ChannelShared {
             state.receive.end(error.clone(), &mut wakes)
         };
         drop(undelivered);
+        self.close_pools();
+    }
+
+    /// Fails all operations that wait for a buffer.
+    fn close_pools(&self) {
         self.close_send_pool();
         let terminal_pool = self.peer.get().and_then(|peer| peer.terminal_pool.as_ref());
         for pool in terminal_pool.into_iter().chain(&self.response_pool) {
@@ -405,7 +517,7 @@ impl ChannelShared {
         let time = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            if state.failed || state.retired {
+            if state.is_silent() || state.retired {
                 return;
             }
             state
@@ -422,7 +534,7 @@ impl ChannelShared {
         let undelivered = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
-            if state.failed || state.receive.is_closed() || state.receive.mark_rejected() {
+            if state.is_silent() || state.receive.is_closed() || state.receive.mark_rejected() {
                 return;
             }
             self.core
@@ -462,9 +574,11 @@ impl ChannelShared {
     /// Returns the watermark to report to the peer.
     pub fn take_ack(&self) -> Option<(ChannelId, u64)> {
         let mut state = self.state.lock();
-        if state.failed || state.retired {
+        if state.is_silent() || state.retired {
             return None;
         }
-        Some((self.id, state.receive.take_ack()?))
+        let processed_through = state.receive.take_ack()?;
+        self.counters.acks_sent.increment();
+        Some((self.id, processed_through))
     }
 }

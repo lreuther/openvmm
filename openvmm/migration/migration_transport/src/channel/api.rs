@@ -5,9 +5,9 @@
 
 use super::ChannelShared;
 use super::SendClose;
-use super::frames::Payload;
 use crate::ChannelId;
 use crate::ChannelKey;
+use crate::ChannelStats;
 use crate::Message;
 use crate::SendBuffer;
 use crate::SendOptions;
@@ -15,10 +15,14 @@ use crate::TransportError;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::sync::receive::Arrival;
+use crate::sync::send::Commit;
 use crate::sync::send::Cutoff;
 use crate::sync::send::Outcome;
+use crate::sync::send::Target;
 use crate::wake::WakeList;
+use inspect_counters::SharedCounter;
 use migration_transport_protocol::control::CloseMode;
+use pal_async::timer::Instant;
 use std::fmt;
 use std::fmt::Debug;
 use std::future::poll_fn;
@@ -40,6 +44,7 @@ pub struct Channel {
 
 impl Channel {
     pub(super) fn new(channel: Arc<ChannelShared>) -> Self {
+        tracing::debug!(parent: &channel.span, "channel is open");
         Self {
             sender: ChannelSender(Arc::new(SenderHandle(channel.clone()))),
             receiver: ChannelReceiver(channel),
@@ -54,6 +59,11 @@ impl Channel {
     /// Returns the key.
     pub fn key(&self) -> &ChannelKey {
         &self.receiver.0.key
+    }
+
+    /// Returns statistics of both directions.
+    pub fn stats(&self) -> ChannelStats {
+        self.receiver.0.stats()
     }
 
     /// Splits the channel into its directions.
@@ -100,13 +110,18 @@ impl Debug for ChannelSender {
 }
 
 impl ChannelSender {
-    fn channel(&self) -> &Arc<ChannelShared> {
+    pub(super) fn channel(&self) -> &Arc<ChannelShared> {
         &self.0.0
     }
 
     /// Returns the ID of the channel.
     pub fn id(&self) -> ChannelId {
         self.channel().id
+    }
+
+    /// Returns statistics of both directions of the channel.
+    pub fn stats(&self) -> ChannelStats {
+        self.channel().stats()
     }
 
     /// Returns the maximum size of a message.
@@ -144,11 +159,11 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let credit = Admission::new(channel).await?;
-        let sequence = credit.send(payload, options, None)?;
+        let commit = channel.admit(&mut None).await?;
+        channel.send_message(commit, false, payload, options);
         Ok(SendTicket {
             channel: channel.clone(),
-            sequence,
+            sequence: commit.sequence,
         })
     }
 
@@ -175,16 +190,18 @@ impl ChannelSender {
         if let Some(error) = channel.state.lock().send.closed() {
             return Err(error.clone());
         }
-        let response = responses
-            .acquire()
-            .await
-            .map_err(|_| channel.send_error())?;
-        let response = Returned::new(channel, response);
+        let mut response = ResponseGuard {
+            channel,
+            buffer: None,
+        };
+        let buffer = responses.acquire().await;
+        response.buffer = Some(buffer.map_err(|_| channel.send_error())?);
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let credit = Admission::new(channel).await?;
-        let sequence = credit.send(payload, options, Some(response.take()))?;
+        let commit = channel.admit(&mut response.buffer).await?;
+        channel.send_message(commit, true, payload, options);
+        let sequence = commit.sequence;
 
         let request = PendingRequest { channel, sequence };
         let outcome =
@@ -223,11 +240,27 @@ impl ChannelSender {
 }
 
 impl ChannelShared {
+    /// Waits until a message can be sent, and assigns its place in the sequence
+    /// of the channel. Takes `response` if it returns a value.
+    async fn admit(&self, response: &mut Option<PoolBuffer>) -> Result<Commit, TransportError> {
+        loop {
+            let credit = Admission::new(self).await?;
+            if let Some(commit) = credit.commit(response)? {
+                return Ok(commit);
+            }
+        }
+    }
+
     /// Closes the sending direction gracefully.
     pub(super) async fn finish(self: &Arc<Self>) -> Result<(), TransportError> {
         let cutoff = {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
+            if state.is_silent()
+                && let Some(error) = state.send.closed()
+            {
+                return Err(error.clone());
+            }
             if state.send_close == SendClose::Open {
                 state.send_close = SendClose::Finishing;
                 state.send.close(TransportError::ChannelClosed, &mut wakes);
@@ -303,6 +336,11 @@ impl ChannelReceiver {
     /// Returns the ID of the channel.
     pub fn id(&self) -> ChannelId {
         self.0.id
+    }
+
+    /// Returns statistics of both directions of the channel.
+    pub fn stats(&self) -> ChannelStats {
+        self.0.stats()
     }
 
     /// Waits for the next message. Returns `None` after the peer closed its
@@ -442,6 +480,9 @@ impl ReceivedMessage {
         let payload = channel
             .prepare(message, channel.peer().terminal_pool.as_ref())
             .await?;
+        if channel.state.lock().is_silent() {
+            return Err(channel.send_error());
+        }
         if self.buffer.take().is_some() {
             channel.send_response(self.sequence, payload);
         }
@@ -463,6 +504,8 @@ impl Drop for ReceivedMessage {
 struct Admission<'a> {
     channel: &'a ChannelShared,
     waiter: Option<u64>,
+    /// When the wait began, and the counter for its duration.
+    waiting: Option<(Instant, &'a SharedCounter)>,
 }
 
 impl<'a> Admission<'a> {
@@ -470,6 +513,7 @@ impl<'a> Admission<'a> {
         Self {
             channel,
             waiter: None,
+            waiting: None,
         }
     }
 }
@@ -484,12 +528,21 @@ impl<'a> Future for Admission<'a> {
         let this = &mut *self;
         let mut wakes = WakeList::new();
         let mut state = this.channel.state.lock();
-        state
+        let result = state
             .send
-            .poll_reserve(&mut this.waiter, cx.waker(), &mut wakes)
-            .map_ok(|()| Credit {
-                channel: Some(this.channel),
-            })
+            .poll_reserve(&mut this.waiter, cx.waker(), &mut wakes);
+        if result.is_pending() && this.waiting.is_none() {
+            let counters = &this.channel.counters;
+            let counter = if state.send.is_generation_open() {
+                &counters.credit_wait_ns
+            } else {
+                &counters.generation_wait_ns
+            };
+            this.waiting = Some((Instant::now(), counter));
+        }
+        result.map_ok(|()| Credit {
+            channel: Some(this.channel),
+        })
     }
 }
 
@@ -499,14 +552,17 @@ struct Credit<'a> {
 }
 
 impl Credit<'_> {
-    fn send(
+    /// Returns `None` if the message must wait again.
+    fn commit(
         mut self,
-        payload: Payload,
-        options: &SendOptions,
-        response: Option<PoolBuffer>,
-    ) -> Result<u64, TransportError> {
+        response: &mut Option<PoolBuffer>,
+    ) -> Result<Option<Commit>, TransportError> {
         let channel = self.channel.take().expect("credit is used once");
-        channel.send_message(payload, options, response)
+        let mut wakes = WakeList::new();
+        let mut state = channel.state.lock();
+        let commit = state.send.commit(response, &mut wakes)?;
+        state.tokens += u64::from(commit.is_some());
+        Ok(commit)
     }
 }
 
@@ -522,6 +578,10 @@ impl Drop for Credit<'_> {
 
 impl Drop for Admission<'_> {
     fn drop(&mut self) {
+        if let Some((start, counter)) = self.waiting {
+            let elapsed = Instant::now().saturating_sub(start);
+            counter.add(elapsed.as_nanos() as u64);
+        }
         if let Some(waiter) = self.waiter {
             let mut wakes = WakeList::new();
             let mut state = self.channel.state.lock();
@@ -556,9 +616,10 @@ impl Future for CutoffWait<'_> {
     ) -> Poll<Self::Output> {
         let this = &mut *self;
         let mut state = this.channel.state.lock();
+        let target = Target::Cutoff(this.cutoff);
         state
             .send
-            .poll_reached(this.cutoff, &mut this.waiter, cx.waker())
+            .poll_reached(target, &mut this.waiter, cx.waker())
     }
 }
 
@@ -588,30 +649,19 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
-/// A response buffer that is not in use yet.
-struct Returned<'a> {
+/// The response buffer of a request that is not sent yet.
+///
+/// Create it before the wait for the buffer: a wait that ends early can also
+/// return a buffer, and the channel can only be released when all are back.
+struct ResponseGuard<'a> {
     channel: &'a ChannelShared,
     buffer: Option<PoolBuffer>,
 }
 
-impl<'a> Returned<'a> {
-    fn new(channel: &'a ChannelShared, buffer: PoolBuffer) -> Self {
-        Self {
-            channel,
-            buffer: Some(buffer),
-        }
-    }
-
-    fn take(mut self) -> PoolBuffer {
-        self.buffer.take().expect("buffer is taken once")
-    }
-}
-
-impl Drop for Returned<'_> {
+impl Drop for ResponseGuard<'_> {
     fn drop(&mut self) {
-        if self.buffer.take().is_some() {
-            self.channel.check_unbound();
-        }
+        self.buffer = None;
+        self.channel.check_unbound();
     }
 }
 

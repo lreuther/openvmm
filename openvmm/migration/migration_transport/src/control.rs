@@ -6,16 +6,18 @@
 //! One task sends all control frames, so they have one order. The queue bounds
 //! how many control frames can be ahead of another one:
 //!
-//! - `ABORT`, `ABORT_CUT`, `PING` and `PONG` have their own buffers and go
-//!   first.
+//! - `HELLO` and `CAPABILITIES` go before all other frames.
+//! - `ABORT`, `PING` and `PONG` have their own buffers and go next.
 //! - API calls wait for one of a limited number of slots. They are then served
 //!   in FIFO order.
-//! - All other frames share one position in this FIFO order. It moves to the
-//!   end each time it is served. These frames keep their own order.
+//! - `ACK` has one position in this FIFO order.
+//! - All other frames share one position. It moves to the end each time it is
+//!   served. These frames keep their own order.
 //!
 //! Frames that open and close channels must keep their order, so they are never
 //! sent as frames of API calls. An API call can overtake a frame that is queued
-//! earlier, for example a `CHANNEL_CLOSE` for the same key.
+//! earlier, for example a `CHANNEL_CLOSE` for the same key. `ABORT_CUT` has its
+//! own buffer, but also keeps its order, because it refers to these channels.
 
 use crate::backend::BackendError;
 use crate::backend::BackendIo;
@@ -41,22 +43,29 @@ use std::task::Waker;
 /// The number of control frames that have their own buffers.
 pub(crate) const RESERVED_BUFFERS: u32 = 4;
 
+/// The maximum number of frames up to and including a control frame, without
+/// those that hold a shared buffer and those of API calls. Besides the frames
+/// with their own buffers, these are one of the other frames and the frame
+/// itself.
+pub(crate) const MAX_FRAMES_AHEAD: u32 = RESERVED_BUFFERS + 2;
+
 /// The right to queue one frame for an API call.
 pub(crate) type CallPermit = PoolBuffer;
 
 /// The priority of a control frame. Smaller values go first.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Priority {
+    Setup,
     Abort,
-    AbortCut,
     Ping,
     Pong,
     Normal,
 }
 
-const URGENT: [Priority; RESERVED_BUFFERS as usize] = [
+/// The priorities of frames that have their own queue.
+const QUEUES: [Priority; 4] = [
+    Priority::Setup,
     Priority::Abort,
-    Priority::AbortCut,
     Priority::Ping,
     Priority::Pong,
 ];
@@ -78,12 +87,13 @@ pub(crate) enum Content {
 
 enum Turn {
     Call(Entry),
+    Acks(Entry),
     Internal,
 }
 
 #[derive(Default)]
 struct State {
-    urgent: [VecDeque<Entry>; URGENT.len()],
+    urgent: [VecDeque<Entry>; QUEUES.len()],
     turns: VecDeque<Turn>,
     internal: VecDeque<Entry>,
     /// No frames are added. The queued ones are still sent.
@@ -93,8 +103,17 @@ struct State {
 }
 
 impl State {
+    /// Returns the type of the next frame with the priority `Normal`.
+    fn next_normal(&self) -> Option<FrameType> {
+        let entry = match self.turns.front()? {
+            Turn::Call(entry) | Turn::Acks(entry) => entry,
+            Turn::Internal => self.internal.front()?,
+        };
+        Some(entry.frame_type)
+    }
+
     fn first(&self) -> Option<Priority> {
-        URGENT
+        QUEUES
             .into_iter()
             .find(|&priority| !self.urgent[priority as usize].is_empty())
             .or_else(|| (!self.turns.is_empty()).then_some(Priority::Normal))
@@ -122,6 +141,15 @@ impl ControlQueue {
             state: Default::default(),
             io: OnceLock::new(),
         }
+    }
+
+    /// Returns the number of queued frames.
+    pub fn len(&self) -> usize {
+        let state = self.state.lock();
+        let is_not_internal = |turn: &&Turn| !matches!(turn, Turn::Internal);
+        state.urgent.iter().map(VecDeque::len).sum::<usize>()
+            + state.turns.iter().filter(is_not_internal).count()
+            + state.internal.len()
     }
 
     /// Sets the backend that new frames are announced to.
@@ -184,14 +212,19 @@ impl ControlQueue {
         self.push_internal(self.entry(message, None));
     }
 
-    /// Queues an `ACK` frame.
+    /// Queues an `ACK` frame. The caller must not queue another one before this
+    /// one is taken.
+    ///
+    /// It does not wait for the frames that open and close channels, because
+    /// there can be many of them.
     pub fn send_acks(&self) {
-        self.push_internal(Entry {
+        let entry = Entry {
             frame_type: FrameType::ACK,
             content: Content::Acks,
             reservation: self.io.get().map(|io| io.reserve_control()),
             _permit: None,
-        });
+        };
+        self.update(|state| state.turns.push_back(Turn::Acks(entry)));
     }
 
     fn push_internal(&self, entry: Entry) {
@@ -203,12 +236,17 @@ impl ControlQueue {
         });
     }
 
-    /// Queues a frame that goes first.
+    /// Queues a frame that the peer needs before all others.
+    pub fn send_setup(&self, message: &ControlMessage<'_>) {
+        let entry = self.entry(message, None);
+        self.update(|state| state.urgent[Priority::Setup as usize].push_back(entry));
+    }
+
+    /// Queues a frame that overtakes all frames except those of the setup.
     pub fn send_urgent(&self, message: &ControlMessage<'_>) {
         let entry = self.entry(message, None);
         let priority = match entry.frame_type {
             FrameType::ABORT => Priority::Abort,
-            FrameType::ABORT_CUT => Priority::AbortCut,
             FrameType::PING => Priority::Ping,
             FrameType::PONG => Priority::Pong,
             frame_type => unreachable!("frame type {frame_type:?} is not urgent"),
@@ -262,7 +300,7 @@ impl ControlQueue {
             return state.urgent[priority as usize].pop_front();
         }
         match state.turns.pop_front()? {
-            Turn::Call(entry) => Some(entry),
+            Turn::Call(entry) | Turn::Acks(entry) => Some(entry),
             Turn::Internal => {
                 let entry = state.internal.pop_front();
                 if !state.internal.is_empty() {
@@ -278,9 +316,13 @@ impl ControlQueue {
     pub async fn next(&self, pools: &ControlPools) -> Option<(Entry, PoolBuffer)> {
         loop {
             let priority = self.wait().await?;
+            let is_cut = self.state.lock().next_normal() == Some(FrameType::ABORT_CUT);
             let pool = match priority {
-                Priority::Normal => &pools.shared,
-                urgent => &pools.reserved[urgent as usize],
+                Priority::Abort => &pools.abort,
+                Priority::Ping => &pools.ping,
+                Priority::Pong => &pools.pong,
+                Priority::Normal if is_cut => &pools.abort_cut,
+                Priority::Setup | Priority::Normal => &pools.shared,
             };
             let acquire = std::pin::pin!(pool.acquire());
             let preempted = std::pin::pin!(self.preempted(priority));
@@ -289,9 +331,26 @@ impl ControlQueue {
                 futures::future::Either::Right(_) => continue,
             };
             if let Some(entry) = self.take(priority) {
+                if entry.frame_type == FrameType::GOODBYE {
+                    self.end();
+                }
                 return Some((entry, buffer));
             }
         }
+    }
+
+    /// Drops all frames and the later ones, because `GOODBYE` is the last frame
+    /// of a node. Probes of the peer can still arrive after it.
+    fn end(&self) {
+        // The entries hold reservations, which must not be dropped under the
+        // lock.
+        let _dropped = std::mem::replace(
+            &mut *self.state.lock(),
+            State {
+                finishing: true,
+                ..Default::default()
+            },
+        );
     }
 
     /// Closes the queue after the frames that it contains.
@@ -324,7 +383,10 @@ impl ControlQueue {
 /// Buffers for control frames to send.
 pub(crate) struct ControlPools {
     shared: BufferPool,
-    reserved: [BufferPool; URGENT.len()],
+    abort: BufferPool,
+    abort_cut: BufferPool,
+    ping: BufferPool,
+    pong: BufferPool,
 }
 
 impl ControlPools {
@@ -341,8 +403,23 @@ impl ControlPools {
         };
         Ok(Self {
             shared: pool(count)?,
-            reserved: [pool(1)?, pool(1)?, pool(1)?, pool(1)?],
+            abort: pool(1)?,
+            abort_cut: pool(1)?,
+            ping: pool(1)?,
+            pong: pool(1)?,
         })
+    }
+
+    pub fn disable_release_hooks(&self) {
+        for pool in [
+            &self.shared,
+            &self.abort,
+            &self.abort_cut,
+            &self.ping,
+            &self.pong,
+        ] {
+            pool.disable_release_hook();
+        }
     }
 }
 
@@ -350,6 +427,7 @@ impl ControlPools {
 mod tests {
     use super::*;
     use futures::FutureExt;
+    use migration_transport_protocol::Role;
     use test_with_tracing::test;
 
     fn pools(count: u32) -> ControlPools {
@@ -363,7 +441,10 @@ mod tests {
         };
         ControlPools {
             shared: pool(count),
-            reserved: [pool(1), pool(1), pool(1), pool(1)],
+            abort: pool(1),
+            abort_cut: pool(1),
+            ping: pool(1),
+            pong: pool(1),
         }
     }
 
@@ -399,6 +480,19 @@ mod tests {
     }
 
     #[test]
+    fn nothing_follows_goodbye() {
+        let (queue, pools) = (ControlQueue::new(1), pools(8));
+        queue.send_internal(&ControlMessage::Goodbye);
+        queue.send_acks();
+        queue.send_urgent(&ControlMessage::Ping { nonce: 1 });
+        assert_eq!(next(&queue, &pools), Some((FrameType::PING, 1)));
+        assert_eq!(next(&queue, &pools), Some((FrameType::GOODBYE, 0)));
+        queue.send_urgent(&ControlMessage::Pong { nonce: 2 });
+        queue.send_internal(&signal(3));
+        assert!(matches!(queue.next(&pools).now_or_never(), Some(None)));
+    }
+
+    #[test]
     fn ordered_calls_do_not_overtake_internal_frames() {
         let (queue, pools) = (ControlQueue::new(1), pools(8));
         for code in 1..=3 {
@@ -411,6 +505,21 @@ mod tests {
             .collect();
         assert_eq!(order, [1, 2, 3, 4]);
         assert!(queue.try_admit().is_some());
+    }
+
+    #[test]
+    fn acknowledgements_do_not_wait_for_other_internal_frames() {
+        let (queue, pools) = (ControlQueue::new(1), pools(8));
+        for code in 1..=100 {
+            queue.send_internal(&signal(code));
+        }
+        queue.send_acks();
+        let order: Vec<_> = (0..4)
+            .map(|_| queue.next(&pools).now_or_never().unwrap().unwrap())
+            .map(|(entry, _buffer)| entry.frame_type)
+            .collect();
+        assert_eq!(order[..2], [FrameType::SIGNAL, FrameType::ACK]);
+        assert_eq!(order[2..], [FrameType::SIGNAL; 2]);
     }
 
     #[test]
@@ -442,6 +551,41 @@ mod tests {
         // Only the last PONG is sent.
         assert_eq!(next(&queue, &pools), Some((FrameType::PONG, 2)));
         assert_eq!(next(&queue, &pools), None);
+    }
+
+    #[test]
+    fn setup_goes_first_and_the_report_of_an_abort_keeps_its_order() {
+        let (queue, pools) = (ControlQueue::new(8), pools(3));
+        queue.send_internal(&signal(1));
+        queue.send_internal(&ControlMessage::AbortCut {
+            last: true,
+            entries: &[],
+        });
+        queue.send_internal(&signal(2));
+        queue.send_urgent(&ControlMessage::Abort { code: 3, text: "" });
+        queue.send_setup(&ControlMessage::Hello {
+            min_version: 1,
+            max_version: 1,
+            role: Role::Source,
+            instance_id: "test",
+        });
+        let mut buffers = Vec::new();
+        let mut order = Vec::new();
+        while let Some(Some((entry, buffer))) = queue.next(&pools).now_or_never() {
+            order.push(entry.frame_type);
+            // The report needs none of the shared buffers.
+            buffers.push(buffer);
+        }
+        assert_eq!(
+            order,
+            [
+                FrameType::HELLO,
+                FrameType::ABORT,
+                FrameType::SIGNAL,
+                FrameType::ABORT_CUT,
+                FrameType::SIGNAL,
+            ]
+        );
     }
 
     #[test]

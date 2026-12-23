@@ -1,0 +1,52 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "fuzz_migration_transport_core"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport.workspace = true
+migration_transport_loopback.workspace = true
+migration_transport_protocol.workspace = true
+xtask_fuzz.workspace = true
+
+pal_async.workspace = true
+
+arbitrary = { workspace = true, features = ["derive"] }
+futures.workspace = true
+parking_lot.workspace = true
+zerocopy.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libfuzzer-sys.workspace = true
+
+[package.metadata.xtask.unused-deps]
+# required for the xtask_fuzz macro, but unused_deps doesn't know that
+ignored = ["libfuzzer-sys"]
+
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.xtask.fuzz.onefuzz-allowlist]
+fuzz_migration_transport_core_receiver = ["fuzz_receiver.rs", "../src/**/*.rs"]
+fuzz_migration_transport_core_sync = ["fuzz_sync.rs", "../src/**/*.rs"]
+
+[[bin]]
+name = "fuzz_migration_transport_core_receiver"
+path = "fuzz_receiver.rs"
+test = false
+doc = false
+doctest = false
+
+[[bin]]
+name = "fuzz_migration_transport_core_sync"
+path = "fuzz_sync.rs"
+test = false
+doc = false
+doctest = false
+
+[lints]
+workspace = true

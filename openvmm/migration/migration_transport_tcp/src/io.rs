@@ -104,10 +104,8 @@ impl TcpIo {
             let writer = FrameWriter::new(
                 write_half,
                 connection,
-                &*driver,
                 context.guest_memory.clone(),
                 pace()?,
-                limits.progress_timeout,
                 connection_counters.clone(),
             );
             tasks.readers.push(driver.spawn("migration-tcp-reader", {
@@ -158,7 +156,9 @@ impl Shared {
         loop {
             match self.receive(connection, &mut reader, counters).await {
                 Ok(true) => {}
-                Ok(false) if self.close_expected.load(Ordering::Relaxed) => return,
+                Ok(false) if self.close_expected.load(Ordering::Relaxed) => {
+                    return self.sink.closed(connection);
+                }
                 Ok(false) => return self.fail(BackendError::ConnectionClosed(connection)),
                 Err(error) => return self.fail(error),
             }

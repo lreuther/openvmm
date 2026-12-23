@@ -20,6 +20,7 @@ use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::message::GuestRange;
 use crate::sync::receive::Arrival;
+use crate::sync::send::Commit;
 use crate::sync::send::Outcome;
 use crate::wake::WakeList;
 use migration_transport_protocol::extension::ExtensionBytes;
@@ -139,7 +140,7 @@ impl ChannelShared {
     }
 
     fn submit(&self, header: FrameHeader, payload: Payload, token: CompletionToken) {
-        self.io().submit(OutboundFrame {
+        let frame = OutboundFrame {
             header: FrameHeader {
                 channel_id: self.id.0.into(),
                 payload_len: payload.len.into(),
@@ -154,24 +155,21 @@ impl ChannelShared {
             permit: None,
             reservation: None,
             token,
-        });
+        };
+        self.counters.wire_bytes_sent.add(frame.wire_len());
+        self.io().submit(frame);
     }
 
-    /// Uses a reserved credit to send a message. `response` is the buffer for
-    /// the response if the message is a request.
+    /// Sends a message that has its place in the sequence of the channel.
     pub(super) fn send_message(
         &self,
+        commit: Commit,
+        is_request: bool,
         payload: Payload,
         options: &SendOptions,
-        response: Option<PoolBuffer>,
-    ) -> Result<u64, TransportError> {
-        let is_request = response.is_some();
-        let commit = {
-            let mut state = self.state.lock();
-            let commit = state.send.commit(response)?;
-            state.tokens += 1;
-            commit
-        };
+    ) {
+        self.counters.messages_sent.increment();
+        self.counters.content_bytes_sent.add(payload.len.into());
         let flags = FrameFlags::new()
             .with_force_ack(options.force_ack)
             .with_credit_exhausted(commit.credit_exhausted);
@@ -184,6 +182,7 @@ impl ChannelShared {
                 },
                 flags: flags.into_bits().into(),
                 sequence: commit.sequence.into(),
+                generation: commit.generation.into(),
                 ..FrameHeader::new_zeroed()
             },
             payload,
@@ -192,14 +191,13 @@ impl ChannelShared {
                 sequence: commit.sequence,
             },
         );
-        Ok(commit.sequence)
     }
 
     /// Sends the terminal frame of a request, and counts it as processed.
     fn send_terminal(self: &Arc<Self>, frame_type: FrameType, request: u64, payload: Payload) {
         {
             let mut state = self.state.lock();
-            if state.failed {
+            if state.is_silent() {
                 return;
             }
             state.tokens += 1;
@@ -235,6 +233,13 @@ impl ChannelShared {
         );
     }
 
+    fn count_received(&self, header: &FrameHeader) {
+        let head = size_of::<FrameHeader>() as u64 + u64::from(header.ext_words) * 8;
+        self.counters
+            .wire_bytes_received
+            .add(head + u64::from(header.payload_len.get()));
+    }
+
     /// Returns the target for the payload of a data or request frame.
     pub fn message_target(&self, header: &FrameHeader) -> Result<InboundTarget, ChannelViolation> {
         let content_len = header.content_len.get();
@@ -262,6 +267,11 @@ impl ChannelShared {
         header: &FrameHeader,
         payload: InboundPayload,
     ) -> Result<(), ChannelViolation> {
+        self.counters.messages_received.increment();
+        self.counters
+            .content_bytes_received
+            .add(header.content_len.get().into());
+        self.count_received(header);
         let sequence = header.sequence.get();
         let is_request = header.frame_type == FrameType::REQUEST;
         let flags = header.flags();
@@ -326,6 +336,7 @@ impl ChannelShared {
         header: &FrameHeader,
         payload: InboundPayload,
     ) -> Result<(), ChannelViolation> {
+        self.count_received(header);
         let InboundPayload::Buffer(buffer) = payload else {
             return Err(ChannelViolation::InvalidState);
         };
@@ -336,11 +347,15 @@ impl ChannelShared {
             let (status, _) = buffer
                 .split_first_chunk()
                 .expect("response buffers have room for a status");
-            Outcome::Status(u32::from_le_bytes(*status))
+            let status = u32::from_le_bytes(*status);
+            // The channel can only be released when all buffers are back.
+            drop(buffer);
+            Outcome::Status(status)
         };
         {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
+            state.received_terminals += 1;
             state
                 .send
                 .end_request(header.reply_to.get(), outcome, &mut wakes);

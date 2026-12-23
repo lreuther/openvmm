@@ -15,7 +15,9 @@ use migration_transport::ProtocolError;
 use migration_transport::Role;
 use migration_transport::SendOptions;
 use migration_transport::Signal;
+use migration_transport::TransportError;
 use migration_transport::TransportInstance;
+use migration_transport_loopback::LoopbackConfig;
 use migration_transport_protocol::control::AbortScope;
 use migration_transport_protocol::control::AckEntry;
 use migration_transport_protocol::control::ChannelAgreement;
@@ -196,6 +198,39 @@ async fn data_frames(driver: DefaultDriver) {
         |error| matches!(error, FatalError::Protocol(ProtocolError::Header(_))),
     )
     .await;
+}
+
+/// A message that arrives on two connections is a duplicate, even if none of
+/// the frames is complete when the second one starts.
+#[async_test]
+async fn duplicate_on_another_connection(driver: DefaultDriver) {
+    let loopback = LoopbackConfig {
+        connections: 2,
+        ..Default::default()
+    };
+    let (instance, peer) = establish_with_peer_over(
+        &driver,
+        &loopback,
+        config(&driver, Role::Source),
+        &capabilities(2),
+    )
+    .await;
+    let instance = instance.unwrap();
+    peer.send(&proposal(PEER_CHANNEL, "channel"));
+    idle().await;
+    let key = key("channel");
+    let _channel = within(&driver, instance.open_channel(&key, local_config()))
+        .await
+        .unwrap();
+    let mut signals = instance.signals();
+    for connection in 0..2 {
+        peer.raw
+            .send(connection, &data(1, 100), &ExtensionBytes::new(), &[0; 100]);
+    }
+    let Some(Signal::Failed { error }) = within(&driver, signals.recv()).await else {
+        panic!("unexpected signal")
+    };
+    assert!(violation(ChannelViolation::Duplicate(1))(&error));
 }
 
 #[async_test]
@@ -407,4 +442,42 @@ async fn peer_can_reject_a_proposal(driver: DefaultDriver) {
         panic!("unexpected signal")
     };
     assert!(violation(ChannelViolation::Unknown)(&error));
+}
+
+/// An open ends even if the answer of the peer is invalid.
+#[async_test]
+async fn invalid_answer_ends_the_open(driver: DefaultDriver) {
+    let accept = ControlMessage::ChannelAccept {
+        channel: 1,
+        receive: RECEIVE,
+        agreement: ChannelAgreement {
+            class: TrafficClass::Control,
+            ..AGREEMENT
+        },
+    };
+    let reject = ControlMessage::ChannelReject {
+        channel: 1,
+        reason: RejectReason::Crossed,
+    };
+    let close = ControlMessage::ChannelClose {
+        channel: 1,
+        mode: CloseMode::Reset,
+        frames_transmitted: 0,
+    };
+    for answer in [accept, reject, close] {
+        let (instance, peer) =
+            establish_with_peer(&driver, config(&driver, Role::Source), &capabilities(1)).await;
+        let instance = instance.unwrap();
+        let name = key("channel");
+        let open = instance.open_channel(&name, local_config());
+        let answer = async {
+            peer.receive_type(FrameType::CHANNEL_OPEN).await;
+            peer.send(&answer);
+        };
+        let (result, ()) = within(&driver, async { futures::join!(open, answer) }).await;
+        assert!(matches!(
+            result,
+            Err(ChannelOpenError::Transport(TransportError::Failed(_)))
+        ));
+    }
 }

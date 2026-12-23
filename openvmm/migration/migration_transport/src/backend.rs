@@ -51,6 +51,7 @@ use std::fmt::Debug;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -179,9 +180,6 @@ pub struct IoLimits {
     /// The maximum number of consecutive transport control frames while a frame
     /// of a `Control`-class channel waits.
     pub control_burst: u32,
-    /// The time without progress after which a connection that has data to send
-    /// fails.
-    pub progress_timeout: Duration,
 }
 
 /// What a backend needs to start.
@@ -295,7 +293,7 @@ pub trait BackendIo: Inspect + Send + Sync {
     /// waits for placements in progress.
     ///
     /// Returns, for each channel, the number of frames that it transmitted
-    /// since the channel was bound.
+    /// since the channel was bound. All frames in scope are then completed.
     async fn cut(&self, channels: &[ChannelId], scope: CutScope) -> Vec<ChannelCut>;
 
     /// Returns the statistics of each connection.
@@ -348,6 +346,10 @@ pub trait BackendSink: Send + Sync {
         kind: CompletionKind,
         result: Result<(), BackendError>,
     );
+
+    /// Reports that the peer closed a connection after
+    /// [`BackendIo::expect_close`].
+    fn closed(&self, connection: u32);
 
     /// Reports an error that ends the instance.
     fn failed(&self, error: BackendError);
@@ -569,6 +571,10 @@ pub struct ConnectionStats {
     /// The time during which the backend had data to send, but the connection
     /// accepted none.
     pub write_blocked: Duration,
+    /// Whether the connection currently accepts no data, although the backend
+    /// has data to send. The core fails the instance if this lasts too long and
+    /// `bytes_sent` does not change.
+    pub is_blocked: bool,
 }
 
 /// Counts what [`ConnectionStats`] reports.
@@ -588,6 +594,8 @@ pub struct ConnectionCounters {
     pub receive_calls: SharedCounter,
     /// The time during which the connection accepted no data, in nanoseconds.
     pub write_blocked_ns: SharedCounter,
+    /// Whether the connection currently accepts no data.
+    pub is_blocked: AtomicBool,
 }
 
 impl ConnectionCounters {
@@ -601,6 +609,7 @@ impl ConnectionCounters {
             send_calls: self.send_calls.get(),
             receive_calls: self.receive_calls.get(),
             write_blocked: Duration::from_nanos(self.write_blocked_ns.get()),
+            is_blocked: self.is_blocked.load(Ordering::Relaxed),
         }
     }
 }

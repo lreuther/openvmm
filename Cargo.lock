@@ -2873,6 +2873,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_migration_transport_core"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "futures",
+ "libfuzzer-sys",
+ "migration_transport",
+ "migration_transport_loopback",
+ "migration_transport_protocol",
+ "pal_async",
+ "parking_lot",
+ "xtask_fuzz",
+ "zerocopy",
+]
+
+[[package]]
 name = "fuzz_nvme_driver"
 version = "0.0.0"
 dependencies = [
@@ -4667,6 +4683,7 @@ checksum = "419e0dc8046cb947daa77eb95ae174acfbddb7673b4151f56d1eed8e93fbfaca"
 dependencies = [
  "cfg-if",
  "generator",
+ "pin-utils",
  "scoped-tls",
  "tracing",
  "tracing-subscriber",
@@ -5052,6 +5069,7 @@ dependencies = [
  "inspect",
  "inspect_counters",
  "linkme",
+ "loom",
  "mesh",
  "migration_transport_defs",
  "migration_transport_loopback",

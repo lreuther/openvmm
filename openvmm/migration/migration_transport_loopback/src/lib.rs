@@ -35,6 +35,7 @@ use migration_transport::registry::ProviderError;
 use migration_transport_defs::BackendHandle;
 use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FrameHeader;
+use migration_transport_protocol::header::FrameType;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -169,6 +170,13 @@ impl LoopbackBackend {
         }
     }
 
+    /// Records the control frames that this backend sends.
+    pub fn record_control_frames(&self) -> ControlRecorder {
+        let link = self.endpoint.outgoing[0].clone();
+        link.record_control_frames();
+        ControlRecorder(link)
+    }
+
     /// Returns a handle for the provider. It is only valid in this process.
     pub fn into_handle(self) -> BackendHandle {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +201,32 @@ impl Backend for LoopbackBackend {
             self.endpoint,
             context,
         )))
+    }
+}
+
+/// A control frame that arrived.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ControlRecord {
+    /// The type of the frame.
+    pub frame_type: FrameType,
+    /// The number of bytes that the receiver has read on the connection, up to
+    /// and including the frame.
+    pub end: u64,
+}
+
+/// Measures how much data the peer reads before each control frame.
+pub struct ControlRecorder(Arc<Link>);
+
+impl ControlRecorder {
+    /// Returns the number of bytes that the peer has read on the first
+    /// connection.
+    pub fn bytes_read(&self) -> u64 {
+        self.0.bytes_read()
+    }
+
+    /// Returns the control frames that arrived since the last call.
+    pub fn take(&self) -> Vec<ControlRecord> {
+        self.0.take_control_records()
     }
 }
 
