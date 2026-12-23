@@ -15,6 +15,8 @@ test_with_tracing.workspace = true
 [dependencies]
 hypervisor_resources.workspace = true
 openvmm_defs.workspace = true
+migration_orchestration.workspace = true
+migration_transport_defs.workspace = true
 openvmm_pcat_locator.workspace = true
 membacking.workspace = true
 amd_iommu.workspace = true

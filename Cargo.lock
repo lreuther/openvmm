@@ -6407,6 +6407,8 @@ dependencies = [
  "memory_range",
  "mesh",
  "mesh_worker",
+ "migration_orchestration",
+ "migration_transport_defs",
  "missing_dev",
  "nvme_resources",
  "openvmm_defs",

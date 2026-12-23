@@ -109,6 +109,7 @@ use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::VM_WORKER;
+use openvmm_defs::worker::VmStartMode;
 use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
 use openvmm_helpers::disk::OpenDiskOptions;
@@ -1804,7 +1805,7 @@ impl VmService {
                 VmWorkerParameters {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
-                    restore: worker_restore,
+                    start: worker_restore.map_or(VmStartMode::Boot, VmStartMode::Restore),
                     guest_ram,
                     rpc: recv,
                     notify: notify_send,
