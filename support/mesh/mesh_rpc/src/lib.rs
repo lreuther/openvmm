@@ -8,8 +8,8 @@
 //! interop well with mesh channels, allowing gRPC to be easily used with a
 //! mesh-based application.
 //!
-//! Currently, the server supports the gRPC and ttrpc protocols, while the
-//! client only supports the ttrpc protocol.
+//! The server and the client support both protocols. gRPC needs the feature
+//! `grpc`, and is limited to calls with one request and one response message.
 //!
 //! # Usage
 //!
@@ -27,6 +27,8 @@
 extern crate self as mesh_rpc;
 
 pub mod client;
+#[cfg(feature = "grpc")]
+mod grpc;
 mod message;
 mod rpc;
 pub mod server;

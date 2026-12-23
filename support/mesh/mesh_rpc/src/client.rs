@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! TTRPC client.
+//! TTRPC and gRPC client.
+
+#[cfg(feature = "grpc")]
+mod grpc;
 
 use crate::message::MESSAGE_TYPE_REQUEST;
 use crate::message::MESSAGE_TYPE_RESPONSE;
@@ -45,7 +48,7 @@ use std::task::ready;
 use std::time::Duration;
 use unix_socket::UnixStream;
 
-/// A TTRPC client connection.
+/// A TTRPC or gRPC client connection.
 pub struct Client {
     send: mesh::Sender<mesh::OwnedMessage>,
     task: Task<()>,
@@ -131,19 +134,35 @@ impl ClientBuilder {
         self
     }
 
-    /// Builds a new client from a dialier.
+    /// Builds a new ttrpc client from a dialier.
     pub fn build(&self, driver: &(impl Driver + Spawn), dialer: impl Dial) -> Client {
+        self.build_with(driver, dialer, Protocol::Ttrpc)
+    }
+
+    /// Builds a new gRPC client from a dialier.
+    #[cfg(feature = "grpc")]
+    pub fn build_grpc(&self, driver: &(impl Driver + Spawn), dialer: impl Dial) -> Client {
+        self.build_with(driver, dialer, Protocol::Grpc)
+    }
+
+    fn build_with(
+        &self,
+        driver: &(impl Driver + Spawn),
+        dialer: impl Dial,
+        protocol: Protocol,
+    ) -> Client {
         let (send, recv) = mesh::channel();
         let worker = ClientWorker {
             timer: PolledTimer::new(driver),
             failure_timer: PolledTimer::new(driver),
             dialer,
+            protocol,
             waiting: VecDeque::new(),
             rpc_recv: Some(recv),
             last_failure: None,
             failure_timeout: self.retry_timeout,
         };
-        let task = driver.spawn("ttrpc client", worker.run());
+        let task = driver.spawn("rpc client", worker.run());
         Client {
             // Erase the type of the sender.
             send: mesh::local_node::Port::from(send).into(),
@@ -153,9 +172,15 @@ impl ClientBuilder {
 }
 
 impl Client {
-    /// Creates a new client from a dialer.
+    /// Creates a new ttrpc client from a dialer.
     pub fn new(driver: &(impl Driver + Spawn), dialer: impl Dial) -> Self {
         ClientBuilder::new().build(driver, dialer)
+    }
+
+    /// Creates a new gRPC client from a dialer.
+    #[cfg(feature = "grpc")]
+    pub fn new_grpc(driver: &(impl Driver + Spawn), dialer: impl Dial) -> Self {
+        ClientBuilder::new().build_grpc(driver, dialer)
     }
 
     /// Returns a [`CallBuilder`] to build RPCs.
@@ -277,8 +302,17 @@ impl<T: 'static + Send> Future for Call<T> {
     }
 }
 
+/// The protocol on the connection.
+#[derive(Copy, Clone)]
+enum Protocol {
+    Ttrpc,
+    #[cfg(feature = "grpc")]
+    Grpc,
+}
+
 struct ClientWorker<T> {
     dialer: T,
+    protocol: Protocol,
     timer: PolledTimer,
     failure_timer: PolledTimer,
     waiting: VecDeque<ClientRequest<GenericRpc>>,
@@ -294,7 +328,12 @@ impl<T: Dial> ClientWorker<T> {
                 None => break,
                 Some(Ok(stream)) => {
                     tracing::debug!("connection established");
-                    self.run_connection(stream).await.inspect_err(|err| {
+                    let result = match self.protocol {
+                        Protocol::Ttrpc => self.run_connection(stream).await,
+                        #[cfg(feature = "grpc")]
+                        Protocol::Grpc => self.run_connection_grpc(stream).await,
+                    };
+                    result.inspect_err(|err| {
                         tracing::debug!(
                             error = err.as_ref() as &dyn std::error::Error,
                             "connection failed"

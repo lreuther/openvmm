@@ -50,7 +50,7 @@ pub const MESSAGE_TYPE_RESPONSE: u8 = 2;
 /// still skeptical that this is possible because existing senders do not
 /// validate this at all. But let's not take a dependency on messages bigger
 /// than this.)
-const MAX_MESSAGE_SIZE: usize = 0xffffff;
+pub const MAX_MESSAGE_SIZE: usize = 0xffffff;
 
 #[derive(Debug, Error)]
 #[error("message length {0} exceeds maximum allowed size {MAX_MESSAGE_SIZE}")]
