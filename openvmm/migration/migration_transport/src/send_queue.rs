@@ -416,12 +416,16 @@ impl SendQueue {
     }
 
     /// Implements [`BackendIo::cut`](crate::backend::BackendIo::cut).
+    ///
+    /// A channel can be unbound before this function returns, because an abort
+    /// ends channels that are being reset. It then counts as drained.
     pub async fn cut(&self, channels: &[ChannelId], scope: CutScope) -> Vec<ChannelCut> {
         let removed = {
             let mut state = self.0.state.lock();
             for id in channels {
-                let channel = state.channels.get_mut(id).expect("channel is bound");
-                channel.cut = channel.cut.max(Some(scope));
+                if let Some(channel) = state.channels.get_mut(id) {
+                    channel.cut = channel.cut.max(Some(scope));
+                }
             }
             state.remove(|token| {
                 in_scope(scope, token) && channel_of(token).is_some_and(|id| channels.contains(&id))
@@ -431,9 +435,11 @@ impl SendQueue {
 
         poll_fn(|cx| {
             let mut state = self.0.state.lock();
-            let is_done = channels
-                .iter()
-                .all(|id| state.channels[id].is_reported(scope) || state.phase == Phase::Closed);
+            let is_done = state.phase == Phase::Closed
+                || channels
+                    .iter()
+                    .filter_map(|id| state.channels.get(id))
+                    .all(|channel| channel.is_reported(scope));
             if !is_done {
                 state.cut_waiters.push(cx.waker().clone());
                 return Poll::Pending;
@@ -441,10 +447,14 @@ impl SendQueue {
             Poll::Ready(
                 channels
                     .iter()
-                    .map(|id| ChannelCut {
-                        channel: *id,
-                        data_frames: state.channels[id].data.transmitted,
-                        terminal_frames: state.channels[id].terminal.transmitted,
+                    .map(|id| {
+                        let channel = state.channels.get(id);
+                        ChannelCut {
+                            channel: *id,
+                            data_frames: channel.map_or(0, |channel| channel.data.transmitted),
+                            terminal_frames: channel
+                                .map_or(0, |channel| channel.terminal.transmitted),
+                        }
                     })
                     .collect(),
             )
@@ -798,6 +808,24 @@ mod tests {
         assert_eq!((cut[0].data_frames, cut[0].terminal_frames), (2, 1));
         assert_eq!(sink.take(), [(terminal, false)]);
         queue.unbind(A);
+    }
+
+    /// An abort can end a channel while it is being reset.
+    #[test]
+    fn cut_ends_if_the_channel_is_unbound() {
+        let (queue, _) = queue(1, ConnectionPolicy::Shared);
+        queue.submit(bulk(A, 1, 2000));
+        let unit = queue.next(0).now_or_never().unwrap().unwrap();
+        let mut reset = std::pin::pin!(queue.cut(&[A], CutScope::DataAndRequests));
+        assert!(reset.as_mut().now_or_never().is_none());
+        unit.complete();
+        let cut = queue.cut(&[A], CutScope::All).now_or_never().unwrap();
+        assert_eq!(cut[0].data_frames, 1);
+        queue.unbind(A);
+        assert!(reset.now_or_never().is_some());
+        // It can also start afterwards.
+        let cut = queue.cut(&[A], CutScope::DataAndRequests).now_or_never();
+        assert!(cut.is_some());
     }
 
     #[test]
