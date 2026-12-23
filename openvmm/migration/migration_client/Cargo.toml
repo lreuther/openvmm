@@ -1,0 +1,39 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "migration_client"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport_defs.workspace = true
+migration_transport_tcp.workspace = true
+openvmm_ttrpc_vmservice.workspace = true
+
+mesh.workspace = true
+mesh_rpc = { workspace = true, features = ["grpc"] }
+pal_async.workspace = true
+unix_socket.workspace = true
+
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive"] }
+futures.workspace = true
+getrandom.workspace = true
+prost.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+socket2.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[target.'cfg(windows)'.dependencies]
+pal.workspace = true
+
+[dev-dependencies]
+parking_lot.workspace = true
+prost-types.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

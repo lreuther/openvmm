@@ -1,0 +1,345 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The commands of the application.
+
+use crate::api::Endpoint;
+use crate::api::Timeouts;
+use crate::api::Vmm;
+use crate::api::describe_error;
+use crate::api::random_id;
+use crate::workflow;
+use crate::workflow::SourceOptions;
+use anyhow::Context as _;
+use clap::Parser;
+use migration_transport_defs::tcp::TcpStreamLimits;
+use migration_transport_tcp::establish::MigrationListener;
+use openvmm_ttrpc_vmservice as vmservice;
+use pal_async::DefaultDriver;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use vmservice::MigrationFinalizeAction;
+
+/// Migrates a VM between two OpenVMM processes
+///
+/// Run "destination" on one node, and then "source" on the other one. Both
+/// OpenVMM processes must run with the option --rpc.
+///
+/// The connections between the nodes are neither authenticated nor encrypted.
+/// Use this application only in a protected network.
+#[derive(Debug, Parser)]
+#[clap(after_help = "Exit codes:\n  \
+    0  the command succeeded, or the VM moved\n  \
+    1  the command failed. \"status\" shows the state of the VM\n  \
+    3  the VM did not move, and stays on the source\n  \
+    4  an operator must decide where the VM runs")]
+pub struct Cli {
+    #[clap(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Create and start a VM that can migrate
+    CreateVm {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+        #[clap(flatten)]
+        vm: VmOptions,
+        /// Do not start the VM
+        #[clap(long)]
+        paused: bool,
+    },
+    /// Receive a VM, and run it
+    Destination {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+        /// The address for the connections of the source
+        #[clap(long, value_name = "ADDRESS:PORT")]
+        listen: SocketAddr,
+        // The options must be equal to the ones of the source VM, except for the
+        // path of the serial socket.
+        #[clap(flatten)]
+        vm: VmOptions,
+        #[clap(flatten)]
+        timeouts: Timeouts,
+    },
+    /// Move the VM of this node
+    Source {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+        /// The address on which the client of the destination listens
+        #[clap(long, value_name = "ADDRESS:PORT")]
+        connect: SocketAddr,
+        /// The number of TCP connections for the migration
+        #[clap(long, default_value = "2", value_parser = clap::value_parser!(u32).range(1..=8))]
+        connections: u32,
+        /// Identifies the migration. The default is random
+        #[clap(long)]
+        id: Option<String>,
+        #[clap(flatten)]
+        timeouts: Timeouts,
+        /// How long to wait for the other client after the transfer, before an
+        /// operator must decide
+        #[clap(long, value_name = "SECONDS", default_value = "120")]
+        outcome_timeout: u64,
+    },
+    /// Show the state of the VM and of its latest migration
+    Status {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+    },
+    /// Cancel the transfer
+    Cancel {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+        /// The migration. The default is the latest one
+        #[clap(long)]
+        id: Option<String>,
+    },
+    /// Run or stop the VM after the transfer
+    ///
+    /// Never resume the VM on the source if it ran on the destination.
+    Finalize {
+        #[clap(flatten)]
+        endpoint: Endpoint,
+        /// The migration. The default is the latest one
+        #[clap(long)]
+        id: Option<String>,
+        /// What to do with the VM on this node
+        #[clap(long, value_enum)]
+        action: Action,
+    },
+}
+
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+enum Action {
+    /// Run the VM
+    Resume,
+    /// Stop the VM
+    Stop,
+}
+
+/// The configuration of the VM
+#[derive(Debug, Clone, clap::Args)]
+struct VmOptions {
+    /// The Linux kernel, an uncompressed image
+    #[clap(long, value_name = "FILE")]
+    kernel: PathBuf,
+    /// The initial RAM disk
+    #[clap(long, value_name = "FILE")]
+    initrd: PathBuf,
+    /// The command line of the kernel
+    #[clap(long, default_value = "console=ttyS0 panic=-1")]
+    cmdline: String,
+    /// The memory size in MiB
+    #[clap(long, value_name = "MIB", default_value = "256")]
+    memory: u64,
+    /// The number of virtual processors
+    #[clap(long, value_name = "COUNT", default_value = "1")]
+    processors: u32,
+    /// The Unix socket that OpenVMM creates for the serial console
+    #[clap(long, value_name = "PATH")]
+    serial: Option<PathBuf>,
+}
+
+impl VmOptions {
+    fn config(&self) -> anyhow::Result<vmservice::VmConfig> {
+        // OpenVMM can have another working directory.
+        let absolute = |path: &Path| {
+            let path = std::path::absolute(path)?;
+            let text = path.to_str().context("the path is not valid Unicode")?;
+            anyhow::Ok(text.to_owned())
+        };
+        let serial = self.serial.as_deref().map(absolute).transpose()?;
+        Ok(vmservice::VmConfig {
+            memory_config: Some(vmservice::MemoryConfig {
+                memory_mb: self.memory,
+                ..Default::default()
+            }),
+            processor_config: Some(vmservice::ProcessorConfig {
+                processor_count: self.processors,
+                ..Default::default()
+            }),
+            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                vmservice::DirectBoot {
+                    kernel_path: absolute(&self.kernel)?,
+                    initrd_path: absolute(&self.initrd)?,
+                    kernel_cmdline: self.cmdline.clone(),
+                },
+            )),
+            serial_config: serial.map(|socket_path| vmservice::SerialConfig {
+                ports: vec![vmservice::serial_config::Config {
+                    port: 0,
+                    socket_path,
+                    connect: false,
+                }],
+            }),
+            ..Default::default()
+        })
+    }
+}
+
+/// Receives the output, which can have several lines.
+pub type Print<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// The result of a command that did not fail.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The command succeeded. For a migration, the VM moved.
+    Done,
+    /// The VM did not move, and stays on the source.
+    NotMoved,
+    /// An operator must decide where the VM runs.
+    Undecided,
+}
+
+impl Verdict {
+    /// Returns the exit code of the application. A failed command has the
+    /// code 1, and an invalid command line the code 2.
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Done => 0,
+            Self::NotMoved => 3,
+            Self::Undecided => 4,
+        }
+    }
+}
+
+/// Executes a command.
+pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::Result<Verdict> {
+    match cli.command {
+        Command::CreateVm {
+            endpoint,
+            vm,
+            paused,
+        } => {
+            let vmm = Vmm::new(driver, &endpoint);
+            vmm.create_vm(vm.config()?).await?;
+            if !paused {
+                vmm.resume_vm().await?;
+            }
+            Ok(Verdict::Done)
+        }
+        Command::Destination {
+            endpoint,
+            listen,
+            vm,
+            timeouts,
+        } => {
+            let vmm = Vmm::new(driver, &endpoint);
+            let limits = TcpStreamLimits::default();
+            let listener = MigrationListener::bind(Arc::new(driver.clone()), listen, &limits)?;
+            print(&format!("listening on {}", listener.local_addr()));
+            workflow::run_destination(driver, &vmm, &listener, vm.config()?, timeouts, print).await
+        }
+        Command::Source {
+            endpoint,
+            connect,
+            connections,
+            id,
+            timeouts,
+            outcome_timeout,
+        } => {
+            let vmm = Vmm::new(driver, &endpoint);
+            let options = SourceOptions {
+                migration_id: match id {
+                    Some(id) => id,
+                    None => random_id()?,
+                },
+                connections,
+                timeouts,
+                outcome_timeout: Duration::from_secs(outcome_timeout),
+            };
+            workflow::run_source(driver, &vmm, connect, options, print).await
+        }
+        Command::Status { endpoint } => {
+            let properties = Vmm::new(driver, &endpoint).properties().await?;
+            print(&describe_status(&properties));
+            Ok(Verdict::Done)
+        }
+        Command::Cancel { endpoint, id } => {
+            let vmm = Vmm::new(driver, &endpoint);
+            vmm.cancel(&latest_unless(&vmm, id).await?).await?;
+            print("the transfer is cancelled");
+            Ok(Verdict::Done)
+        }
+        Command::Finalize {
+            endpoint,
+            id,
+            action,
+        } => {
+            let vmm = Vmm::new(driver, &endpoint);
+            let id = latest_unless(&vmm, id).await?;
+            let (action, text) = match action {
+                Action::Resume => (MigrationFinalizeAction::Resume, "the VM continues"),
+                Action::Stop => (MigrationFinalizeAction::Stop, "the VM is stopped"),
+            };
+            vmm.finalize(&id, action).await?;
+            print(text);
+            Ok(Verdict::Done)
+        }
+    }
+}
+
+/// Returns `id`, or the ID of the latest migration.
+async fn latest_unless(vmm: &Vmm, id: Option<String>) -> anyhow::Result<String> {
+    match id {
+        Some(id) => Ok(id),
+        None => {
+            let migration = vmm.properties().await?.migration;
+            let migration = migration.context("this OpenVMM process has no migration")?;
+            Ok(migration.migration_id)
+        }
+    }
+}
+
+fn describe_status(properties: &vmservice::PropertiesVmResponse) -> String {
+    let mut text = format!("VM: {:?}", properties.state());
+    let Some(status) = &properties.migration else {
+        return text + "\nmigration: none";
+    };
+    let actions = status
+        .allowed_actions()
+        .map(|action| format!("{action:?}"))
+        .collect::<Vec<_>>();
+    for (name, value) in [
+        ("migration", status.migration_id.clone()),
+        ("phase", format!("{:?}", status.phase())),
+        ("result", format!("{:?}", status.result())),
+        ("accepted actions", actions.join(", ")),
+        ("pending action", format!("{:?}", status.pending_action())),
+        (
+            "ownership_transfer_ready",
+            status.ownership_transfer_ready.to_string(),
+        ),
+        ("vm_has_run", status.vm_has_run.to_string()),
+    ] {
+        text += &format!("\n{name}: {value}");
+    }
+    if let Some(error) = &status.error {
+        text += &format!("\nerror: {}", describe_error(error));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use test_with_tracing::test;
+
+    #[test]
+    fn command_line_is_valid() {
+        Cli::command().debug_assert();
+        let source = ["client", "source", "--rpc", "a", "--connect", "[::1]:1"];
+        for (connections, valid) in [("0", false), ("1", true), ("8", true), ("9", false)] {
+            let connections = ["--connections", connections];
+            let arguments = source.iter().chain(&connections);
+            assert_eq!(Cli::try_parse_from(arguments).is_ok(), valid);
+        }
+    }
+}

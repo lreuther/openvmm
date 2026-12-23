@@ -5069,6 +5069,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "migration_client"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures",
+ "getrandom 0.4.2",
+ "mesh",
+ "mesh_rpc",
+ "migration_transport_defs",
+ "migration_transport_tcp",
+ "openvmm_ttrpc_vmservice",
+ "pal",
+ "pal_async",
+ "parking_lot",
+ "prost",
+ "prost-types",
+ "serde",
+ "serde_json",
+ "socket2",
+ "test_with_tracing",
+ "tracing",
+ "tracing-subscriber",
+ "unix_socket",
+]
+
+[[package]]
 name = "migration_orchestration"
 version = "0.0.0"
 dependencies = [
