@@ -24,6 +24,7 @@ The OpenVMM Guide contains the concepts:
 | Directory | Content |
 | --- | --- |
 | [`migration_orchestration`](./migration_orchestration/) | Moves a VM over the transport, on the source and on the destination |
+| [`migration_client`](./migration_client/) | A [sample client](#sample-client) for the API of OpenVMM |
 | [`migration_transport`](./migration_transport/) | The core: the API for the orchestration, and the contract for backends |
 | [`migration_transport_protocol`](./migration_transport_protocol/) | The wire format, i.e. the layout and the validation of all frames. No I/O and no state |
 | [`migration_transport_tcp`](./migration_transport_tcp/) | The TCP backend. Its module `establish` creates the connections in a management process |
@@ -41,6 +42,7 @@ The dependencies point from the tools to the core:
 
 ```mermaid
 flowchart TB
+    client["migration_client"]
     orchestration["migration_orchestration"]
     harness["migration_transport_harness"]
     providers["migration_transport_providers"]
@@ -50,6 +52,7 @@ flowchart TB
     core["migration_transport"]
     defs["migration_transport_defs"]
     protocol["migration_transport_protocol"]
+    client --> tcp
     orchestration --> core
     harness --> tcp
     harness --> loopback
@@ -87,7 +90,8 @@ cargo nextest run --profile agent \
     -p migration_transport -p migration_transport_protocol \
     -p migration_transport_defs -p migration_transport_tcp \
     -p migration_transport_loopback -p migration_transport_providers \
-    -p migration_transport_harness -p migration_orchestration
+    -p migration_transport_harness -p migration_orchestration \
+    -p migration_client
 ```
 
 `cargo xtask fuzz list` shows the fuzz targets. This command runs one of them for
@@ -118,6 +122,48 @@ These tests need more than one computer, so no automated test covers them:
 - **Network failures.** Disconnect a cable, or drop the packets of one
   connection, during a transfer. Both nodes must report the failure. The workload
   `faults` cannot simulate lost packets.
+
+## Sample client
+
+`migration_client` moves a VM between two OpenVMM processes. One instance runs on
+each node. It shows what a management service has to do:
+
+1. The two instances connect to each other.
+2. The destination creates its VM. Both instances establish the connections for
+   the migration with `migration_transport_tcp::establish`, and pass them to
+   their OpenVMM process.
+3. The destination runs the VM as soon as OpenVMM allows it, and reports the
+   outcome to the source.
+4. The source stops its VM only if the VM is on the destination. It continues the
+   VM only if the VM never ran on the destination. Otherwise, it asks the
+   operator. See `src/decision.rs`.
+
+**The connections are neither authenticated nor encrypted.** Use the client only
+in a protected network.
+
+This example uses one computer. For two hosts, use the address of the
+destination. Start both OpenVMM processes, each in its own terminal:
+
+```bash
+openvmm --rpc path=/tmp/a.sock
+openvmm --rpc path=/tmp/b.sock
+```
+
+Create a VM in the first one, wait for it in the second one, and move it:
+
+```bash
+VM="--kernel path/to/vmlinux --initrd path/to/initrd --memory 256"
+migration_client create-vm --rpc /tmp/a.sock $VM --serial /tmp/a-com1.sock
+migration_client destination --rpc /tmp/b.sock --listen 127.0.0.1:47000 \
+    $VM --serial /tmp/b-com1.sock &
+migration_client source --rpc /tmp/a.sock --connect 127.0.0.1:47000
+```
+
+The commands `status`, `cancel` and `finalize` inspect and end a migration by
+hand. The exit code tells whether the VM moved, see `migration_client --help`.
+
+The VMM tests in `vmm_tests/vmm_tests/tests/tests/ttrpc/migration.rs` use the
+library of the client.
 
 ## Responsibilities of the orchestration
 
