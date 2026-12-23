@@ -13,8 +13,10 @@ migration_transport_protocol.workspace = true
 guestmem.workspace = true
 
 inspect = { workspace = true, features = ["std"] }
+inspect_counters.workspace = true
 mesh.workspace = true
 pal_async.workspace = true
+tracelimit.workspace = true
 
 async-trait.workspace = true
 futures.workspace = true
@@ -26,6 +28,8 @@ tracing.workspace = true
 zerocopy = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
+migration_transport_loopback.workspace = true
+
 test_with_tracing.workspace = true
 
 [lints]

@@ -1,0 +1,31 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "migration_transport_loopback"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport.workspace = true
+migration_transport_defs.workspace = true
+migration_transport_protocol.workspace = true
+
+guestmem.workspace = true
+
+inspect = { workspace = true, features = ["std"] }
+mesh.workspace = true
+pal_async.workspace = true
+
+async-trait.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+migration_transport_conformance.workspace = true
+
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

@@ -24,6 +24,9 @@ use std::time::Duration;
 const KIB: u32 = 1024;
 const MIB: u32 = 1024 * KIB;
 
+/// The maximum message size of a [`TrafficClass::Control`] channel.
+pub(crate) const MAX_CONTROL_CLASS_MESSAGE: u32 = 16 * KIB;
+
 /// Identifies an open channel of an instance.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChannelId(pub u32);
@@ -308,6 +311,14 @@ impl ReceiveConfig {
     /// Returns a receive side for a channel on which the peer sends nothing.
     pub fn none() -> Self {
         Self::window(0, 0)
+    }
+
+    /// Returns the number of response buffers for a channel of `class`.
+    pub(crate) fn response_buffer_count(&self, class: TrafficClass) -> u32 {
+        self.response_buffers.unwrap_or(match class {
+            TrafficClass::Control if self.buffer_size != 0 => 2,
+            _ => 0,
+        })
     }
 }
 

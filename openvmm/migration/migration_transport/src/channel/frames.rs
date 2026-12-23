@@ -1,0 +1,352 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Data frames of a channel.
+
+use super::ABANDONED;
+use super::ChannelShared;
+use crate::ChannelViolation;
+use crate::GuestMemoryMode;
+use crate::Message;
+use crate::Segment;
+use crate::SendOptions;
+use crate::TransportError;
+use crate::backend::CompletionToken;
+use crate::backend::InboundPayload;
+use crate::backend::InboundTarget;
+use crate::backend::OutboundFrame;
+use crate::backend::Piece;
+use crate::buffer::BufferPool;
+use crate::buffer::PoolBuffer;
+use crate::message::GuestRange;
+use crate::sync::receive::Arrival;
+use crate::sync::send::Outcome;
+use crate::wake::WakeList;
+use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::header::FrameFlags;
+use migration_transport_protocol::header::FrameHeader;
+use migration_transport_protocol::header::FrameType;
+use migration_transport_protocol::header::REQUEST_STATUS_LEN;
+use smallvec::SmallVec;
+use std::sync::Arc;
+use zerocopy::FromZeros;
+
+/// A message in the form that the backend needs.
+pub(super) struct Payload {
+    buffers: SmallVec<[PoolBuffer; 2]>,
+    pieces: SmallVec<[Piece; 4]>,
+    len: u32,
+}
+
+impl ChannelShared {
+    /// Checks that `range` is accessible guest memory.
+    fn check_guest_range(&self, range: &GuestRange) -> Result<(), TransportError> {
+        if self.config.guest_memory == GuestMemoryMode::None {
+            return Err(TransportError::InvalidArgument(
+                "the channel does not transfer guest memory",
+            ));
+        }
+        let memory = self.core.config.guest_memory.as_ref();
+        let is_valid = range.len != 0
+            && range
+                .gpa
+                .checked_add(range.len - 1)
+                .zip(memory)
+                .is_some_and(|(last, memory)| {
+                    memory.probe_gpa_readable(range.gpa).is_ok()
+                        && memory.probe_gpa_readable(last).is_ok()
+                });
+        if is_valid {
+            Ok(())
+        } else {
+            Err(TransportError::InvalidArgument(
+                "range is not in the guest memory",
+            ))
+        }
+    }
+
+    /// Validates a message and copies its bytes into a buffer of `pool`.
+    pub(super) async fn prepare(
+        &self,
+        message: Message<'_>,
+        pool: Option<&BufferPool>,
+    ) -> Result<Payload, TransportError> {
+        let pool = pool.ok_or(TransportError::InvalidArgument(
+            "the peer does not accept this message",
+        ))?;
+        let limit = u64::from(self.peer().receive.buffer_size);
+        let (mut copied, mut total) = (0u64, 0u64);
+        for segment in &message.segments {
+            total = total.saturating_add(match segment {
+                Segment::Copy(bytes) => {
+                    copied += bytes.len() as u64;
+                    bytes.len() as u64
+                }
+                Segment::Buffer(buffer) => {
+                    if !pool.owns(&buffer.buffer) {
+                        return Err(TransportError::InvalidArgument(
+                            "send buffer belongs to a different channel",
+                        ));
+                    }
+                    buffer.len() as u64
+                }
+                Segment::Guest(range) => {
+                    self.check_guest_range(range)?;
+                    range.len
+                }
+            });
+        }
+        let buffer_size = pool.buffer_size() as u64;
+        for (size, limit) in [(total, limit), (copied, buffer_size)] {
+            if size > limit {
+                return Err(TransportError::MessageTooLarge { size, limit });
+            }
+        }
+
+        let mut payload = Payload {
+            buffers: SmallVec::new(),
+            pieces: SmallVec::new(),
+            len: total as u32,
+        };
+        let mut position = 0;
+        if copied != 0 {
+            let buffer = pool.acquire().await.map_err(|_| self.send_error())?;
+            payload.buffers.push(buffer);
+        }
+        for segment in message.segments {
+            let piece = match segment {
+                Segment::Copy(bytes) => {
+                    let range = position..position + bytes.len();
+                    if range.is_empty() {
+                        continue;
+                    }
+                    payload.buffers[0][range.clone()].copy_from_slice(bytes);
+                    position = range.end;
+                    Piece::Buffer { buffer: 0, range }
+                }
+                Segment::Buffer(buffer) => {
+                    let range = 0..buffer.len();
+                    payload.buffers.push(buffer.buffer);
+                    Piece::Buffer {
+                        buffer: payload.buffers.len() - 1,
+                        range,
+                    }
+                }
+                Segment::Guest(range) => Piece::Guest(range),
+            };
+            payload.pieces.push(piece);
+        }
+        Ok(payload)
+    }
+
+    fn submit(&self, header: FrameHeader, payload: Payload, token: CompletionToken) {
+        self.io().submit(OutboundFrame {
+            header: FrameHeader {
+                channel_id: self.id.0.into(),
+                payload_len: payload.len.into(),
+                content_len: payload.len.into(),
+                ..header
+            },
+            extensions: ExtensionBytes::new(),
+            buffers: payload.buffers,
+            pieces: payload.pieces,
+            class: self.frame_class(),
+            placement: false,
+            permit: None,
+            reservation: None,
+            token,
+        });
+    }
+
+    /// Uses a reserved credit to send a message. `response` is the buffer for
+    /// the response if the message is a request.
+    pub(super) fn send_message(
+        &self,
+        payload: Payload,
+        options: &SendOptions,
+        response: Option<PoolBuffer>,
+    ) -> Result<u64, TransportError> {
+        let is_request = response.is_some();
+        let commit = {
+            let mut state = self.state.lock();
+            let commit = state.send.commit(response)?;
+            state.tokens += 1;
+            commit
+        };
+        let flags = FrameFlags::new()
+            .with_force_ack(options.force_ack)
+            .with_credit_exhausted(commit.credit_exhausted);
+        self.submit(
+            FrameHeader {
+                frame_type: if is_request {
+                    FrameType::REQUEST
+                } else {
+                    FrameType::DATA
+                },
+                flags: flags.into_bits().into(),
+                sequence: commit.sequence.into(),
+                ..FrameHeader::new_zeroed()
+            },
+            payload,
+            CompletionToken::Message {
+                channel: self.id,
+                sequence: commit.sequence,
+            },
+        );
+        Ok(commit.sequence)
+    }
+
+    /// Sends the terminal frame of a request, and counts it as processed.
+    fn send_terminal(self: &Arc<Self>, frame_type: FrameType, request: u64, payload: Payload) {
+        {
+            let mut state = self.state.lock();
+            if state.failed {
+                return;
+            }
+            state.tokens += 1;
+        }
+        self.submit(
+            FrameHeader {
+                frame_type,
+                reply_to: request.into(),
+                ..FrameHeader::new_zeroed()
+            },
+            payload,
+            CompletionToken::Terminal { channel: self.id },
+        );
+        // The channel must not retire before the frame is counted.
+        self.state.lock().peer_requests -= 1;
+        self.processed(request, true);
+        self.check_retired();
+    }
+
+    pub(super) fn send_response(self: &Arc<Self>, request: u64, payload: Payload) {
+        self.send_terminal(FrameType::RESPONSE, request, payload);
+    }
+
+    pub(super) fn send_status(self: &Arc<Self>, request: u64, status: u32) {
+        self.send_terminal(
+            FrameType::REQUEST_STATUS,
+            request,
+            Payload {
+                buffers: SmallVec::new(),
+                pieces: [Piece::Status(status.to_le_bytes())].into_iter().collect(),
+                len: REQUEST_STATUS_LEN,
+            },
+        );
+    }
+
+    /// Returns the target for the payload of a data or request frame.
+    pub fn message_target(&self, header: &FrameHeader) -> Result<InboundTarget, ChannelViolation> {
+        let content_len = header.content_len.get();
+        if content_len > self.config.receive.buffer_size {
+            return Err(ChannelViolation::TooLong(content_len));
+        }
+        let mut state = self.state.lock();
+        state
+            .receive
+            .reserve(header.sequence.get(), header.generation.get())?;
+        if state.receive.is_ended() {
+            return Ok(InboundTarget::Discard);
+        }
+        // Each message inside the window has a buffer: the user returns it
+        // before the watermark passes the message.
+        let buffer = self.receive_pool.as_ref().and_then(BufferPool::try_acquire);
+        Ok(InboundTarget::Buffer(
+            buffer.expect("window matches the number of buffers"),
+        ))
+    }
+
+    /// Processes a data or request frame.
+    pub fn on_message(
+        self: &Arc<Self>,
+        header: &FrameHeader,
+        payload: InboundPayload,
+    ) -> Result<(), ChannelViolation> {
+        let sequence = header.sequence.get();
+        let is_request = header.frame_type == FrameType::REQUEST;
+        let flags = header.flags();
+        let discarded = {
+            let mut wakes = WakeList::new();
+            let mut state = self.state.lock();
+            if state.failed {
+                return Ok(());
+            }
+            state
+                .receive
+                .frame_received(sequence, flags.credit_exhausted());
+            state.peer_requests += u64::from(is_request);
+            match payload {
+                InboundPayload::Buffer(buffer) => state
+                    .receive
+                    .deliver(
+                        Arrival {
+                            sequence,
+                            generation: header.generation.get(),
+                            is_request,
+                            force_ack: flags.force_ack(),
+                            credit_exhausted: flags.credit_exhausted(),
+                            len: header.content_len.get() as usize,
+                            buffer,
+                        },
+                        &mut wakes,
+                    )
+                    .is_some(),
+                InboundPayload::Discarded => true,
+            }
+        };
+        if discarded {
+            if is_request {
+                self.send_status(sequence, ABANDONED);
+            } else {
+                self.reject_data(sequence, ABANDONED);
+            }
+        }
+        self.check_retired();
+        Ok(())
+    }
+
+    /// Returns the target for the payload of a terminal frame.
+    pub fn terminal_target(&self, header: &FrameHeader) -> Result<InboundTarget, ChannelViolation> {
+        let content_len = header.content_len.get();
+        if header.frame_type == FrameType::RESPONSE && content_len > self.config.receive.buffer_size
+        {
+            return Err(ChannelViolation::TooLong(content_len));
+        }
+        let buffer = self
+            .state
+            .lock()
+            .send
+            .begin_terminal(header.reply_to.get())?;
+        Ok(InboundTarget::Buffer(buffer))
+    }
+
+    /// Processes a terminal frame.
+    pub fn on_terminal(
+        self: &Arc<Self>,
+        header: &FrameHeader,
+        payload: InboundPayload,
+    ) -> Result<(), ChannelViolation> {
+        let InboundPayload::Buffer(buffer) = payload else {
+            return Err(ChannelViolation::InvalidState);
+        };
+        let len = header.content_len.get() as usize;
+        let outcome = if header.frame_type == FrameType::RESPONSE {
+            Outcome::Response { buffer, len }
+        } else {
+            let (status, _) = buffer
+                .split_first_chunk()
+                .expect("response buffers have room for a status");
+            Outcome::Status(u32::from_le_bytes(*status))
+        };
+        {
+            let mut wakes = WakeList::new();
+            let mut state = self.state.lock();
+            state
+                .send
+                .end_request(header.reply_to.get(), outcome, &mut wakes);
+        }
+        self.check_retired();
+        Ok(())
+    }
+}

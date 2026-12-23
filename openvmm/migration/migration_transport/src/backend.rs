@@ -35,12 +35,15 @@ use async_trait::async_trait;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
 use inspect::Inspect;
+use inspect_counters::SharedCounter;
 use migration_transport_protocol::capability::ConnectionPolicy;
 use migration_transport_protocol::capability::LinkCoverage;
 use migration_transport_protocol::capability::PlacementOrdering;
 use migration_transport_protocol::extension::ExtensionBytes;
+use migration_transport_protocol::header::FRAME_HEADER_SIZE;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::REQUEST_STATUS_LEN;
+use pal_async::DefaultPool;
 use pal_async::driver::SpawnDriver;
 use smallvec::SmallVec;
 use std::fmt;
@@ -196,6 +199,25 @@ pub struct BackendContext {
     pub buffer_reservations: Vec<BufferClass>,
     /// Limits for the I/O.
     pub limits: IoLimits,
+}
+
+impl BackendContext {
+    /// Returns the driver for the tasks of a connection.
+    ///
+    /// Connection 0 shares the driver of the control task. With
+    /// [`Threading::Dedicated`], each call for another connection starts a
+    /// thread. It ends when its driver and tasks are gone.
+    pub fn connection_driver(&self, connection: u32) -> Arc<dyn SpawnDriver> {
+        match &self.threading {
+            _ if connection == 0 => self.control_driver.clone(),
+            Threading::OnDriver(driver) => driver.clone(),
+            Threading::Dedicated => {
+                let (_thread, driver) =
+                    DefaultPool::spawn_on_thread(format!("migration-conn-{connection}"));
+                Arc::new(driver)
+            }
+        }
+    }
 }
 
 /// A backend with established connections that is not started yet.
@@ -415,6 +437,28 @@ impl OutboundFrame {
     pub fn has_frame(&self) -> bool {
         !self.placement || self.header.sequence.get() != 0
     }
+
+    /// Returns the size of the frame on the wire, in bytes. Directly placed
+    /// guest memory does not count.
+    pub fn wire_len(&self) -> u64 {
+        if self.has_frame() {
+            FRAME_HEADER_SIZE as u64
+                + self.extensions.as_bytes().len() as u64
+                + u64::from(self.header.payload_len.get())
+        } else {
+            0
+        }
+    }
+
+    /// Returns the number of bytes that the backend transfers for the frame,
+    /// including directly placed guest memory.
+    pub fn transfer_len(&self) -> u64 {
+        let placed = self.pieces.iter().map(|piece| match piece {
+            Piece::Guest(range) if self.placement => range.len,
+            _ => 0,
+        });
+        self.wire_len() + placed.sum::<u64>()
+    }
 }
 
 /// Where a backend writes the payload of a received frame.
@@ -487,7 +531,7 @@ pub enum CompletionKind {
 }
 
 /// Which frames a [cut](BackendIo::cut) removes.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CutScope {
     /// Data frames, request frames and placements.
     DataAndRequests,
@@ -524,6 +568,40 @@ pub struct ConnectionStats {
     /// The time during which the backend had data to send, but the connection
     /// accepted none.
     pub write_blocked: Duration,
+}
+
+/// Counts what [`ConnectionStats`] reports.
+#[derive(Debug, Default, Inspect)]
+pub struct ConnectionCounters {
+    /// The number of bytes sent.
+    pub bytes_sent: SharedCounter,
+    /// The number of bytes received.
+    pub bytes_received: SharedCounter,
+    /// The number of frames sent.
+    pub frames_sent: SharedCounter,
+    /// The number of frames received.
+    pub frames_received: SharedCounter,
+    /// The number of system calls to send data.
+    pub send_calls: SharedCounter,
+    /// The number of system calls to receive data.
+    pub receive_calls: SharedCounter,
+    /// The time during which the connection accepted no data, in nanoseconds.
+    pub write_blocked_ns: SharedCounter,
+}
+
+impl ConnectionCounters {
+    /// Returns the current values.
+    pub fn stats(&self) -> ConnectionStats {
+        ConnectionStats {
+            bytes_sent: self.bytes_sent.get(),
+            bytes_received: self.bytes_received.get(),
+            frames_sent: self.frames_sent.get(),
+            frames_received: self.frames_received.get(),
+            send_calls: self.send_calls.get(),
+            receive_calls: self.receive_calls.get(),
+            write_blocked: Duration::from_nanos(self.write_blocked_ns.get()),
+        }
+    }
 }
 
 /// The right to send one message or placement.

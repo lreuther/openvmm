@@ -36,3 +36,10 @@ impl Drop for WakeList {
         }
     }
 }
+
+/// Adds a waker to `wakers` unless it is already there.
+pub(crate) fn register(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|registered| registered.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
+}
