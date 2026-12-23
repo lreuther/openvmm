@@ -292,13 +292,17 @@ fn handle_message(message: ReadResult) -> Result<Request, Status> {
 #[cfg(feature = "grpc")]
 mod grpc {
     use super::Server;
+    use crate::grpc::Compat;
+    use crate::grpc::MESSAGE;
+    use crate::grpc::STATUS;
+    use crate::grpc::STATUS_DETAILS;
+    use crate::grpc::TIMEOUT;
+    use crate::grpc::frame_message;
     use crate::rpc::status_from_err;
     use crate::service::Code;
     use crate::service::GenericRpc;
     use crate::service::Status;
     use anyhow::Context as _;
-    use futures::AsyncRead as _;
-    use futures::AsyncWrite;
     use futures::FutureExt;
     use futures::StreamExt;
     use futures_concurrency::stream::Merge;
@@ -314,8 +318,6 @@ mod grpc {
     use prost::bytes::Bytes;
     use std::io::Read;
     use std::io::Write;
-    use std::pin::Pin;
-    use std::task::ready;
     use thiserror::Error;
     use unicycle::FuturesUnordered;
 
@@ -379,47 +381,7 @@ mod grpc {
             &self,
             stream: PolledSocket<impl AsSockRef + Read + Write>,
         ) -> anyhow::Result<()> {
-            struct Wrap<T>(T);
-
-            impl<T: AsSockRef + Read> tokio::io::AsyncRead for Wrap<PolledSocket<T>> {
-                fn poll_read(
-                    self: Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    buf: &mut tokio::io::ReadBuf<'_>,
-                ) -> std::task::Poll<std::io::Result<()>> {
-                    let n = ready!(
-                        Pin::new(&mut self.get_mut().0).poll_read(cx, buf.initialize_unfilled())
-                    )?;
-                    buf.advance(n);
-                    std::task::Poll::Ready(Ok(()))
-                }
-            }
-
-            impl<T: AsSockRef + Write> tokio::io::AsyncWrite for Wrap<PolledSocket<T>> {
-                fn poll_write(
-                    self: Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                    buf: &[u8],
-                ) -> std::task::Poll<Result<usize, std::io::Error>> {
-                    Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
-                }
-
-                fn poll_flush(
-                    self: Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<Result<(), std::io::Error>> {
-                    Pin::new(&mut self.get_mut().0).poll_flush(cx)
-                }
-
-                fn poll_shutdown(
-                    self: Pin<&mut Self>,
-                    cx: &mut std::task::Context<'_>,
-                ) -> std::task::Poll<Result<(), std::io::Error>> {
-                    Pin::new(&mut self.get_mut().0).poll_close(cx)
-                }
-            }
-
-            let mut conn = h2::server::handshake(Wrap(stream))
+            let mut conn = h2::server::handshake(Compat(stream))
                 .await
                 .context("failed http2 handshake")?;
 
@@ -442,7 +404,14 @@ mod grpc {
                 let (req, mut resp) = match r {
                     None => break,
                     Some(Event::Task(r)) => {
-                        r?;
+                        // This is an error of one stream, e.g. because the
+                        // client cancelled the call. The others continue.
+                        if let Err(err) = r {
+                            tracing::debug!(
+                                error = &err as &dyn std::error::Error,
+                                "failed to respond"
+                            );
+                        }
                         continue;
                     }
                     Some(Event::Accept(r)) => r.context("failed http2 stream accept")?,
@@ -487,7 +456,7 @@ mod grpc {
             let response =
                 http::Response::builder().header("content-type", "application/grpc+proto");
 
-            let ctx = if let Some(timeout) = req.headers().get("grpc-timeout") {
+            let ctx = if let Some(timeout) = req.headers().get(TIMEOUT) {
                 let timeout = timeout
                     .to_str()
                     .map_err(|_| http::StatusCode::BAD_REQUEST)?;
@@ -527,26 +496,22 @@ mod grpc {
                 Ok(data) => {
                     tracing::debug!(service, method, "rpc success");
 
-                    let mut buf = Vec::with_capacity(5 + data.len());
-                    buf.push(0);
-                    buf.extend(&(data.len() as u32).to_be_bytes());
-                    buf.extend(data);
-                    resp.send_data(buf.into(), false)?;
-                    trailers.insert("grpc-status", const { HeaderValue::from_static("0") });
+                    resp.send_data(frame_message(&data).into(), false)?;
+                    trailers.insert(STATUS, const { HeaderValue::from_static("0") });
                 }
                 Err(status) => {
                     tracing::debug!(service, method, ?status, "rpc error");
 
-                    trailers.insert("grpc-status", status.code.into());
+                    trailers.insert(STATUS, status.code.into());
                     trailers.insert(
-                        "grpc-message",
+                        MESSAGE,
                         urlencoding::encode(&status.message)
                             .into_owned()
                             .try_into()
                             .unwrap(),
                     );
                     trailers.insert(
-                        "grpc-status-details-bin",
+                        STATUS_DETAILS,
                         base64::Engine::encode(
                             &base64::engine::general_purpose::STANDARD,
                             prost::Message::encode_to_vec(&status),

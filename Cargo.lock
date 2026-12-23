@@ -5027,6 +5027,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
  "tokio",
