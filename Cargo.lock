@@ -5093,9 +5093,24 @@ dependencies = [
 name = "migration_transport_harness"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
  "futures",
+ "guestmem",
+ "mesh",
  "migration_transport",
+ "migration_transport_defs",
  "migration_transport_loopback",
+ "migration_transport_tcp",
+ "pal_async",
+ "serde",
+ "serde_json",
+ "test_with_tracing",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.62.0",
+ "zerocopy",
 ]
 
 [[package]]
@@ -5125,6 +5140,42 @@ dependencies = [
  "open_enum",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "zerocopy",
+]
+
+[[package]]
+name = "migration_transport_providers"
+version = "0.0.0"
+dependencies = [
+ "migration_transport",
+ "migration_transport_tcp",
+ "test_with_tracing",
+]
+
+[[package]]
+name = "migration_transport_tcp"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bitfield-struct 0.11.0",
+ "futures",
+ "guestmem",
+ "inspect",
+ "mesh",
+ "migration_transport",
+ "migration_transport_conformance",
+ "migration_transport_defs",
+ "migration_transport_protocol",
+ "pal_async",
+ "pal_event",
+ "parking_lot",
+ "smallvec",
+ "socket2",
+ "test_with_tracing",
+ "thiserror 2.0.16",
+ "tracelimit",
+ "tracing",
+ "unix_socket",
  "zerocopy",
 ]
 
@@ -6220,6 +6271,7 @@ version = "0.7.0"
 dependencies = [
  "crypto",
  "embed-resource",
+ "migration_transport_providers",
  "ms-tcg-tpm-sys",
  "ms-tpm-20-ref",
  "openvmm_entry",
@@ -8580,12 +8632,12 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.0"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "233504af464074f9d066d7b5416c5f9b894a5862a6506e306f7b816cdd6f1807"
+checksum = "3a766e1110788c36f4fa1c2b71b387a7815aa65f88ce0229841826633d93723e"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]

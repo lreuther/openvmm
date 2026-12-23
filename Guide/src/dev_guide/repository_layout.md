@@ -22,7 +22,7 @@ All paths below are relative to the repository root.
 
 | Directory | Contents |
 | --- | --- |
-| `openvmm/` | Hosted OpenVMM executable, command-line handling, configuration, and frontend-specific VM management. Start with `openvmm_entry` for the CLI and `openvmm_core` for frontend orchestration. |
+| `openvmm/` | Hosted OpenVMM executable, command-line handling, configuration, and frontend-specific VM management. Start with `openvmm_entry` for the CLI and `openvmm_core` for frontend orchestration. `openvmm/migration/` contains the [live migration data transport](../reference/architecture/openvmm/migration-transport.md). |
 | `openhcl/` | OpenHCL paravisor, boot code, diagnostics, and confidential-VM support. |
 | `vmm_core/` | Shared VMM building blocks used by OpenVMM and OpenHCL, including VM lifecycle management, motherboard construction, and hypervisor backends such as `virt_kvm`, `virt_whp`, and `virt_mshv`. |
 | `vm/` | VM-related libraries and infrastructure that are independent of a particular VMM frontend. |

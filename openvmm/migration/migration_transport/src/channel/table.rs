@@ -299,17 +299,17 @@ pub(crate) async fn open(
     let limits = &core.config.limits;
     let parameters = receive_parameters(&config);
     check_receive(limits, config.class, &parameters).map_err(ChannelOpenError::InvalidConfig)?;
-    if config.guest_memory != GuestMemoryMode::None && core.config.guest_memory.is_none() {
-        return Err(ChannelOpenError::InvalidConfig(
-            "the instance has no guest memory",
-        ));
-    }
-    if config.guest_memory == GuestMemoryMode::DirectPlacement
-        && core.negotiated().direct_placement.is_none()
-    {
-        return Err(ChannelOpenError::InvalidConfig(
-            "the backend does not support direct placement",
-        ));
+    if config.guest_memory == GuestMemoryMode::DirectPlacement {
+        if core.negotiated().direct_placement.is_none() {
+            return Err(ChannelOpenError::InvalidConfig(
+                "the backend does not support direct placement",
+            ));
+        }
+        if core.config.guest_memory.is_none() {
+            return Err(ChannelOpenError::InvalidConfig(
+                "the instance has no guest memory",
+            ));
+        }
     }
     core.check_active()?;
 

@@ -1,0 +1,123 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Runs short scenarios of each workload.
+
+#![forbid(unsafe_code)]
+
+use migration_transport_harness::BackendKind;
+use migration_transport_harness::ByteSize;
+use migration_transport_harness::Fill;
+use migration_transport_harness::RunReport;
+use migration_transport_harness::TransportOptions;
+use migration_transport_harness::WorkloadOptions;
+use migration_transport_harness::run_connector;
+use migration_transport_harness::run_listener;
+use migration_transport_harness::run_loopback;
+use pal_async::DefaultDriver;
+use pal_async::async_test;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use test_with_tracing::test;
+
+const MIB: u64 = 1024 * 1024;
+
+fn memory(size: u64) -> WorkloadOptions {
+    WorkloadOptions {
+        size: ByteSize(size),
+        message_size: ByteSize(MIB),
+        window: 4,
+        ..Default::default()
+    }
+}
+
+fn connections(connections: u32) -> TransportOptions {
+    TransportOptions {
+        connections,
+        ..Default::default()
+    }
+}
+
+/// Checks the counts. The harness itself has compared the content.
+fn check(report: &RunReport) {
+    let size = report.workload.size.0 * u64::from(report.workload.passes);
+    assert_eq!(report.source.data_bytes, size);
+    assert_eq!(report.destination.data_bytes, size);
+    assert_eq!(report.source.messages, report.destination.messages);
+    assert!(report.goodput_gbps > 0.0);
+}
+
+#[async_test]
+async fn memory_over_tcp(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        passes: 2,
+        ..memory(32 * MIB)
+    };
+    let driver = Arc::new(driver);
+    let report = run_loopback(driver, BackendKind::Tcp, &connections(1), &workload)
+        .await
+        .unwrap();
+    assert!(report.verified);
+    check(&report);
+}
+
+#[async_test]
+async fn scattered_memory_over_several_channels_and_connections(driver: DefaultDriver) {
+    let workload = WorkloadOptions {
+        range_size: Some(ByteSize(4096)),
+        channels: 3,
+        writers: 2,
+        fill: Fill::Random,
+        ..memory(33 * MIB + 4096)
+    };
+    let transport = TransportOptions {
+        dedicated_control: true,
+        ..connections(3)
+    };
+    let driver = Arc::new(driver);
+    for backend in [BackendKind::Tcp, BackendKind::Memory] {
+        let report = run_loopback(driver.clone(), backend, &transport, &workload)
+            .await
+            .unwrap();
+        assert!(report.verified);
+        check(&report);
+    }
+}
+
+#[async_test]
+async fn memory_between_a_listener_and_a_connector(driver: DefaultDriver) {
+    let address = (Ipv4Addr::LOCALHOST, 0).into();
+    let transport = connections(2);
+    let (send, recv) = mesh::oneshot();
+    let listener = run_listener(
+        Arc::new(driver.clone()),
+        address,
+        &transport,
+        Some(2),
+        |address| send.send(address),
+    );
+    let connector = async {
+        let address = recv.await.unwrap();
+        let first = run_connector(&driver, address, &transport, &memory(16 * MIB)).await?;
+        let workload = WorkloadOptions {
+            discard: true,
+            ..memory(16 * MIB)
+        };
+        let second = run_connector(&driver, address, &transport, &workload).await?;
+        anyhow::Ok((first, second))
+    };
+    let (reports, (first, second)) = futures::try_join!(listener, connector).unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(first.verified && !second.verified);
+    check(&first);
+    check(&second);
+
+    // Another program reads the result.
+    let json = serde_json::to_string(&first).unwrap();
+    let parsed: RunReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.workload, first.workload);
+    assert_eq!(
+        parsed.source.usage.is_some(),
+        cfg!(any(target_os = "linux", windows))
+    );
+}

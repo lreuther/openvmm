@@ -2,24 +2,30 @@
 // Licensed under the MIT License.
 
 //! Runs the live migration data transport as a component, outside of a VM.
+//!
+//! The source runs a [workload](WorkloadOptions) and the destination verifies
+//! it. Both nodes measure their CPU time. The nodes can be
+//!
+//! - in one process, see [`run_loopback`], or
+//! - on two hosts, see [`run_listener`] and [`run_connector`].
 
-#![forbid(unsafe_code)]
+mod memory;
+mod report;
+mod size;
+mod topology;
+mod usage;
+mod workload;
 
-use migration_transport::InstanceConfig;
-use migration_transport::SetupError;
-use migration_transport::TransportInstance;
-use migration_transport_loopback::LoopbackBackend;
-use migration_transport_loopback::LoopbackConfig;
-
-/// Connects a source and a destination in this process over memory.
-pub async fn establish_loopback(
-    loopback: &LoopbackConfig,
-    source: InstanceConfig,
-    destination: InstanceConfig,
-) -> Result<(TransportInstance, TransportInstance), SetupError> {
-    let (a, b) = LoopbackBackend::pair(loopback);
-    futures::try_join!(
-        TransportInstance::establish(Box::new(a), source),
-        TransportInstance::establish(Box::new(b), destination),
-    )
-}
+pub use memory::Fill;
+pub use report::NodeReport;
+pub use report::RunReport;
+pub use size::ByteSize;
+pub use topology::BackendKind;
+pub use topology::TransportOptions;
+pub use topology::run_connector;
+pub use topology::run_listener;
+pub use topology::run_loopback;
+pub use usage::ThreadUsage;
+pub use usage::Usage;
+pub use workload::WorkloadKind;
+pub use workload::WorkloadOptions;

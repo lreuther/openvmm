@@ -47,15 +47,14 @@ impl ChannelShared {
             ));
         }
         let memory = self.core.config.guest_memory.as_ref();
+        let memory = memory.ok_or(TransportError::InvalidArgument(
+            "the instance has no guest memory",
+        ))?;
         let is_valid = range.len != 0
-            && range
-                .gpa
-                .checked_add(range.len - 1)
-                .zip(memory)
-                .is_some_and(|(last, memory)| {
-                    memory.probe_gpa_readable(range.gpa).is_ok()
-                        && memory.probe_gpa_readable(last).is_ok()
-                });
+            && range.gpa.checked_add(range.len - 1).is_some_and(|last| {
+                memory.probe_gpa_readable(range.gpa).is_ok()
+                    && memory.probe_gpa_readable(last).is_ok()
+            });
         if is_valid {
             Ok(())
         } else {

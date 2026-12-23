@@ -126,7 +126,8 @@ pub struct InstanceConfig {
     /// Identifies the migration attempt. Both nodes pass the same string of 1
     /// to 128 bytes. The transport does not interpret it.
     pub instance_id: String,
-    /// The guest memory of the VM. Channels that transfer guest memory need it.
+    /// The guest memory of the VM. It is needed to send guest memory, and to
+    /// receive it with direct placement.
     pub guest_memory: Option<GuestMemory>,
     /// Whether to compress messages.
     pub compression: CompressionPolicy,

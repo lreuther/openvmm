@@ -121,6 +121,8 @@ migration_transport_conformance = { path = "openvmm/migration/migration_transpor
 migration_transport_defs = { path = "openvmm/migration/migration_transport_defs" }
 migration_transport_loopback = { path = "openvmm/migration/migration_transport_loopback" }
 migration_transport_protocol = { path = "openvmm/migration/migration_transport_protocol" }
+migration_transport_providers = { path = "openvmm/migration/migration_transport_providers" }
+migration_transport_tcp = { path = "openvmm/migration/migration_transport_tcp" }
 vhost_user_backend = { path = "openvmm_vhost/vhost_user_backend" }
 vhost_user_frontend = { path = "vm/devices/virtio/vhost_user_frontend" }
 vhost_user_protocol = { path = "vm/devices/virtio/vhost_user_protocol" }
@@ -660,7 +662,7 @@ hyper-util = "0.1"
 pcap-file = "2.0.0"
 resolv-conf = "0.7"
 smoltcp = { version = "0.14.0", default-features = false }
-socket2 = "0.6"
+socket2 = "0.6.1"
 
 # --- Time ---
 jiff = "0.2.14"

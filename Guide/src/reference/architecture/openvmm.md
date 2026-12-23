@@ -15,3 +15,5 @@ VMM.
   behavior across VM lifecycle changes.
 - [mesh](./openvmm/mesh.md) describes OpenVMM's inter-process communication
   framework.
+- [Live Migration Data Transport](./openvmm/migration-transport.md) describes
+  how guest memory and device state move between hosts.

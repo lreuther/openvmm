@@ -139,9 +139,9 @@ async fn invalid_configurations_are_rejected(driver: DefaultDriver) {
             class: TrafficClass::Control,
             ..window(1, 16 * 1024 + 1)
         },
-        // The instance has no guest memory.
+        // The backend cannot place guest memory.
         ChannelConfig {
-            guest_memory: GuestMemoryMode::Buffered,
+            guest_memory: GuestMemoryMode::DirectPlacement,
             ..Default::default()
         },
     ] {
@@ -274,17 +274,13 @@ async fn messages_to_a_withdrawn_channel_are_answered(driver: DefaultDriver) {
 
 #[async_test]
 async fn message_combines_segments(driver: DefaultDriver) {
-    let mut configs = [
-        config(&driver, Role::Source),
-        config(&driver, Role::Destination),
-    ];
-    for config in &mut configs {
-        config.guest_memory = Some(GuestMemory::allocate(1024 * KIB));
-    }
-    let memory = configs[0].guest_memory.clone().unwrap();
+    let memory = GuestMemory::allocate(1024 * KIB);
     let data = content(1, 1024 * KIB);
     memory.write_at(0, &data).unwrap();
-    let [source, destination] = configs;
+    let mut source = config(&driver, Role::Source);
+    source.guest_memory = Some(memory);
+    // The destination only receives, so it needs no guest memory.
+    let destination = config(&driver, Role::Destination);
     let pair = LoopbackBackend::pair(&LoopbackConfig::default());
     let (a, b) = within(&driver, try_establish(pair, source, destination)).await;
     let nodes = (a.unwrap(), b.unwrap());
@@ -298,7 +294,14 @@ async fn message_combines_segments(driver: DefaultDriver) {
         ..window(4, 256 * KIB as u32)
     };
     let (a, b) = within(&driver, open(&nodes, "mem/0", guest, guest)).await;
-    let ((sender, _a), (_b, mut receiver)) = (a.split(), b.split());
+    let ((sender, _a), (other_sender, mut receiver)) = (a.split(), b.split());
+    let range = GuestRange { gpa: 0, len: 1 };
+    assert!(matches!(
+        other_sender
+            .send(Message::new().guest_range(range), &options())
+            .await,
+        Err(TransportError::InvalidArgument(_))
+    ));
 
     let mut buffer = within(&driver, sender.alloc()).await.unwrap();
     assert_eq!(buffer.len(), 4096);
