@@ -843,6 +843,8 @@ pub(crate) async fn run_repl(
                         tracing::info!(reason = reason.as_str(), "guest halted");
                     }
                     VmControllerEvent::ExitRequested { code } => break code,
+                    // Only the RPC server starts migrations.
+                    VmControllerEvent::Migration(_) => {}
                 }
                 continue;
             }

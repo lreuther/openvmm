@@ -4,6 +4,8 @@
 //! VM controller task that owns exclusive resources (worker handles,
 //! DiagInspector, vtl2_settings) and exposes them to the REPL via mesh RPC.
 
+pub(crate) mod migration;
+
 use crate::DiagInspector;
 use crate::cli_args::GuestPowerAction;
 use crate::meshworker::VmmMesh;
@@ -14,18 +16,47 @@ use futures_concurrency::stream::Merge;
 use get_resources::ged::GuestServicingFlags;
 use guid::Guid;
 use inspect::InspectMut;
+use mesh::CancelContext;
 use mesh::rpc::Rpc;
+use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
 use mesh_worker::WorkerEvent;
 use mesh_worker::WorkerHandle;
+use migration::ActiveMigration;
+use migration::MigrationUpdate;
+use migration::Step;
+use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem;
+use openvmm_defs::migration::MigrationErrorReason;
+use openvmm_defs::migration::MigrationEvent;
+use openvmm_defs::migration::StartMigration;
+use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::rpc::VmRpc;
 use sandbox::profiles::SandboxRole;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 use vmm_core_defs::HaltReason;
+
+/// Limits the time to stop a VM worker.
+pub(crate) struct StopLimits {
+    /// How long the worker can take to stop.
+    stop: Duration,
+    /// How long its process can take to end afterwards.
+    end_of_process: Duration,
+}
+
+impl Default for StopLimits {
+    fn default() -> Self {
+        Self {
+            stop: Duration::from_mins(2),
+            end_of_process: Duration::from_secs(30),
+        }
+    }
+}
 
 /// Inspection target: host-side workers or the paravisor.
 #[derive(Clone, Copy, mesh::MeshPayload)]
@@ -62,6 +93,13 @@ pub enum VmControllerRpc {
     DumpState(Rpc<String, Result<(), mesh::error::RemoteError>>),
     /// Service (update) the VTL2 firmware.
     ServiceVtl2(Rpc<ServiceVtl2Params, Result<u64, mesh::error::RemoteError>>),
+    /// Starts a migration attempt. Completes when the worker accepted it.
+    StartMigration(Rpc<StartMigration, Result<(), MigrationError>>),
+    /// Cancels the transfer. The updates report the result.
+    CancelMigration,
+    /// Runs the VM on this node as soon as the transfer allows it. The updates
+    /// report the result.
+    ResumeMigratedVm,
     /// Stop the VM and quit.
     Quit,
 }
@@ -108,6 +146,8 @@ pub enum VmControllerEvent {
     /// The controller requests that the process exit with this code, because the
     /// guest drove a power event the user opted into exiting on.
     ExitRequested { code: i32 },
+    /// The migration attempt changed.
+    Migration(MigrationUpdate),
 }
 
 /// Owns exclusive VM resources and services RPCs from the REPL.
@@ -128,6 +168,12 @@ pub struct VmController {
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) crash_dump_path: Option<PathBuf>,
     pub(crate) guest_power_actions: GuestPowerActions,
+    /// The process of the VM worker, if it has its own.
+    pub(crate) vm_process: Option<i32>,
+    pub(crate) migration: Option<ActiveMigration>,
+    /// Set when the VM takes part in a migration. Its client must not wait
+    /// forever for a worker that hangs.
+    pub(crate) stop_limits: Option<StopLimits>,
 }
 
 /// The action to take for each guest power event.
@@ -183,12 +229,18 @@ impl VmController {
             Worker(WorkerEvent),
             VncWorker(WorkerEvent),
             Halt(HaltReason),
+            Migration(MigrationEvent),
+            Resumed(Result<Result<(), MigrationError>, RpcError>),
         }
 
         let mut quit = false;
         let mut rpc_closed = false;
+        // The guest halted during a migration that has ended now.
+        let mut deferred_halt = None;
         loop {
-            let event = {
+            let event = if let Some(reason) = deferred_halt.take() {
+                Event::Halt(reason)
+            } else {
                 let rpc = pin!(async {
                     if rpc_closed {
                         std::future::pending().await
@@ -204,8 +256,28 @@ impl VmController {
                     .flatten()
                     .map(Event::VncWorker);
                 let halt = (&mut notify_recv).map(Event::Halt);
+                let (events, resume) = match &mut self.migration {
+                    Some(migration) => (Some(&mut migration.events), migration.resume.as_mut()),
+                    None => (None, None),
+                };
+                let events = futures::stream::iter(events)
+                    .flatten()
+                    .map(Event::Migration);
+                let resume = pin!(async {
+                    match resume {
+                        Some(resume) => Event::Resumed(resume.await),
+                        None => std::future::pending().await,
+                    }
+                });
 
-                (rpc.into_stream(), vm, vnc, halt)
+                (
+                    rpc.into_stream(),
+                    vm,
+                    vnc,
+                    halt,
+                    events,
+                    resume.into_stream(),
+                )
                     .merge()
                     .next()
                     .await
@@ -214,7 +286,11 @@ impl VmController {
 
             match event {
                 Event::Rpc(rpc) => {
-                    self.handle_rpc(rpc, &mut quit).await;
+                    self.handle_rpc(rpc, &mut quit, &event_send).await;
+                    if quit && self.stop_limits.is_some() {
+                        // Do not wait here, because the worker might not react.
+                        break;
+                    }
                 }
                 Event::RpcClosed => {
                     // Controller RPC channel closed (REPL/ttrpc disconnected).
@@ -224,8 +300,29 @@ impl VmController {
                     quit = true;
                     rpc_closed = true;
                 }
+                Event::Migration(event) => {
+                    deferred_halt = self.handle_migration_event(event, &event_send);
+                }
+                Event::Resumed(result) => {
+                    if let Some(migration) = &mut self.migration {
+                        migration.resume = None;
+                        match result {
+                            // The worker also sends an event.
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                migration.resume_failed();
+                                event_send.send(VmControllerEvent::Migration(
+                                    MigrationUpdate::ResumeFailed(error),
+                                ));
+                            }
+                            // The end of the worker follows.
+                            Err(_) => {}
+                        }
+                    }
+                }
                 Event::Worker(event) => match event {
                     WorkerEvent::Stopped => {
+                        self.finish_migration(&event_send, None).await;
                         if quit {
                             tracing::info!("vm stopped");
                         } else {
@@ -236,6 +333,12 @@ impl VmController {
                     }
                     WorkerEvent::Failed(err) => {
                         tracing::error!(error = &err as &dyn std::error::Error, "vm worker failed");
+                        let mut item = MigrationErrorItem::from_error("VM worker", &err);
+                        if let Some(pid) = self.vm_process {
+                            // The log contains the exit code of the process.
+                            item.error = format!("process {pid}: {}", item.error);
+                        }
+                        self.finish_migration(&event_send, Some(item)).await;
                         event_send.send(VmControllerEvent::WorkerStopped {
                             error: Some(format!("{err:#}")),
                         });
@@ -275,6 +378,13 @@ impl VmController {
                         tracing::info!("vnc worker restarted");
                     }
                 },
+                Event::Halt(reason) if self.migration.is_some() => {
+                    // The worker ends the attempt. The action follows then.
+                    tracing::info!(?reason, "guest halted during a migration");
+                    if let Some(migration) = &mut self.migration {
+                        migration.deferred_halt = Some(reason);
+                    }
+                }
                 Event::Halt(reason) => {
                     tracing::info!(?reason, "guest halted");
                     // On a guest crash, write a `.vmrs` dump (if configured)
@@ -330,7 +440,20 @@ impl VmController {
 
         // Ensure all workers are cleaned up before shutting down the mesh.
         self.vm_worker.stop();
-        if let Err(err) = self.vm_worker.join().await {
+        if let Some(limits) = self.stop_limits.take() {
+            if let Err(error) = self.stop_worker_in_time(&limits).await {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "VM worker did not stop"
+                );
+                event_send.send(VmControllerEvent::Migration(MigrationUpdate::StopFailed(
+                    error,
+                )));
+                // This ends the process on Windows.
+                return;
+            }
+            self.finish_migration(&event_send, None).await;
+        } else if let Err(err) = self.vm_worker.join().await {
             tracing::error!(
                 error = err.as_ref() as &dyn std::error::Error,
                 "vm worker join failed"
@@ -360,8 +483,142 @@ impl VmController {
         self.mesh.shutdown().await;
     }
 
-    async fn handle_rpc(&mut self, rpc: VmControllerRpc, quit: &mut bool) {
+    /// Waits until the VM worker stopped, and lets its process crash if that
+    /// takes too long.
+    async fn stop_worker_in_time(&mut self, limits: &StopLimits) -> Result<(), MigrationError> {
+        let mut error = MigrationError::new(
+            MigrationErrorReason::WorkerNotStopped,
+            self.migration.as_ref().map(|migration| migration.role()),
+            "the VM worker did not stop",
+        );
+        for (step, timeout) in [
+            ("stop", limits.stop),
+            ("end of the process", limits.end_of_process),
+        ] {
+            if step != "stop" {
+                let Some(pid) = self.vm_process else { break };
+                tracing::error!(pid, "the VM worker does not stop, ending its process");
+                self.mesh.crash(pid);
+            }
+            let join = CancelContext::new()
+                .with_timeout(timeout)
+                .until_cancelled(self.vm_worker.join())
+                .await;
+            if let Ok(result) = join {
+                if let Err(err) = result {
+                    tracing::error!(
+                        error = err.as_ref() as &dyn std::error::Error,
+                        "vm worker join failed"
+                    );
+                }
+                return Ok(());
+            }
+            error = error.with(MigrationErrorItem::new(
+                step,
+                format_args!("not complete after {timeout:?}"),
+            ));
+        }
+        Err(error)
+    }
+
+    async fn start_migration(&mut self, request: StartMigration) -> Result<(), MigrationError> {
+        let (cancel_context, cancel) = CancelContext::new().with_cancel();
+        let (send, events) = mesh::channel();
+        let role = request.role;
+        self.vm_rpc
+            .call(
+                VmRpc::StartMigration,
+                Box::new(StartMigrationParams {
+                    request,
+                    cancel: cancel_context,
+                    events: send,
+                }),
+            )
+            .await
+            .map_err(|error| {
+                MigrationError::new(
+                    MigrationErrorReason::WorkerTerminated,
+                    Some(role),
+                    "the VM worker did not process the request",
+                )
+                .with(MigrationErrorItem::from_error("VM worker", &error))
+            })??;
+        self.migration = Some(ActiveMigration::new(role, cancel, events));
+        self.stop_limits.get_or_insert_default();
+        Ok(())
+    }
+
+    /// Forwards an event. Returns the guest power event that waited for the end
+    /// of the attempt.
+    fn handle_migration_event(
+        &mut self,
+        event: MigrationEvent,
+        event_send: &mesh::Sender<VmControllerEvent>,
+    ) -> Option<HaltReason> {
+        let step = self.migration.as_mut()?.event(&event.kind);
+        event_send.send(VmControllerEvent::Migration(MigrationUpdate::Event(event)));
+        if step == Step::End {
+            return self.migration.take()?.deferred_halt;
+        }
+        self.perform(step, event_send);
+        None
+    }
+
+    fn perform(&mut self, step: Step, event_send: &mesh::Sender<VmControllerEvent>) {
+        if let (Some(migration), Step::Resume) = (&mut self.migration, step) {
+            event_send.send(VmControllerEvent::Migration(MigrationUpdate::Resuming));
+            migration.resuming(self.vm_rpc.call(VmRpc::ResumeMigratedVm, ()));
+        }
+    }
+
+    /// Reports the end of the worker after all of its events.
+    async fn finish_migration(
+        &mut self,
+        event_send: &mesh::Sender<VmControllerEvent>,
+        error: Option<MigrationErrorItem>,
+    ) {
+        if let Some(mut migration) = self.migration.take() {
+            while let Some(event) = migration.events.next().await {
+                event_send.send(VmControllerEvent::Migration(MigrationUpdate::Event(event)));
+            }
+            // The worker ends directly after it failed to run the VM. Its reply
+            // is the only proof that the VM did not run.
+            if let Some(resume) = migration.resume.take()
+                && let Ok(Err(error)) = resume.await
+            {
+                event_send.send(VmControllerEvent::Migration(MigrationUpdate::ResumeFailed(
+                    error,
+                )));
+            }
+            event_send.send(VmControllerEvent::Migration(MigrationUpdate::WorkerEnded(
+                error,
+            )));
+        }
+    }
+
+    async fn handle_rpc(
+        &mut self,
+        rpc: VmControllerRpc,
+        quit: &mut bool,
+        event_send: &mesh::Sender<VmControllerEvent>,
+    ) {
         match rpc {
+            VmControllerRpc::StartMigration(req) => {
+                let (request, req) = req.split();
+                let result = self.start_migration(request).await;
+                req.complete(result);
+            }
+            VmControllerRpc::CancelMigration => {
+                if let Some(migration) = &mut self.migration {
+                    migration.cancel.cancel();
+                }
+            }
+            VmControllerRpc::ResumeMigratedVm => {
+                if let Some(migration) = &mut self.migration {
+                    let step = migration.request_resume();
+                    self.perform(step, event_send);
+                }
+            }
             VmControllerRpc::Restart(req) => {
                 let result = self.handle_restart().await;
                 req.complete(result.map_err(mesh::error::RemoteError::new));
@@ -412,6 +669,9 @@ impl VmController {
             }
             VmControllerRpc::Quit => {
                 tracing::info!("quitting");
+                if let Some(migration) = &mut self.migration {
+                    migration.cancel.cancel();
+                }
                 self.vm_worker.stop();
                 *quit = true;
             }

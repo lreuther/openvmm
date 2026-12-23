@@ -3195,6 +3195,9 @@ async fn run_control_inner(
             crash: opt.guest_crash_action,
             watchdog: opt.guest_watchdog_action,
         },
+        vm_process: None,
+        migration: None,
+        stop_limits: None,
     };
 
     // Spawn the VmController as a task.

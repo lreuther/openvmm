@@ -6536,6 +6536,7 @@ dependencies = [
  "mesh_process",
  "mesh_rpc",
  "mesh_worker",
+ "migration_transport_defs",
  "net_backend_resources",
  "net_tap",
  "netvsp_resources",

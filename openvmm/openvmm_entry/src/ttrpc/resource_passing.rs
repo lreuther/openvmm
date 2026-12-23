@@ -27,6 +27,8 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// Wire constants common to both transports. See
 /// `openvmm_ttrpc_vmservice/src/resource_passing.md`.
@@ -217,6 +219,9 @@ pub(super) trait Resource: Sized {
 
     /// Duplicates the resource, referring to the same underlying object.
     fn duplicate(&self) -> io::Result<Self>;
+
+    /// Closes the resource.
+    fn close(self) {}
 }
 
 /// A registry of resources passed in by a client, keyed by client-chosen name.
@@ -225,11 +230,39 @@ pub(super) trait Resource: Sized {
 /// namespace so that a resource registered on a passing connection can be
 /// resolved from a separate ttrpc/gRPC connection. Cleanup is per-connection;
 /// see [`Registrations`].
-pub(super) struct Registry<T> {
-    inner: Arc<Mutex<HashMap<String, T>>>,
+pub(super) struct Registry<T: Resource> {
+    inner: Arc<Mutex<HashMap<String, Entry<T>>>>,
 }
 
-impl<T> Clone for Registry<T> {
+/// A registered resource.
+struct Entry<T: Resource> {
+    /// The connection that registered it.
+    owner: Owner,
+    /// `None` after the resource was taken.
+    resource: Option<T>,
+}
+
+impl<T: Resource> Drop for Entry<T> {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            resource.close();
+        }
+    }
+}
+
+/// Identifies a connection. A name can be free again before the connection that
+/// registered it closes, and another one can use it then.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) struct Owner(u64);
+
+impl Owner {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl<T: Resource> Clone for Registry<T> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -237,7 +270,7 @@ impl<T> Clone for Registry<T> {
     }
 }
 
-impl<T> Default for Registry<T> {
+impl<T: Resource> Default for Registry<T> {
     fn default() -> Self {
         Self {
             inner: Default::default(),
@@ -248,18 +281,63 @@ impl<T> Default for Registry<T> {
 impl<T: Resource> Registry<T> {
     /// Registers `resource` under `name`, failing (and dropping `resource`) if
     /// the name is already registered by any connection.
+    #[cfg(test)]
     pub(super) fn register(&self, name: String, resource: T) -> anyhow::Result<()> {
+        self.register_for(Owner(u64::MAX), name, resource)
+    }
+
+    #[cfg(test)]
+    pub(super) fn deregister(&self, name: &str) {
+        self.deregister_for(Owner(u64::MAX), name);
+    }
+
+    fn register_for(&self, owner: Owner, name: String, resource: T) -> anyhow::Result<()> {
         let mut map = self.inner.lock();
         if map.contains_key(&name) {
+            resource.close();
             anyhow::bail!("name '{name}' is already registered");
         }
-        map.insert(name, resource);
+        let resource = Some(resource);
+        map.insert(name, Entry { owner, resource });
         Ok(())
     }
 
-    /// Removes `name` from the registry, dropping its resource.
-    pub(super) fn deregister(&self, name: &str) {
-        self.inner.lock().remove(name);
+    /// Removes `name` from the registry, dropping its resource. Does nothing if
+    /// `owner` did not register it, or it was taken.
+    fn deregister_for(&self, owner: Owner, name: &str) {
+        let mut map = self.inner.lock();
+        if map.get(name).is_some_and(|entry| entry.owner == owner) {
+            map.remove(name);
+        }
+    }
+
+    /// Removes the resources with `names` from the registry and returns them,
+    /// if all of them exist and pass `check`. Otherwise, the registry does not
+    /// change, and the function returns the error of each unusable resource.
+    pub(super) fn take_all(
+        &self,
+        names: &[String],
+        check: impl Fn(&T) -> anyhow::Result<()>,
+    ) -> Result<Vec<T>, Vec<(String, anyhow::Error)>> {
+        let mut map = self.inner.lock();
+        let check = |index: usize, name: &String| {
+            anyhow::ensure!(!names[..index].contains(name), "the name is used twice");
+            let entry = map.get(name).context("the name is not registered")?;
+            check(entry.resource.as_ref().expect("not taken"))
+        };
+        let errors = names
+            .iter()
+            .enumerate()
+            .filter_map(|(index, name)| Some((name.clone(), check(index, name).err()?)))
+            .collect::<Vec<_>>();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(names
+            .iter()
+            .filter_map(|name| map.remove(name))
+            .filter_map(|mut entry| entry.resource.take())
+            .collect())
     }
 
     /// Resolves `name` to a freshly duplicated resource. The registry entry
@@ -270,6 +348,9 @@ impl<T: Resource> Registry<T> {
             .get(name)
             .with_context(|| format!("no {} registered under name '{name}'", T::KIND))?;
         resource
+            .resource
+            .as_ref()
+            .expect("not taken")
             .duplicate()
             .with_context(|| format!("failed to duplicate registered {}", T::KIND))
     }
@@ -293,6 +374,7 @@ pub(super) enum RequestError {
 /// connection ends, including when its serving future is cancelled.
 pub(super) struct Registrations<T: Resource> {
     registry: Registry<T>,
+    owner: Owner,
     names: Vec<String>,
 }
 
@@ -300,6 +382,7 @@ impl<T: Resource> Registrations<T> {
     pub(super) fn new(registry: Registry<T>) -> Self {
         Self {
             registry,
+            owner: Owner::new(),
             names: Vec::new(),
         }
     }
@@ -324,7 +407,7 @@ impl<T: Resource> Registrations<T> {
                     .with_context(|| format!("register requires exactly one {}", T::KIND))
                     .map_err(failed)?;
                 self.registry
-                    .register(name.to_owned(), resource)
+                    .register_for(self.owner, name.to_owned(), resource)
                     .map_err(failed)?;
                 self.names.push(name.to_owned());
             }
@@ -343,7 +426,7 @@ impl<T: Resource> Registrations<T> {
                     .with_context(|| format!("name '{name}' is not registered by this connection"))
                     .map_err(failed)?;
                 self.names.swap_remove(index);
-                self.registry.deregister(name);
+                self.registry.deregister_for(self.owner, name);
             }
             _ => return Err(RequestError::UnknownOpcode(opcode)),
         }
@@ -354,7 +437,7 @@ impl<T: Resource> Registrations<T> {
 impl<T: Resource> Drop for Registrations<T> {
     fn drop(&mut self) {
         for name in self.names.drain(..) {
-            self.registry.deregister(&name);
+            self.registry.deregister_for(self.owner, &name);
         }
     }
 }
@@ -436,6 +519,61 @@ mod tests {
         deregister(&mut conn, "a", None).unwrap();
         registry.resolve("a").unwrap_err();
         deregister(&mut conn, "a", None).unwrap_err();
+    }
+
+    #[test]
+    fn take_all_takes_everything_or_nothing() {
+        let registry = Registry::default();
+        let mut conn = Registrations::new(registry.clone());
+        for (name, id) in [("a", 1), ("b", 2), ("c", 3)] {
+            register(&mut conn, name, Some(id)).unwrap();
+        }
+        let take = |names: &[&str]| {
+            let names = names.iter().map(|name| name.to_string());
+            registry.take_all(&names.collect::<Vec<_>>(), |resource| {
+                anyhow::ensure!(resource.0 != 3, "not usable");
+                Ok(())
+            })
+        };
+
+        // Reports all errors.
+        let errors = take(&["a", "x", "c", "a"]).unwrap_err();
+        let errors = errors
+            .iter()
+            .map(|(name, error)| format!("{name}: {error}"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            [
+                "x: the name is not registered",
+                "c: not usable",
+                "a: the name is used twice"
+            ]
+        );
+        assert_eq!(registry.resolve("a").unwrap(), Fake(1));
+
+        assert_eq!(take(&["b", "a"]).unwrap(), [Fake(2), Fake(1)]);
+        registry.resolve("a").unwrap_err();
+        registry.resolve("c").unwrap();
+    }
+
+    /// After a name was taken, another connection can use it.
+    #[test]
+    fn connection_removes_only_its_own_names() {
+        let registry = Registry::default();
+        let mut first = Registrations::new(registry.clone());
+        let mut second = Registrations::new(registry.clone());
+        for (conn, id) in [(&mut first, 1), (&mut second, 2)] {
+            register(conn, "a", Some(id)).unwrap();
+            if id == 1 {
+                registry.take_all(&["a".into()], |_| Ok(())).unwrap();
+            }
+        }
+        deregister(&mut first, "a", None).unwrap();
+        drop(first);
+        assert_eq!(registry.resolve("a").unwrap(), Fake(2));
+        drop(second);
+        registry.resolve("a").unwrap_err();
     }
 
     #[test]

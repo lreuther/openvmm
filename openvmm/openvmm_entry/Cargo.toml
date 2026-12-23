@@ -24,6 +24,7 @@ vmotherboard.workspace = true
 diag_client.workspace = true
 memory_range.workspace = true
 openvmm_build_info.workspace = true
+migration_transport_defs.workspace = true
 openvmm_defs.workspace = true
 openvmm_helpers.workspace = true
 otel_tracing = { workspace = true, optional = true }

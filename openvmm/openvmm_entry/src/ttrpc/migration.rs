@@ -1,0 +1,2062 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The migration calls of the VM service.
+
+use super::Code;
+use super::ResourceRegistry;
+use super::Status;
+use crate::vm_controller::migration::MigrationUpdate;
+use anyhow::Context as _;
+use mesh::payload::Timestamp;
+use migration_transport_defs::BackendHandle;
+use migration_transport_defs::Role;
+use migration_transport_defs::tcp;
+use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem as Item;
+use openvmm_defs::migration::MigrationErrorReason as Reason;
+use openvmm_defs::migration::MigrationEvent;
+use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::StartMigration;
+use openvmm_defs::migration::TransferResult;
+use openvmm_defs::migration::VmSettings;
+use openvmm_ttrpc_vmservice as vmservice;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::SystemTime;
+use vmservice::MigrationEventKind as Kind;
+use vmservice::MigrationFinalizeAction as Action;
+use vmservice::MigrationPhase as Phase;
+use vmservice::MigrationResult as Outcome;
+
+const MAX_ID_LEN: usize = 128;
+const MAX_CONNECTIONS: usize = 8;
+const MAX_WAITERS: usize = 16;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+/// An error of a call. The details of the RPC status contain it completely.
+#[derive(Debug, Clone)]
+pub(super) struct CallError {
+    error: MigrationError,
+    /// The phase of the attempt.
+    phase: Phase,
+}
+
+impl std::error::Error for CallError {}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl From<MigrationError> for CallError {
+    fn from(error: MigrationError) -> Self {
+        Self {
+            error,
+            phase: Phase::Unspecified,
+        }
+    }
+}
+
+impl CallError {
+    pub fn status(&self) -> Status {
+        Status {
+            code: code(self.error.reason).into(),
+            message: self.to_string(),
+            details: Vec::new(),
+        }
+        .with_detail(
+            "vmservice.MigrationError",
+            &to_proto(&self.error, self.phase),
+        )
+    }
+}
+
+/// Returns the code of the RPC status. It is only a category, because gRPC
+/// defines the codes. The details contain the reason.
+fn code(reason: Reason) -> Code {
+    match reason {
+        Reason::MissingField | Reason::InvalidValue | Reason::SocketNotUsable => {
+            Code::InvalidArgument
+        }
+        Reason::MigrationIdInUse => Code::AlreadyExists,
+        Reason::MigrationIdUnknown => Code::NotFound,
+        Reason::NotSupported => Code::Unimplemented,
+        Reason::TooManyWaiters => Code::ResourceExhausted,
+        Reason::NoVm
+        | Reason::InvalidVmState
+        | Reason::UnsupportedVm
+        | Reason::DevicesChanged
+        | Reason::RoleMismatch
+        | Reason::MigrationActive
+        | Reason::WaitingForMigration
+        | Reason::ActionNotAccepted
+        | Reason::TransferCompleted
+        | Reason::StopPending => Code::FailedPrecondition,
+        Reason::Cancelled => Code::Cancelled,
+        Reason::Incompatible
+        | Reason::SetupTimeout
+        | Reason::ConnectionLost
+        | Reason::ProtocolViolation
+        | Reason::SaveFailed
+        | Reason::ReleaseFailed
+        | Reason::StateInvalid
+        | Reason::PeerTimeout
+        | Reason::GuestInitiated
+        | Reason::GuestMemoryAccess => Code::Aborted,
+        Reason::ResourceUnavailable
+        | Reason::RestoreFailed
+        | Reason::DeviceSetupFailed
+        | Reason::WorkerTerminated
+        | Reason::WorkerNotStopped
+        | Reason::Internal
+        | Reason::Unspecified => Code::Internal,
+    }
+}
+
+fn to_proto(error: &MigrationError, phase: Phase) -> vmservice::MigrationError {
+    let node = match error.node {
+        None => vmservice::MigrationNode::Unspecified,
+        Some(Role::Source) => vmservice::MigrationNode::Source,
+        Some(Role::Destination) => vmservice::MigrationNode::Destination,
+    };
+    vmservice::MigrationError {
+        reason: error.reason as i32,
+        node: node as i32,
+        phase: phase as i32,
+        message: error.message.clone(),
+        items: error
+            .items
+            .iter()
+            .map(|item| vmservice::MigrationErrorItem {
+                name: item.name.clone(),
+                error: item.error.clone(),
+                expected: item.expected.clone(),
+                actual: item.actual.clone(),
+                os_error: item.os_error,
+            })
+            .collect(),
+        omitted_items: error.omitted_items,
+        guest_event: error.guest_event.map_or(0, |event| event as i32),
+    }
+}
+
+/// Returns the error of a rejected call.
+pub(super) fn rejected(reason: Reason, message: &str) -> MigrationError {
+    MigrationError::new(reason, None, message)
+}
+
+pub(super) fn no_vm() -> MigrationError {
+    rejected(Reason::NoVm, "this process has no VM")
+}
+
+/// Describes a field with an invalid value.
+fn invalid(field: &str, expected: &str, actual: impl std::fmt::Display) -> Item {
+    Item::new(field, format_args!("{actual} instead of {expected}")).values(expected, &actual)
+}
+
+pub(super) fn missing(field: &str) -> CallError {
+    rejected(Reason::MissingField, "the request is incomplete")
+        .with(Item::new(field, "not set, or not known to this version"))
+        .into()
+}
+
+/// The controller of the VM ended before it processed a request.
+pub(super) fn worker_gone(role: Role, error: &mesh::rpc::RpcError) -> MigrationError {
+    MigrationError::new(
+        Reason::WorkerTerminated,
+        Some(role),
+        "the VM worker did not process the request",
+    )
+    .with(Item::from_error("VM worker", error))
+}
+
+/// Fails if this build does not support migration.
+fn check_supported() -> Result<(), MigrationError> {
+    if capabilities().is_some() {
+        return Ok(());
+    }
+    let platform = format!("{} on {}", std::env::consts::ARCH, std::env::consts::OS);
+    let item = Item::new("platform", format_args!("not supported: {platform}"))
+        .values("x86_64 on windows or linux", platform);
+    Err(rejected(Reason::NotSupported, "migration is not supported").with(item))
+}
+
+/// Returns what this build supports.
+pub(super) fn capabilities() -> Option<vmservice::MigrationCapabilities> {
+    // Saving and restoring a VM is not tested on other platforms.
+    let supported = cfg!(all(
+        guest_arch = "x86_64",
+        any(windows, target_os = "linux")
+    ));
+    supported.then(|| vmservice::MigrationCapabilities {
+        transports: vec![tcp::PROVIDER_ID.into()],
+    })
+}
+
+/// Checks whether a VM can migrate, and returns the settings that must be equal
+/// on both nodes.
+///
+/// The patterns name all fields, so that a new one does not compile until
+/// somebody decides about it.
+pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, MigrationError> {
+    check_supported()?;
+    let vmservice::VmConfig {
+        memory_config,
+        processor_config: _,
+        devices_config,
+        serial_config,
+        boot_config,
+        windows_options: _,
+        hvsocket_config,
+        numa_config,
+        pcie,
+        guest_power_actions: _,
+        smbios_config: _,
+        crash_dump_path: _,
+        iommufds,
+        disable_vmbus,
+        disable_hv,
+        isolation_config,
+        nested_virt,
+        vmgs,
+        guest_watchdog,
+    } = config;
+    let vmservice::DevicesConfig {
+        scsi_disks,
+        vpmem_disks,
+        nic_config,
+        windows_device,
+        virtiofs_config,
+        virtio_consoles,
+    } = &devices_config.clone().unwrap_or_default();
+    let isolated = isolation_config.as_ref().is_some_and(|config| {
+        !matches!(
+            config.isolation_type,
+            Some(vmservice::isolation_config::IsolationType::None(_))
+        )
+    });
+    let direct_boot = matches!(
+        boot_config,
+        Some(vmservice::vm_config::BootConfig::DirectBoot(_))
+    );
+    let backing_file = memory_config
+        .as_ref()
+        .and_then(|config| config.backing_file_path.as_deref())
+        .is_some_and(|path| !path.is_empty());
+    let mut error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
+    for (used, field, name) in [
+        (!direct_boot, "boot_config", "only direct boot"),
+        (memory_config.is_none(), "memory_config", "a missing value"),
+        (
+            backing_file,
+            "memory_config.backing_file_path",
+            "a backing file",
+        ),
+        (numa_config.is_some(), "numa_config", "NUMA"),
+        (!scsi_disks.is_empty(), "devices_config.scsi_disks", "disks"),
+        (
+            !vpmem_disks.is_empty(),
+            "devices_config.vpmem_disks",
+            "disks",
+        ),
+        (
+            !nic_config.is_empty(),
+            "devices_config.nic_config",
+            "network adapters",
+        ),
+        (
+            !windows_device.is_empty(),
+            "devices_config.windows_device",
+            "assigned devices",
+        ),
+        (
+            !virtiofs_config.is_empty(),
+            "devices_config.virtiofs_config",
+            "file shares",
+        ),
+        (
+            !virtio_consoles.is_empty(),
+            "devices_config.virtio_consoles",
+            "virtio consoles",
+        ),
+        (hvsocket_config.is_some(), "hvsocket_config", "hvsocket"),
+        (pcie.is_some(), "pcie", "PCIe"),
+        (!iommufds.is_empty(), "iommufds", "iommufd contexts"),
+        (isolated, "isolation_config", "isolation"),
+        (*nested_virt, "nested_virt", "nested virtualization"),
+        (vmgs.is_some(), "vmgs", "a VMGS file"),
+        (*guest_watchdog, "guest_watchdog", "a guest watchdog"),
+    ] {
+        if used {
+            let text = match field {
+                "boot_config" => format!("supported: {name}"),
+                _ => format!("not supported: {name}"),
+            };
+            error = error.with(Item::new(field, text));
+        }
+    }
+    if !error.items.is_empty() {
+        return Err(error);
+    }
+    let mut serial_ports = serial_config
+        .iter()
+        .flat_map(|config| &config.ports)
+        .map(|port| port.port)
+        .collect::<Vec<_>>();
+    serial_ports.sort_unstable();
+    let hypervisor = openvmm_helpers::hypervisor::choose_hypervisor().map_err(|error| {
+        rejected(Reason::NotSupported, "no hypervisor is available")
+            .with(Item::new("hypervisor", error))
+    })?;
+    Ok(VmSettings {
+        hypervisor: hypervisor.id().into(),
+        hyperv_enlightenments: !disable_hv,
+        vmbus: !disable_vmbus,
+        serial_ports,
+    })
+}
+
+/// The role that a request asks for.
+pub(super) fn role(request: &vmservice::StartMigrationRequest) -> Result<Role, CallError> {
+    match &request.role {
+        Some(vmservice::start_migration_request::Role::Source(_)) => Ok(Role::Source),
+        Some(vmservice::start_migration_request::Role::Destination(_)) => Ok(Role::Destination),
+        None => Err(missing("role")),
+    }
+}
+
+/// Checks a request, and takes its sockets. Takes either all sockets or none.
+pub(super) fn parse_start(
+    request: vmservice::StartMigrationRequest,
+    settings: VmSettings,
+    registry: &ResourceRegistry,
+) -> Result<StartMigration, CallError> {
+    let role = role(&request)?;
+    let Some(vmservice::MigrationTransport {
+        backend: Some(vmservice::migration_transport::Backend::Tcp(connections)),
+    }) = request.transport
+    else {
+        return Err(missing("transport.backend"));
+    };
+    let id = request.migration_id;
+    let timeouts = request.timeouts.unwrap_or_default();
+
+    // Report all invalid values, not only the first one.
+    let mut error = rejected(Reason::InvalidValue, "the request contains invalid values");
+    if id.is_empty() || id.len() > MAX_ID_LEN {
+        let actual = format!("{} bytes", id.len());
+        error
+            .items
+            .push(invalid("migration_id", "1 to 128 bytes", actual));
+    }
+    let mut timeout = |field: &str, value: Option<u32>| {
+        if value == Some(0) {
+            error.items.push(invalid(field, "1 or more", 0));
+        }
+        value.map(|ms| Duration::from_millis(ms.into()))
+    };
+    let setup_timeout = timeout("timeouts.setup_ms", timeouts.setup_ms);
+    let peer_timeout = timeout("timeouts.peer_ms", timeouts.peer_ms);
+    let step_timeout = timeout("timeouts.step_ms", timeouts.step_ms);
+    let token = <[u8; 16]>::try_from(connections.token.as_slice()).unwrap_or_else(|_| {
+        let actual = format!("{} bytes", connections.token.len());
+        error
+            .items
+            .push(invalid("transport.tcp.token", "16 bytes", actual));
+        [0; 16]
+    });
+    let names = connections.socket_names.len();
+    if !(1..=MAX_CONNECTIONS).contains(&names) {
+        let actual = format!("{names} names");
+        error.items.push(invalid(
+            "transport.tcp.socket_names",
+            "1 to 8 names",
+            actual,
+        ));
+    }
+    if !error.items.is_empty() {
+        return Err(error.into());
+    }
+    Ok(StartMigration {
+        migration_id: id,
+        role,
+        backend: tcp_backend(connections, token, role, registry)?,
+        setup_timeout,
+        peer_timeout,
+        step_timeout,
+        settings,
+    })
+}
+
+fn tcp_backend(
+    connections: vmservice::TcpMigrationConnections,
+    token: [u8; 16],
+    role: Role,
+    registry: &ResourceRegistry,
+) -> Result<BackendHandle, CallError> {
+    let vmservice::TcpMigrationConnections {
+        token: _,
+        socket_names,
+        send_backlog_bytes,
+        receive_backlog_bytes,
+    } = connections;
+    let sockets = registry
+        .take_all(&socket_names, check_socket)
+        .map_err(|errors| {
+            let mut error = rejected(Reason::SocketNotUsable, "the sockets cannot be used");
+            error.items = errors
+                .into_iter()
+                .map(|(name, error)| Item::from_error(name, error.as_ref()))
+                .collect();
+            error
+        })?
+        .into_iter()
+        .map(into_socket)
+        .collect();
+    Ok(tcp::TcpConnectionSet {
+        role,
+        token: tcp::ConnectionToken(token),
+        sockets,
+        terms: tcp::TcpStreamTerms {
+            send_backlog: send_backlog_bytes,
+            receive_backlog: receive_backlog_bytes,
+        },
+    }
+    .into())
+}
+
+#[cfg(unix)]
+type PassedResource = std::os::fd::OwnedFd;
+#[cfg(windows)]
+type PassedResource = std::os::windows::io::OwnedHandle;
+
+fn into_socket(resource: PassedResource) -> socket2::Socket {
+    cfg_select! {
+        unix => socket2::Socket::from(resource),
+        windows => pal::windows::socket::into_socket(resource)
+            .expect("checked before")
+            .into(),
+    }
+}
+
+/// Checks that a resource is a connected TCP socket.
+fn check_socket(resource: &PassedResource) -> anyhow::Result<()> {
+    let check = |socket: socket2::SockRef<'_>| {
+        anyhow::ensure!(
+            socket.r#type().context("not a socket")? == socket2::Type::STREAM,
+            "not a stream socket"
+        );
+        let peer = socket.peer_addr().context("not connected")?;
+        anyhow::ensure!(peer.as_socket().is_some(), "not a TCP socket");
+        Ok(())
+    };
+    cfg_select! {
+        unix => check(socket2::SockRef::from(resource)),
+        windows => check(socket2::SockRef::from(&pal::windows::socket::as_socket(resource)?)),
+    }
+}
+
+type Response = mesh::OneshotSender<anyhow::Result<()>>;
+
+/// The latest attempt. It stays available after the VM is gone.
+pub(super) struct Attempt {
+    pub role: Role,
+    status: vmservice::MigrationStatus,
+    events: Vec<vmservice::MigrationEvent>,
+    /// The worker was asked to run the VM, and the result is unknown.
+    resuming: bool,
+    /// This process stops the VM.
+    stopping: bool,
+    /// The call that ended the attempt on this node.
+    ended_by: Option<&'static str>,
+    /// The worker does not exist any more, and the VM neither.
+    vm_is_gone: bool,
+    /// The VM could not run on this node.
+    resume_failed: bool,
+    /// The worker did not stop. This process is not usable any more.
+    stop_error: Option<MigrationError>,
+    /// The calls that wait for the next event.
+    waiters: BTreeMap<u64, mesh::OneshotSender<()>>,
+    next_waiter: u64,
+    cancels: Vec<Response>,
+    resume: Option<Response>,
+}
+
+/// How an update changes the VM.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum VmChange {
+    Stopped,
+    Continues { running: bool },
+}
+
+impl Attempt {
+    pub fn new(id: String, role: Role) -> Self {
+        let mut attempt = Self {
+            role,
+            status: vmservice::MigrationStatus {
+                migration_id: id,
+                phase: Phase::Setup as i32,
+                ..Default::default()
+            },
+            events: Vec::new(),
+            resuming: false,
+            stopping: false,
+            ended_by: None,
+            vm_is_gone: false,
+            resume_failed: false,
+            stop_error: None,
+            waiters: BTreeMap::new(),
+            next_waiter: 0,
+            cancels: Vec::new(),
+            resume: None,
+        };
+        attempt.status.last_progress_unix_ms = unix_ms(SystemTime::now().into());
+        attempt.set_actions();
+        attempt
+    }
+
+    pub fn id(&self) -> &str {
+        &self.status.migration_id
+    }
+
+    pub fn status(&self) -> vmservice::MigrationStatus {
+        self.status.clone()
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.phase() == Phase::Ended
+    }
+
+    /// Whether the worker of the VM has ended.
+    pub fn vm_is_gone(&self) -> bool {
+        self.vm_is_gone
+    }
+
+    /// Records that a client resumed a VM that stayed paused after the attempt.
+    pub fn vm_resumed(&mut self) {
+        self.status.vm_has_run = true;
+    }
+
+    /// Whether the VM is stopped until the client decides.
+    pub fn waits(&self) -> bool {
+        matches!(self.phase(), Phase::AwaitingFinalize | Phase::Finalizing)
+    }
+
+    fn phase(&self) -> Phase {
+        self.status.phase()
+    }
+
+    fn transfer_ended(&self) -> bool {
+        self.status.result() != Outcome::Unspecified
+    }
+
+    /// Returns `error` with the role and the phase of the attempt.
+    fn call_error(&self, mut error: MigrationError) -> CallError {
+        error.node.get_or_insert(self.role);
+        CallError {
+            error,
+            phase: self.phase(),
+        }
+    }
+
+    /// Fails if an operation would interfere with the attempt.
+    pub fn check_ended(&self) -> Result<(), CallError> {
+        if self.is_ended() {
+            return Ok(());
+        }
+        let item = Item::new("migration_id", format_args!("{} is active", self.id()));
+        let error = rejected(Reason::MigrationActive, "a migration of the VM is active");
+        Err(self.call_error(error.with(item)))
+    }
+
+    /// Fails if the worker of the VM did not stop.
+    pub fn check_stopped(&self) -> Result<(), CallError> {
+        match &self.stop_error {
+            Some(error) => Err(self.call_error(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    pub fn check_accepts(&self, action: Action) -> Result<(), CallError> {
+        if self.status.allowed_actions.contains(&(action as i32)) {
+            return Ok(());
+        }
+        let name = |action| match action {
+            Action::Unspecified => "none",
+            Action::Resume => "RESUME",
+            Action::Stop => "STOP",
+        };
+        let accepted = self.status.allowed_actions().map(name).collect::<Vec<_>>();
+        let accepted = match accepted.as_slice() {
+            [] => "none".into(),
+            accepted => accepted.join(", "),
+        };
+        let mut text = format!("{} instead of {accepted}", name(action));
+        if self.status.pending_action() != Action::Unspecified {
+            text += &format!(
+                ", because {} is pending",
+                name(self.status.pending_action())
+            );
+        }
+        let item = Item::new("action", text).values(accepted, name(action));
+        let error = rejected(Reason::ActionNotAccepted, "the action is not accepted now");
+        Err(self.call_error(error.with(item)))
+    }
+
+    fn set_actions(&mut self) {
+        let pending = self.status.pending_action() != Action::Unspecified;
+        let actions: &[Action] = match (self.role, self.phase()) {
+            _ if pending => &[],
+            (_, Phase::AwaitingFinalize) => &[Action::Resume, Action::Stop],
+            (Role::Destination, Phase::Setup | Phase::Transfer | Phase::Blackout) => {
+                if self.transfer_ended() {
+                    &[Action::Stop]
+                } else {
+                    &[Action::Resume]
+                }
+            }
+            _ => &[],
+        };
+        self.status.allowed_actions = actions.iter().map(|&action| action as i32).collect();
+    }
+
+    /// Accepts RESUME. `response` is completed when the VM runs, or cannot run.
+    pub fn resume(&mut self, response: Response) {
+        self.status.pending_action = Action::Resume as i32;
+        self.resume = Some(response);
+        self.set_actions();
+    }
+
+    /// Accepts STOP, or the teardown of the VM.
+    pub fn stop(&mut self, call: &'static str) {
+        if !self.is_ended() {
+            self.stopping = true;
+            self.ended_by = Some(call);
+            if self.phase() == Phase::AwaitingFinalize {
+                self.status.phase = Phase::Finalizing as i32;
+            }
+            self.status.pending_action = Action::Stop as i32;
+            self.set_actions();
+        }
+    }
+
+    /// Completes `response` when the transfer has ended. Returns whether the
+    /// transfer must be cancelled.
+    pub fn cancel(&mut self, response: Response) -> bool {
+        if let Err(error) = self.check_stopped() {
+            response.send(Err(error.into()));
+            return false;
+        }
+        self.cancels.push(response);
+        if self.transfer_ended() {
+            self.complete_cancels();
+            return false;
+        }
+        self.ended_by.get_or_insert("CancelMigration");
+        true
+    }
+
+    fn complete_cancels(&mut self) {
+        let result = if self.status.result() == Outcome::Succeeded {
+            let error = rejected(
+                Reason::TransferCompleted,
+                "the transfer is already complete",
+            );
+            Err(self.call_error(error))
+        } else {
+            Ok(())
+        };
+        for response in self.cancels.drain(..) {
+            response.send(result.clone().map_err(Into::into));
+        }
+    }
+
+    fn fail_resume(&mut self, error: &MigrationError) {
+        self.status.pending_action = Action::Unspecified as i32;
+        if let Some(response) = self.resume.take() {
+            response.send(Err(self.call_error(error.clone()).into()));
+        }
+    }
+
+    fn set_error(&mut self, error: &MigrationError) {
+        self.status.error = Some(to_proto(error, self.phase()));
+    }
+
+    fn push(&mut self, kind: Kind, time: Timestamp) {
+        self.set_actions();
+        self.status.last_sequence += 1;
+        self.events.push(vmservice::MigrationEvent {
+            sequence: self.status.last_sequence,
+            kind: kind as i32,
+            time_unix_ms: unix_ms(time),
+            status: Some(self.status.clone()),
+        });
+        // The record is complete before anybody learns of it.
+        for waiter in std::mem::take(&mut self.waiters).into_values() {
+            waiter.send(());
+        }
+    }
+
+    /// Ends the attempt. No call may wait for it afterwards.
+    fn end(&mut self, time: Timestamp) {
+        if self.resume.is_some() {
+            let error = self.ended_by_client();
+            self.fail_resume(&error);
+        }
+        self.status.phase = Phase::Ended as i32;
+        self.status.pending_action = Action::Unspecified as i32;
+        self.push(Kind::Ended, time);
+    }
+
+    /// Records what happened.
+    pub fn apply(&mut self, update: MigrationUpdate) -> Option<VmChange> {
+        // This matters for the VM, also after the attempt.
+        if let MigrationUpdate::StopFailed(error) = update {
+            self.stop_failed(error);
+            return None;
+        }
+        if self.is_ended() {
+            return None;
+        }
+        match update {
+            MigrationUpdate::Event(event) => return self.apply_event(event),
+            MigrationUpdate::Resuming => {
+                self.resuming = true;
+                self.resume_failed = false;
+                self.status.phase = Phase::Finalizing as i32;
+                self.set_actions();
+            }
+            MigrationUpdate::ResumeFailed(error) => {
+                self.resuming = false;
+                self.resume_failed = true;
+                self.set_error(&error);
+                self.fail_resume(&error);
+                self.status.phase = Phase::AwaitingFinalize as i32;
+                self.set_actions();
+            }
+            MigrationUpdate::WorkerEnded(item) => self.worker_ended(item),
+            MigrationUpdate::StopFailed(_) => unreachable!("handled above"),
+        }
+        None
+    }
+
+    /// The worker still exists, so this node cannot give any guarantee.
+    fn stop_failed(&mut self, mut error: MigrationError) {
+        error.node.get_or_insert(self.role);
+        self.stop_error = Some(error.clone());
+        if self.is_ended() {
+            return;
+        }
+        let time = SystemTime::now().into();
+        self.status.vm_has_run |= self.resuming;
+        for response in std::mem::take(&mut self.cancels) {
+            response.send(Err(self.call_error(error.clone()).into()));
+        }
+        self.fail_resume(&error);
+        if self.transfer_ended() {
+            self.set_error(&error);
+        } else {
+            self.transfer_ended_with(TransferResult::Ended(error), time);
+        }
+        if !self.is_ended() {
+            self.end(time);
+        }
+    }
+
+    fn apply_event(&mut self, event: MigrationEvent) -> Option<VmChange> {
+        let MigrationEvent { time, kind } = event;
+        self.status.last_progress_unix_ms = unix_ms(time);
+        let kind = match kind {
+            MigrationEventKind::Progress => return None,
+            MigrationEventKind::SetupDone => {
+                self.status.phase = Phase::Transfer as i32;
+                Kind::SetupDone
+            }
+            MigrationEventKind::MemoryTransferStarted => Kind::MemoryTransferStarted,
+            MigrationEventKind::FirstMemoryPassDone => Kind::FirstMemoryPassDone,
+            MigrationEventKind::BlackoutStarted => {
+                self.status.phase = Phase::Blackout as i32;
+                self.push(Kind::BlackoutStarted, time);
+                return Some(VmChange::Stopped);
+            }
+            MigrationEventKind::OwnershipTransferReady => {
+                self.status.ownership_transfer_ready = true;
+                Kind::OwnershipTransferReady
+            }
+            MigrationEventKind::TransferEnded(result) => {
+                self.transfer_ended_with(result, time);
+                return None;
+            }
+            MigrationEventKind::BlackoutEnded { running } => {
+                self.status.vm_has_run |= running;
+                self.push(Kind::BlackoutEnded, time);
+                if self.resuming {
+                    self.resuming = false;
+                    let response = self.resume.take();
+                    self.end(time);
+                    if let Some(response) = response {
+                        response.send(Ok(()));
+                    }
+                }
+                return Some(VmChange::Continues { running });
+            }
+        };
+        self.push(kind, time);
+        None
+    }
+
+    fn transfer_ended_with(&mut self, result: TransferResult, time: Timestamp) {
+        let (outcome, error) = match result {
+            TransferResult::Succeeded => (Outcome::Succeeded, None),
+            TransferResult::Ended(mut error) => {
+                let outcome = match error.reason {
+                    Reason::Cancelled => Outcome::Cancelled,
+                    Reason::GuestInitiated => Outcome::GuestInitiated,
+                    _ => Outcome::Failed,
+                };
+                if error.reason == Reason::Cancelled
+                    && error.node == Some(self.role)
+                    && let Some(call) = self.ended_by
+                {
+                    error = error.with(Item::new(call, "called on this node"));
+                }
+                (outcome, Some(error))
+            }
+        };
+        if let Some(error) = &error {
+            self.set_error(error);
+        }
+        self.status.result = outcome as i32;
+        let waits =
+            error.is_none() || self.role == Role::Source && self.status.ownership_transfer_ready;
+        if waits {
+            self.status.phase = Phase::AwaitingFinalize as i32;
+        } else if let Some(error) = &error {
+            self.fail_resume(error);
+        }
+        self.push(Kind::TransferEnded, time);
+        if !waits && self.role == Role::Source {
+            self.end(time);
+        }
+        self.complete_cancels();
+    }
+
+    /// Returns the error of an attempt that ends because a client stops the VM.
+    fn ended_by_client(&self) -> MigrationError {
+        let message = "a client ended the VM";
+        MigrationError::new(Reason::Cancelled, Some(self.role), message)
+    }
+
+    fn worker_ended(&mut self, item: Option<Item>) {
+        let time = SystemTime::now().into();
+        self.vm_is_gone = true;
+        // If the worker was about to run the VM, nobody knows whether it did.
+        self.status.vm_has_run |= self.resuming;
+        // A worker that failed did so before this process could stop it.
+        if self.stopping && item.is_none() {
+            if !self.transfer_ended() {
+                let error = self.ended_by_client();
+                self.transfer_ended_with(TransferResult::Ended(error), time);
+            }
+        } else if !self.ends_by_design() {
+            let item = item.unwrap_or_else(|| Item::new("VM worker", "it ended without an error"));
+            let error = MigrationError::new(
+                Reason::WorkerTerminated,
+                Some(self.role),
+                "the VM worker terminated",
+            )
+            .with(item);
+            if self.transfer_ended() {
+                self.set_error(&error);
+                self.fail_resume(&error);
+            } else {
+                self.transfer_ended_with(TransferResult::Ended(error), time);
+            }
+        }
+        if !self.is_ended() {
+            self.end(time);
+        }
+    }
+
+    /// Whether the worker ends because of an error that was already reported. A
+    /// destination does this if it does not get the VM, or cannot run it.
+    fn ends_by_design(&self) -> bool {
+        let failed = self.transfer_ended() && self.status.result() != Outcome::Succeeded;
+        self.role == Role::Destination && (failed || self.resume_failed)
+    }
+
+    /// Wakes all calls that wait for events, because the server ends.
+    pub fn close(&mut self) {
+        self.waiters.clear();
+    }
+
+    fn events_after(&self, sequence: u64) -> Vec<vmservice::MigrationEvent> {
+        // The sequence numbers start at 1 and have no gaps.
+        let skip = usize::try_from(sequence).unwrap_or(usize::MAX);
+        self.events.iter().skip(skip).cloned().collect()
+    }
+}
+
+/// Waits for events after a sequence number.
+pub(super) fn wait_events(
+    attempt: Arc<Mutex<Attempt>>,
+    request: &vmservice::WaitMigrationEventsRequest,
+    ctx: mesh::CancelContext,
+) -> anyhow::Result<
+    impl Future<Output = anyhow::Result<vmservice::WaitMigrationEventsResponse>> + use<>,
+> {
+    let after = request.after_sequence;
+    let wait = Duration::from_millis(request.max_wait_ms.into()).min(MAX_WAIT);
+    let waiter = {
+        let mut attempt = attempt.lock();
+        if attempt.events_after(after).is_empty() && !attempt.is_ended() && !wait.is_zero() {
+            if attempt.waiters.len() >= MAX_WAITERS {
+                let item = Item::new("WaitMigrationEvents", "16 calls wait already");
+                let error = rejected(Reason::TooManyWaiters, "too many calls wait");
+                return Err(attempt.call_error(error.with(item)).into());
+            }
+            let id = attempt.next_waiter;
+            attempt.next_waiter += 1;
+            let (send, recv) = mesh::oneshot();
+            attempt.waiters.insert(id, send);
+            Some((id, recv))
+        } else {
+            None
+        }
+    };
+    let mut ctx = ctx.with_timeout(wait);
+    Ok(async move {
+        let mut id = None;
+        if let Some((waiter, changed)) = waiter {
+            id = Some(waiter);
+            let _ = ctx.until_cancelled(changed).await;
+        }
+        let mut attempt = attempt.lock();
+        // Nothing happened if the call is still registered.
+        if let Some(id) = id {
+            attempt.waiters.remove(&id);
+        }
+        Ok(vmservice::WaitMigrationEventsResponse {
+            events: attempt.events_after(after),
+            status: Some(attempt.status()),
+        })
+    })
+}
+
+fn unix_ms(time: Timestamp) -> u64 {
+    SystemTime::try_from(time)
+        .ok()
+        .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm_controller::VmControllerEvent;
+    use crate::vm_controller::VmControllerRpc;
+    use futures::StreamExt;
+    use openvmm_defs::migration::GuestEvent;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use pal_async::task::Spawn;
+    use pal_async::task::Task;
+    use test_with_tracing::test;
+
+    #[test]
+    fn values_match_the_api() {
+        for value in 0..1000 {
+            let reason = Reason::from(value);
+            let api = vmservice::MigrationErrorReason::from_i32(value as i32).unwrap_or_default();
+            assert_eq!(format!("{reason:?}"), format!("{api:?}"));
+            let event = GuestEvent::from(value);
+            let api = vmservice::MigrationGuestEvent::from_i32(value as i32).unwrap_or_default();
+            assert_eq!(format!("{event:?}"), format!("{api:?}"));
+        }
+    }
+
+    /// A configuration that can migrate.
+    fn supported_config() -> vmservice::VmConfig {
+        vmservice::VmConfig {
+            memory_config: Some(Default::default()),
+            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
+                Default::default(),
+            )),
+            serial_config: Some(vmservice::SerialConfig {
+                ports: [1, 0]
+                    .map(|port| vmservice::serial_config::Config {
+                        port,
+                        ..Default::default()
+                    })
+                    .into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn item_names(error: &MigrationError) -> Vec<&str> {
+        error.items.iter().map(|item| item.name.as_str()).collect()
+    }
+
+    #[test]
+    fn each_unsupported_setting_is_reported() {
+        type Change = fn(&mut vmservice::VmConfig);
+        fn devices(config: &mut vmservice::VmConfig) -> &mut vmservice::DevicesConfig {
+            config.devices_config.get_or_insert_default()
+        }
+        let changes: &[(&str, Change)] = &[
+            ("boot_config", |c| c.boot_config = None),
+            ("memory_config", |c| c.memory_config = None),
+            ("memory_config.backing_file_path", |c| {
+                let memory = c.memory_config.as_mut().unwrap();
+                memory.backing_file_path = Some("file".into());
+            }),
+            ("numa_config", |c| c.numa_config = Some(Default::default())),
+            ("devices_config.scsi_disks", |c| {
+                devices(c).scsi_disks.push(Default::default());
+            }),
+            ("devices_config.vpmem_disks", |c| {
+                devices(c).vpmem_disks.push(Default::default());
+            }),
+            ("devices_config.nic_config", |c| {
+                devices(c).nic_config.push(Default::default());
+            }),
+            ("devices_config.windows_device", |c| {
+                devices(c).windows_device.push(Default::default());
+            }),
+            ("devices_config.virtiofs_config", |c| {
+                devices(c).virtiofs_config.push(Default::default());
+            }),
+            ("devices_config.virtio_consoles", |c| {
+                devices(c).virtio_consoles.push(Default::default());
+            }),
+            ("hvsocket_config", |c| {
+                c.hvsocket_config = Some(Default::default());
+            }),
+            ("pcie", |c| c.pcie = Some(Default::default())),
+            ("iommufds", |c| c.iommufds.push(Default::default())),
+            ("isolation_config", |c| {
+                use vmservice::isolation_config::IsolationType;
+                c.isolation_config = Some(vmservice::IsolationConfig {
+                    isolation_type: Some(IsolationType::Snp(Default::default())),
+                });
+            }),
+            ("nested_virt", |c| c.nested_virt = true),
+            ("vmgs", |c| c.vmgs = Some(Default::default())),
+            ("guest_watchdog", |c| c.guest_watchdog = true),
+        ];
+        if check_supported().is_err() {
+            return;
+        }
+        for (name, change) in changes {
+            let mut config = supported_config();
+            change(&mut config);
+            let error = vm_settings(&config).unwrap_err();
+            assert_eq!(error.reason, Reason::UnsupportedVm, "{name}");
+            assert_eq!(item_names(&error), [*name]);
+        }
+        // All of them are reported together.
+        let mut config = supported_config();
+        for (_, change) in changes.iter().filter(|(name, _)| *name != "memory_config") {
+            change(&mut config);
+        }
+        let error = vm_settings(&config).unwrap_err();
+        assert_eq!(error.items.len(), changes.len() - 1);
+
+        // Needs a hypervisor, which the test computer may not have.
+        match vm_settings(&supported_config()) {
+            Ok(settings) => assert_eq!(settings.serial_ports, [0, 1]),
+            Err(error) => assert_eq!(error.reason, Reason::NotSupported),
+        }
+    }
+
+    #[test]
+    fn status_of_a_call_contains_the_complete_error() {
+        let mut error = MigrationError::new(
+            Reason::GuestInitiated,
+            Some(Role::Source),
+            "the guest crashed",
+        );
+        error.guest_event = Some(GuestEvent::Crash);
+        error.omitted_items = 2;
+        let error = error.with(Item {
+            name: "virtual processor 1".into(),
+            error: "triple fault".into(),
+            expected: Some("a".into()),
+            actual: Some("b".into()),
+            os_error: Some(5),
+        });
+        let status = CallError {
+            error,
+            phase: Phase::Transfer,
+        }
+        .status();
+        assert_eq!(status.code, Code::Aborted as i32);
+        assert_eq!(
+            status.message,
+            "the guest crashed: virtual processor 1: triple fault; and 2 more"
+        );
+        assert_eq!(
+            decode_details(&status),
+            vmservice::MigrationError {
+                reason: vmservice::MigrationErrorReason::GuestInitiated as i32,
+                node: vmservice::MigrationNode::Source as i32,
+                phase: Phase::Transfer as i32,
+                message: "the guest crashed".into(),
+                items: vec![vmservice::MigrationErrorItem {
+                    name: "virtual processor 1".into(),
+                    error: "triple fault".into(),
+                    expected: Some("a".into()),
+                    actual: Some("b".into()),
+                    os_error: Some(5),
+                }],
+                omitted_items: 2,
+                guest_event: vmservice::MigrationGuestEvent::Crash as i32,
+            }
+        );
+    }
+
+    fn decode_details(status: &Status) -> vmservice::MigrationError {
+        let [detail] = status.details.as_slice() else {
+            panic!("unexpected details: {status:?}");
+        };
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/vmservice.MigrationError"
+        );
+        prost::Message::decode(detail.value.as_slice()).unwrap()
+    }
+
+    use MigrationEventKind as Event;
+
+    fn update(kind: Event) -> MigrationUpdate {
+        MigrationUpdate::Event(MigrationEvent::now(kind))
+    }
+
+    fn ended(reason: Reason, node: Option<Role>) -> MigrationUpdate {
+        let error = MigrationError::new(reason, node, "failed");
+        update(Event::TransferEnded(TransferResult::Ended(error)))
+    }
+
+    fn succeeded() -> MigrationUpdate {
+        update(Event::TransferEnded(TransferResult::Succeeded))
+    }
+
+    fn attempt(role: Role, updates: impl IntoIterator<Item = MigrationUpdate>) -> Attempt {
+        let mut attempt = Attempt::new("m".into(), role);
+        for update in updates {
+            attempt.apply(update);
+        }
+        attempt
+    }
+
+    /// A source that waits for the client.
+    fn source_waits(result: MigrationUpdate) -> Attempt {
+        attempt(
+            Role::Source,
+            [
+                update(Event::SetupDone),
+                update(Event::BlackoutStarted),
+                update(Event::OwnershipTransferReady),
+                result,
+            ],
+        )
+    }
+
+    fn kinds(attempt: &Attempt) -> Vec<Kind> {
+        attempt.events.iter().map(|event| event.kind()).collect()
+    }
+
+    fn reason(attempt: &Attempt) -> Option<vmservice::MigrationErrorReason> {
+        attempt.status.error.as_ref().map(|error| error.reason())
+    }
+
+    /// The error of a completed call.
+    fn call_error(reply: mesh::OneshotReceiver<anyhow::Result<()>>) -> MigrationError {
+        let result = futures::executor::block_on(reply).unwrap();
+        let error = result.unwrap_err();
+        error.downcast_ref::<CallError>().unwrap().error.clone()
+    }
+
+    #[test]
+    fn status_follows_the_events() {
+        const BOTH: &[Action] = &[Action::Resume, Action::Stop];
+        const RESUME: &[Action] = &[Action::Resume];
+        type Steps = Vec<(MigrationUpdate, Phase, &'static [Action], Option<VmChange>)>;
+        let running = VmChange::Continues { running: true };
+        let source: Steps = vec![
+            (update(Event::SetupDone), Phase::Transfer, &[], None),
+            (
+                update(Event::BlackoutStarted),
+                Phase::Blackout,
+                &[],
+                Some(VmChange::Stopped),
+            ),
+            (
+                update(Event::MemoryTransferStarted),
+                Phase::Blackout,
+                &[],
+                None,
+            ),
+            (update(Event::Progress), Phase::Blackout, &[], None),
+            (
+                update(Event::FirstMemoryPassDone),
+                Phase::Blackout,
+                &[],
+                None,
+            ),
+            (
+                update(Event::OwnershipTransferReady),
+                Phase::Blackout,
+                &[],
+                None,
+            ),
+            (succeeded(), Phase::AwaitingFinalize, BOTH, None),
+            (MigrationUpdate::Resuming, Phase::Finalizing, &[], None),
+            (
+                update(Event::BlackoutEnded { running: true }),
+                Phase::Ended,
+                &[],
+                Some(running),
+            ),
+        ];
+        let destination: Steps = vec![
+            (update(Event::SetupDone), Phase::Transfer, RESUME, None),
+            (
+                update(Event::OwnershipTransferReady),
+                Phase::Transfer,
+                RESUME,
+                None,
+            ),
+            (succeeded(), Phase::AwaitingFinalize, BOTH, None),
+            (MigrationUpdate::Resuming, Phase::Finalizing, &[], None),
+            (
+                update(Event::BlackoutEnded { running: true }),
+                Phase::Ended,
+                &[],
+                Some(running),
+            ),
+        ];
+        for (role, steps) in [(Role::Source, source), (Role::Destination, destination)] {
+            let mut attempt = Attempt::new("m".into(), role);
+            assert_eq!(attempt.phase(), Phase::Setup);
+            assert_eq!(
+                attempt.status.allowed_actions().collect::<Vec<_>>(),
+                match role {
+                    Role::Source => &[],
+                    Role::Destination => RESUME,
+                }
+            );
+            for (update, phase, actions, change) in steps {
+                let text = format!("{role:?} {update:?}");
+                assert_eq!(attempt.apply(update), change, "{text}");
+                assert_eq!(attempt.phase(), phase, "{text}");
+                let allowed = attempt.status.allowed_actions().collect::<Vec<_>>();
+                assert_eq!(allowed, actions, "{text}");
+            }
+            assert_eq!(attempt.status.result(), Outcome::Succeeded);
+            assert!(attempt.status.vm_has_run);
+            assert!(attempt.status.ownership_transfer_ready);
+            assert_eq!(reason(&attempt), None);
+            assert_eq!(
+                kinds(&attempt)[kinds(&attempt).len() - 3..],
+                [Kind::TransferEnded, Kind::BlackoutEnded, Kind::Ended]
+            );
+            // Each event contains the status directly after it.
+            for (index, event) in attempt.events.iter().enumerate() {
+                assert_eq!(event.sequence, index as u64 + 1);
+                let status = event.status.as_ref().unwrap();
+                assert_eq!(status.last_sequence, event.sequence);
+            }
+            assert_eq!(attempt.events_after(attempt.status.last_sequence), []);
+            assert_eq!(attempt.events_after(1).len(), attempt.events.len() - 1);
+            assert_eq!(attempt.events_after(u64::MAX), []);
+        }
+    }
+
+    /// Before the source is ready, it continues by itself. Afterwards, it waits.
+    #[test]
+    fn failure_of_the_source_depends_on_its_readiness() {
+        let before = attempt(
+            Role::Source,
+            [
+                update(Event::SetupDone),
+                update(Event::BlackoutStarted),
+                update(Event::BlackoutEnded { running: true }),
+                ended(Reason::ConnectionLost, None),
+            ],
+        );
+        assert_eq!(before.phase(), Phase::Ended);
+        assert_eq!(kinds(&before).last(), Some(&Kind::Ended));
+        assert!(before.check_accepts(Action::Resume).is_err());
+
+        let after = source_waits(ended(Reason::ConnectionLost, None));
+        assert_eq!(after.phase(), Phase::AwaitingFinalize);
+        for attempt in [&before, &after] {
+            assert_eq!(attempt.status.result(), Outcome::Failed);
+            assert_eq!(
+                reason(attempt),
+                Some(vmservice::MigrationErrorReason::ConnectionLost)
+            );
+        }
+        after.check_accepts(Action::Resume).unwrap();
+        after.check_accepts(Action::Stop).unwrap();
+    }
+
+    #[test]
+    fn waiting_resume_fails_with_the_transfer() {
+        for (failure, cancelled) in [
+            (ended(Reason::SaveFailed, Some(Role::Source)), false),
+            (ended(Reason::Cancelled, Some(Role::Destination)), true),
+        ] {
+            let mut attempt = attempt(Role::Destination, [update(Event::SetupDone)]);
+            let (send, resume) = mesh::oneshot();
+            attempt.resume(send);
+            assert_eq!(attempt.status.pending_action(), Action::Resume);
+            // A second one is not accepted.
+            let error = attempt.check_accepts(Action::Resume).unwrap_err().error;
+            assert_eq!(error.reason, Reason::ActionNotAccepted);
+            assert_eq!(
+                error.items[0].error,
+                "RESUME instead of none, because RESUME is pending"
+            );
+            let cancel = cancelled.then(|| {
+                let (send, cancel) = mesh::oneshot();
+                assert!(attempt.cancel(send));
+                cancel
+            });
+
+            attempt.apply(failure);
+            let error = call_error(resume);
+            assert_eq!(attempt.status.pending_action(), Action::Unspecified);
+            assert!(!attempt.status.vm_has_run);
+            if let Some(cancel) = cancel {
+                // Only the node on which a client cancelled knows the call.
+                assert_eq!(error.reason, Reason::Cancelled);
+                assert_eq!(item_names(&error), ["CancelMigration"]);
+                assert_eq!(attempt.status.result(), Outcome::Cancelled);
+                futures::executor::block_on(cancel).unwrap().unwrap();
+            } else {
+                assert_eq!(error.reason, Reason::SaveFailed);
+                assert_eq!(attempt.status.result(), Outcome::Failed);
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_fails_after_success() {
+        let mut attempt = source_waits(succeeded());
+        let (send, cancel) = mesh::oneshot();
+        assert!(!attempt.cancel(send));
+        assert_eq!(call_error(cancel).reason, Reason::TransferCompleted);
+    }
+
+    #[test]
+    fn failed_resume_can_be_repeated() {
+        let mut attempt = source_waits(succeeded());
+        let (send, resume) = mesh::oneshot();
+        attempt.resume(send);
+        attempt.apply(MigrationUpdate::Resuming);
+        let error = MigrationError::new(Reason::ResourceUnavailable, None, "no access");
+        attempt.apply(MigrationUpdate::ResumeFailed(error.clone()));
+        assert_eq!(call_error(resume).reason, error.reason);
+        assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
+        assert!(!attempt.status.vm_has_run);
+        attempt.check_accepts(Action::Resume).unwrap();
+    }
+
+    /// The worker can terminate in each phase.
+    #[test]
+    fn end_of_the_worker_ends_the_attempt() {
+        use vmservice::MigrationErrorReason::WorkerTerminated;
+        let gone = || Some(Item::new("VM worker", "crashed"));
+
+        // During the transfer.
+        let mut transfer = attempt(Role::Source, [update(Event::SetupDone)]);
+        transfer.apply(MigrationUpdate::WorkerEnded(gone()));
+        assert_eq!(transfer.status.result(), Outcome::Failed);
+        assert_eq!(reason(&transfer), Some(WorkerTerminated));
+        assert_eq!(
+            kinds(&transfer),
+            [Kind::SetupDone, Kind::TransferEnded, Kind::Ended]
+        );
+
+        // The worker of a destination ends after each failure. The error of the
+        // transfer stays.
+        let mut failed = attempt(Role::Destination, [ended(Reason::SaveFailed, None)]);
+        failed.apply(MigrationUpdate::WorkerEnded(gone()));
+        assert_eq!(failed.phase(), Phase::Ended);
+        assert_eq!(
+            reason(&failed),
+            Some(vmservice::MigrationErrorReason::SaveFailed)
+        );
+
+        // While it waits for the client.
+        let mut waiting = source_waits(succeeded());
+        waiting.apply(MigrationUpdate::WorkerEnded(gone()));
+        assert_eq!(waiting.status.result(), Outcome::Succeeded);
+        assert_eq!(reason(&waiting), Some(WorkerTerminated));
+
+        // While it starts the VM. Nobody knows whether the VM ran.
+        for (stopped, item, expected) in [
+            (false, gone(), Reason::WorkerTerminated),
+            (true, None, Reason::Cancelled),
+        ] {
+            let mut resuming = attempt(Role::Destination, [succeeded()]);
+            let (send, resume) = mesh::oneshot();
+            resuming.resume(send);
+            resuming.apply(MigrationUpdate::Resuming);
+            if stopped {
+                resuming.stop("TeardownVM");
+            }
+            resuming.apply(MigrationUpdate::WorkerEnded(item));
+            assert_eq!(resuming.phase(), Phase::Ended);
+            assert!(resuming.status.vm_has_run);
+            assert_eq!(call_error(resume).reason, expected);
+        }
+    }
+
+    /// The client stops the VM directly after it could not run.
+    #[test]
+    fn failed_resume_keeps_its_error() {
+        let mut attempt = attempt(Role::Destination, [succeeded()]);
+        let (send, resume) = mesh::oneshot();
+        attempt.resume(send);
+        attempt.apply(MigrationUpdate::Resuming);
+        let error = MigrationError::new(Reason::RestoreFailed, None, "invalid")
+            .with(Item::new("ioapic", "unknown mode"));
+        attempt.apply(MigrationUpdate::ResumeFailed(error));
+        assert_eq!(item_names(&call_error(resume)), ["ioapic"]);
+        attempt.stop("FinalizeMigration");
+        assert!(!attempt.vm_is_gone());
+        let item = Item::new("VM worker", "restore failed");
+        attempt.apply(MigrationUpdate::WorkerEnded(Some(item)));
+        assert!(attempt.vm_is_gone());
+        assert_eq!(attempt.phase(), Phase::Ended);
+        assert!(!attempt.status.vm_has_run);
+        assert_eq!(
+            reason(&attempt),
+            Some(vmservice::MigrationErrorReason::RestoreFailed)
+        );
+    }
+
+    /// The end of the worker is more important than the older error.
+    #[test]
+    fn end_of_a_waiting_source_is_visible() {
+        let mut attempt = source_waits(ended(Reason::ConnectionLost, None));
+        let item = Item::new("VM worker", "crashed");
+        attempt.apply(MigrationUpdate::WorkerEnded(Some(item)));
+        assert_eq!(attempt.status.result(), Outcome::Failed);
+        assert_eq!(
+            reason(&attempt),
+            Some(vmservice::MigrationErrorReason::WorkerTerminated)
+        );
+    }
+
+    #[test]
+    fn hung_worker_completes_all_calls() {
+        let error = || MigrationError::new(Reason::WorkerNotStopped, None, "did not stop");
+        let mut attempt = attempt(Role::Destination, [update(Event::SetupDone)]);
+        let (send, resume) = mesh::oneshot();
+        attempt.resume(send);
+        let (send, cancel) = mesh::oneshot();
+        assert!(attempt.cancel(send));
+        attempt.stop("Quit");
+        attempt.apply(MigrationUpdate::StopFailed(error()));
+        // The worker still exists, so a cancellation must not be a proof.
+        for reply in [resume, cancel] {
+            assert_eq!(call_error(reply).reason, Reason::WorkerNotStopped);
+        }
+        assert_eq!(kinds(&attempt).last(), Some(&Kind::Ended));
+        assert_eq!(attempt.status.result(), Outcome::Failed);
+        let (send, cancel) = mesh::oneshot();
+        assert!(!attempt.cancel(send));
+        assert_eq!(call_error(cancel).reason, Reason::WorkerNotStopped);
+
+        // Also after the end of the attempt.
+        let mut moved = source_waits(succeeded());
+        moved.apply(MigrationUpdate::Resuming);
+        moved.apply(update(Event::BlackoutEnded { running: false }));
+        moved.check_stopped().unwrap();
+        // The VM was paused, and runs later.
+        assert!(!moved.status.vm_has_run);
+        moved.vm_resumed();
+        assert!(moved.status.vm_has_run);
+        moved.apply(MigrationUpdate::StopFailed(error()));
+        moved.check_stopped().unwrap_err();
+    }
+
+    #[async_test]
+    async fn number_of_waiting_calls_is_limited() {
+        let attempt = Arc::new(Mutex::new(Attempt::new("m".into(), Role::Source)));
+        let wait = |after_sequence, max_wait_ms| {
+            let request = vmservice::WaitMigrationEventsRequest {
+                migration_id: "m".into(),
+                after_sequence,
+                max_wait_ms,
+            };
+            wait_events(attempt.clone(), &request, mesh::CancelContext::new())
+        };
+        // Calls that end without an event leave nothing behind.
+        for _ in 0..3 {
+            let calls = (0..MAX_WAITERS).map(|_| wait(0, 1).unwrap());
+            for response in futures::future::join_all(calls).await {
+                assert!(response.unwrap().events.is_empty());
+            }
+            assert!(attempt.lock().waiters.is_empty());
+        }
+
+        let calls = (0..MAX_WAITERS)
+            .map(|_| wait(0, 60_000).unwrap())
+            .collect::<Vec<_>>();
+        let error = wait(0, 60_000).err().unwrap();
+        let error = error.downcast_ref::<CallError>().unwrap();
+        assert_eq!(error.error.reason, Reason::TooManyWaiters);
+        // A call that does not wait is always possible.
+        wait(0, 0).unwrap().await.unwrap();
+        attempt.lock().apply(update(Event::SetupDone));
+        for response in futures::future::join_all(calls).await {
+            let events = response.unwrap().events;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].kind(), Kind::SetupDone);
+        }
+        // An event that exists already is returned immediately.
+        assert_eq!(wait(0, 60_000).unwrap().await.unwrap().events.len(), 1);
+    }
+
+    /// The RPC server, with a controller that the test plays.
+    struct Server {
+        client: mesh_rpc::Client,
+        registry: ResourceRegistry,
+        requests: mesh::Receiver<VmControllerRpc>,
+        updates: mesh::Sender<VmControllerEvent>,
+        task: Task<()>,
+        _worker: mesh::Sender<mesh_worker::WorkerRpc<()>>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Server {
+        fn new(driver: &DefaultDriver, is_destination: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rpc.sock");
+            let listener = unix_socket::UnixListener::bind(&path).unwrap();
+            let (controller, requests) = mesh::channel();
+            let (updates, events) = mesh::channel();
+            let (worker, worker_recv) = mesh::channel();
+            let mut service = crate::ttrpc::tests::service(driver.clone(), None);
+            service.vm_controller = Some(controller);
+            service.vm_controller_events = Some(events);
+            service.is_destination = is_destination;
+            service.migration_settings = Ok(VmSettings {
+                hypervisor: "test".into(),
+                hyperv_enlightenments: true,
+                vmbus: true,
+                serial_ports: Vec::new(),
+            });
+            let registry = service.registry.clone();
+            let task = driver.spawn("service", async move {
+                service.run(listener, worker_recv).await.unwrap();
+            });
+            let dialer = mesh_rpc::client::UnixDialier::new(driver.clone(), path);
+            Self {
+                client: mesh_rpc::Client::new(driver, dialer),
+                registry,
+                requests,
+                updates,
+                task,
+                _worker: worker,
+                _dir: dir,
+            }
+        }
+
+        fn update(&self, update: MigrationUpdate) {
+            self.updates.send(VmControllerEvent::Migration(update));
+        }
+
+        /// A valid request that names the socket "a".
+        fn request(&self, role: Role) -> vmservice::StartMigrationRequest {
+            use vmservice::start_migration_request::Role as Options;
+            vmservice::StartMigrationRequest {
+                migration_id: "m".into(),
+                role: Some(match role {
+                    Role::Source => Options::Source(Default::default()),
+                    Role::Destination => Options::Destination(Default::default()),
+                }),
+                transport: Some(vmservice::MigrationTransport {
+                    backend: Some(vmservice::migration_transport::Backend::Tcp(
+                        vmservice::TcpMigrationConnections {
+                            token: vec![1; 16],
+                            socket_names: vec!["a".into()],
+                            ..Default::default()
+                        },
+                    )),
+                }),
+                timeouts: None,
+            }
+        }
+
+        fn start(&self, request: vmservice::StartMigrationRequest) -> mesh_rpc::client::Call<()> {
+            self.client
+                .call()
+                .start(vmservice::Vm::StartMigration, request)
+        }
+
+        /// Starts an attempt. Returns the other ends of its connections.
+        async fn start_valid(&mut self, role: Role) -> std::net::TcpStream {
+            let (socket, peer) = connection();
+            self.registry.register("a".into(), socket.into()).unwrap();
+            let call = self.start(self.request(role));
+            let Some(VmControllerRpc::StartMigration(rpc)) = self.requests.next().await else {
+                panic!("unexpected request");
+            };
+            let (request, rpc) = rpc.split();
+            assert_eq!(request.migration_id, "m");
+            assert_eq!(request.role, role);
+            rpc.complete(Ok(()));
+            call.await.unwrap();
+            peer
+        }
+
+        fn finalize(&self, action: Action) -> mesh_rpc::client::Call<()> {
+            self.client.call().start(
+                vmservice::Vm::FinalizeMigration,
+                vmservice::FinalizeMigrationRequest {
+                    migration_id: "m".into(),
+                    action: action as i32,
+                },
+            )
+        }
+
+        async fn status(&self) -> vmservice::MigrationStatus {
+            let request = vmservice::GetMigrationStatusRequest {
+                migration_id: "m".into(),
+            };
+            let call = self.client.call();
+            let status = call.start(vmservice::Vm::GetMigrationStatus, request);
+            status.await.unwrap()
+        }
+
+        async fn vm_state(&self) -> vmservice::VmState {
+            let request = vmservice::PropertiesVmRequest::default();
+            let call = self.client.call();
+            let properties = call.start(vmservice::Vm::PropertiesVm, request);
+            properties.await.unwrap().state()
+        }
+
+        /// Waits for the request to stop the VM.
+        async fn expect_quit(&mut self) {
+            loop {
+                match self.requests.next().await {
+                    Some(VmControllerRpc::Quit) => break,
+                    Some(_) => {}
+                    None => panic!("the controller must not end"),
+                }
+            }
+        }
+    }
+
+    fn connection() -> (Passed, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (Passed(listener.accept().unwrap().0.into()), peer)
+    }
+
+    /// A socket that a client passes to the server.
+    struct Passed(socket2::Socket);
+
+    impl From<Passed> for PassedResource {
+        fn from(Passed(socket): Passed) -> Self {
+            cfg_select! {
+                unix => socket.into(),
+                // Like the server, which duplicates each handle that it gets.
+                windows => pal::windows::duplicate_raw_handle(
+                    std::os::windows::io::AsRawSocket::as_raw_socket(&socket) as _,
+                )
+                .unwrap(),
+            }
+        }
+    }
+
+    /// Checks the code, the reason, and the items of a failed call.
+    fn check_failed<T: std::fmt::Debug>(
+        result: Result<T, Status>,
+        code: Code,
+        reason: vmservice::MigrationErrorReason,
+        items: &[&str],
+    ) {
+        let status = result.unwrap_err();
+        assert_eq!(status.code, code as i32, "{status:?}");
+        let error = decode_details(&status);
+        assert_eq!(error.reason(), reason, "{error:?}");
+        let names = error.items.iter().map(|item| item.name.as_str());
+        assert!(names.eq(items.iter().copied()), "{error:?}");
+        assert!(status.message.starts_with(&error.message), "{status:?}");
+    }
+
+    #[async_test]
+    async fn quit_completes_all_waiting_calls(driver: DefaultDriver) {
+        let mut server = Server::new(&driver, true);
+        let _peer = server.start_valid(Role::Destination).await;
+        let resume = server.finalize(Action::Resume);
+        let request = server.requests.next().await;
+        assert!(matches!(request, Some(VmControllerRpc::ResumeMigratedVm)));
+        let events = server.client.call().start(
+            vmservice::Vm::WaitMigrationEvents,
+            vmservice::WaitMigrationEventsRequest {
+                migration_id: "m".into(),
+                after_sequence: 0,
+                max_wait_ms: 60_000,
+            },
+        );
+        let quit = server.client.call().start(vmservice::Vm::Quit, ());
+        server.expect_quit().await;
+        server.update(MigrationUpdate::WorkerEnded(None));
+        drop(server.updates);
+
+        check_failed(
+            resume.await,
+            Code::Cancelled,
+            vmservice::MigrationErrorReason::Cancelled,
+            &["Quit"],
+        );
+        let events = events.await.unwrap().events;
+        assert_eq!(events[0].kind(), Kind::TransferEnded);
+        quit.await.unwrap();
+        server.task.await;
+    }
+
+    #[async_test]
+    async fn stop_completes_all_waiting_calls(driver: DefaultDriver) {
+        let mut server = Server::new(&driver, false);
+        let _peer = server.start_valid(Role::Source).await;
+        for event in [Event::BlackoutStarted, Event::OwnershipTransferReady] {
+            server.update(update(event));
+        }
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        assert_eq!(server.vm_state().await, vmservice::VmState::Paused);
+
+        let wait_vm = server.client.call().start(vmservice::Vm::WaitVm, ());
+        let stop = server.finalize(Action::Stop);
+        server.expect_quit().await;
+        // The service is responsive while the VM stops.
+        let status = server.status().await;
+        assert_eq!(status.phase(), Phase::Finalizing);
+        assert_eq!(status.pending_action(), Action::Stop);
+        let create = server.client.call().start(
+            vmservice::Vm::CreateVm,
+            vmservice::CreateVmRequest {
+                config: Some(supported_config()),
+                ..Default::default()
+            },
+        );
+        check_failed(
+            create.await,
+            Code::FailedPrecondition,
+            vmservice::MigrationErrorReason::StopPending,
+            &[],
+        );
+        server.update(MigrationUpdate::WorkerEnded(None));
+        // The controller ends.
+        server.updates = mesh::channel().0;
+
+        stop.await.unwrap();
+        assert!(wait_vm.await.unwrap_err().message.contains("VM torn down"));
+        assert_eq!(server.vm_state().await, vmservice::VmState::Uninitialized);
+        // The status stays available, and the action has no effect any more.
+        assert_eq!(server.status().await.phase(), Phase::Ended);
+        server.finalize(Action::Stop).await.unwrap();
+    }
+
+    #[async_test]
+    async fn teardown_joins_a_pending_stop(driver: DefaultDriver) {
+        let mut service = crate::ttrpc::tests::service(driver, None);
+        let (controller, mut requests) = mesh::channel();
+        let (updates, events) = mesh::channel();
+        service.vm_controller = Some(controller);
+        service.vm_controller_events = Some(events);
+        service.attempt = Some(Arc::new(Mutex::new(source_waits(succeeded()))));
+        let ctx = mesh::CancelContext::new;
+
+        let request = vmservice::FinalizeMigrationRequest {
+            migration_id: "m".into(),
+            action: Action::Stop as i32,
+        };
+        let (send, stop) = mesh::oneshot();
+        let stop_request = vmservice::Vm::FinalizeMigration(request, send);
+        service.handle(ctx(), stop_request).await;
+        assert!(matches!(requests.try_recv(), Ok(VmControllerRpc::Quit)));
+
+        let ended = MigrationUpdate::WorkerEnded(None);
+        updates.send(VmControllerEvent::Migration(ended));
+        drop(updates);
+        let (send, teardown) = mesh::oneshot();
+        service
+            .handle(ctx(), vmservice::Vm::TeardownVm((), send))
+            .await;
+        teardown.await.unwrap().unwrap();
+        stop.await.unwrap().unwrap();
+        // There is no VM any more.
+        let (send, teardown) = mesh::oneshot();
+        service
+            .handle(ctx(), vmservice::Vm::TeardownVm((), send))
+            .await;
+        teardown.await.unwrap().unwrap_err();
+    }
+
+    /// The VM took part in a migration earlier, and its worker hangs now.
+    #[async_test]
+    async fn teardown_reports_a_hung_worker(driver: DefaultDriver) {
+        let mut server = Server::new(&driver, true);
+        let _peer = server.start_valid(Role::Destination).await;
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        let resume = server.finalize(Action::Resume);
+        while !matches!(
+            server.requests.next().await,
+            Some(VmControllerRpc::ResumeMigratedVm)
+        ) {}
+        server.update(MigrationUpdate::Resuming);
+        server.update(update(Event::BlackoutEnded { running: true }));
+        resume.await.unwrap();
+
+        let teardown = server.client.call().start(vmservice::Vm::TeardownVm, ());
+        server.expect_quit().await;
+        let error = MigrationError::new(Reason::WorkerNotStopped, None, "did not stop")
+            .with(Item::new("stop", "not complete after 120s"));
+        server.update(MigrationUpdate::StopFailed(error));
+        server.updates = mesh::channel().0;
+        let reason = vmservice::MigrationErrorReason::WorkerNotStopped;
+        check_failed(teardown.await, Code::Internal, reason, &["stop"]);
+        let request = vmservice::CreateVmRequest {
+            config: Some(supported_config()),
+            ..Default::default()
+        };
+        let create = server.client.call().start(vmservice::Vm::CreateVm, request);
+        check_failed(create.await, Code::Internal, reason, &["stop"]);
+    }
+
+    #[async_test]
+    async fn stop_reports_a_hung_worker(driver: DefaultDriver) {
+        let mut server = Server::new(&driver, false);
+        let _peer = server.start_valid(Role::Source).await;
+        server.update(update(Event::OwnershipTransferReady));
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        let stop = server.finalize(Action::Stop);
+        server.expect_quit().await;
+        let error = MigrationError::new(Reason::WorkerNotStopped, None, "did not stop")
+            .with(Item::new("stop", "not complete after 120s"));
+        server.update(MigrationUpdate::StopFailed(error));
+        let create = || {
+            server.client.call().start(
+                vmservice::Vm::CreateVm,
+                vmservice::CreateVmRequest {
+                    config: Some(supported_config()),
+                    ..Default::default()
+                },
+            )
+        };
+        let reason = vmservice::MigrationErrorReason::WorkerNotStopped;
+        check_failed(stop.await, Code::Internal, reason, &["stop"]);
+        // This process does not accept another VM, and says why.
+        check_failed(create().await, Code::Internal, reason, &["stop"]);
+        check_failed(
+            server.finalize(Action::Stop).await,
+            Code::Internal,
+            reason,
+            &["stop"],
+        );
+        let status = server.status().await;
+        assert_eq!(status.phase(), Phase::Ended);
+        assert_eq!(status.error.unwrap().reason(), reason);
+    }
+
+    /// The guest can shut down until the VM stops. This ends the attempt.
+    #[async_test]
+    async fn shutdown_is_rejected_only_while_the_vm_waits(driver: DefaultDriver) {
+        use vmservice::MigrationErrorReason as Api;
+        let shutdown = |server: &Server| {
+            let request = vmservice::ShutdownVmRequest::default();
+            let call = server.client.call();
+            call.start(vmservice::Vm::ShutdownVm, request)
+        };
+        let code = Code::FailedPrecondition;
+        let mut server = Server::new(&driver, false);
+        let _peer = server.start_valid(Role::Source).await;
+        // Fails for another reason, because this VM has no device for it.
+        let status = shutdown(&server).await.unwrap_err();
+        assert!(status.details.is_empty(), "{status:?}");
+        server.update(update(Event::OwnershipTransferReady));
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        let items = &["migration_id"];
+        check_failed(shutdown(&server).await, code, Api::MigrationActive, items);
+
+        let server = Server::new(&driver, true);
+        check_failed(shutdown(&server).await, code, Api::WaitingForMigration, &[]);
+    }
+
+    #[async_test]
+    async fn calls_that_interfere_are_rejected(driver: DefaultDriver) {
+        use vmservice::MigrationErrorReason as Api;
+        let mut server = Server::new(&driver, true);
+        let pause = |server: &Server| server.client.call().start(vmservice::Vm::PauseVm, ());
+        let modify = |server: &Server| {
+            let request = vmservice::ModifyResourceRequest::default();
+            let call = server.client.call();
+            call.start(vmservice::Vm::ModifyResource, request)
+        };
+        let code = Code::FailedPrecondition;
+        check_failed(pause(&server).await, code, Api::WaitingForMigration, &[]);
+        check_failed(modify(&server).await, code, Api::WaitingForMigration, &[]);
+        let _peer = server.start_valid(Role::Destination).await;
+        let active = &["migration_id"];
+        check_failed(pause(&server).await, code, Api::MigrationActive, active);
+        check_failed(modify(&server).await, code, Api::MigrationActive, active);
+
+        // The VM is a normal VM after the migration.
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        let resume = server.finalize(Action::Resume);
+        let request = server.requests.next().await;
+        assert!(matches!(request, Some(VmControllerRpc::ResumeMigratedVm)));
+        server.update(MigrationUpdate::Resuming);
+        server.update(update(Event::BlackoutEnded { running: true }));
+        resume.await.unwrap();
+        assert_eq!(server.vm_state().await, vmservice::VmState::Running);
+        let _ = modify(&server).await;
+        // Its devices may have changed.
+        let mut again = server.request(Role::Source);
+        again.migration_id = "n".into();
+        check_failed(
+            server.start(again).await,
+            code,
+            Api::DevicesChanged,
+            &["ModifyResource"],
+        );
+    }
+
+    #[async_test]
+    async fn invalid_requests_change_nothing(driver: DefaultDriver) {
+        use vmservice::MigrationErrorReason as Api;
+        type Change = fn(&mut vmservice::StartMigrationRequest);
+        fn tcp(
+            request: &mut vmservice::StartMigrationRequest,
+        ) -> &mut vmservice::TcpMigrationConnections {
+            match request.transport.as_mut().unwrap().backend.as_mut() {
+                Some(vmservice::migration_transport::Backend::Tcp(tcp)) => tcp,
+                None => unreachable!(),
+            }
+        }
+        let mut server = Server::new(&driver, false);
+        let (socket, _peer) = connection();
+        server.registry.register("a".into(), socket.into()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = Passed(listener.into());
+        server
+            .registry
+            .register("listener".into(), listener.into())
+            .unwrap();
+        let cases: &[(Change, Api, &[&str])] = &[
+            (|r| r.role = None, Api::MissingField, &["role"]),
+            (
+                |r| r.transport = None,
+                Api::MissingField,
+                &["transport.backend"],
+            ),
+            (
+                |r| r.migration_id = "x".repeat(MAX_ID_LEN + 1),
+                Api::InvalidValue,
+                &["migration_id"],
+            ),
+            (
+                |r| {
+                    r.migration_id = String::new();
+                    r.timeouts = Some(vmservice::MigrationTimeouts {
+                        setup_ms: Some(0),
+                        peer_ms: Some(0),
+                        step_ms: Some(0),
+                    });
+                    tcp(r).token = vec![1; 15];
+                    tcp(r).socket_names = Vec::new();
+                },
+                Api::InvalidValue,
+                &[
+                    "migration_id",
+                    "timeouts.setup_ms",
+                    "timeouts.peer_ms",
+                    "timeouts.step_ms",
+                    "transport.tcp.token",
+                    "transport.tcp.socket_names",
+                ],
+            ),
+            (
+                |r| tcp(r).socket_names = vec!["a".into(), "b".into(), "listener".into()],
+                Api::SocketNotUsable,
+                &["b", "listener"],
+            ),
+        ];
+        for (change, reason, items) in cases {
+            let mut request = server.request(Role::Source);
+            change(&mut request);
+            let result = server.start(request).await;
+            check_failed(result, Code::InvalidArgument, *reason, items);
+        }
+        check_failed(
+            server.start(server.request(Role::Destination)).await,
+            Code::FailedPrecondition,
+            Api::RoleMismatch,
+            &["role"],
+        );
+        assert!(server.requests.try_recv().is_err());
+
+        // The socket is still registered.
+        let call = server.start(server.request(Role::Source));
+        let Some(VmControllerRpc::StartMigration(rpc)) = server.requests.next().await else {
+            panic!("unexpected request");
+        };
+        rpc.complete(Ok(()));
+        call.await.unwrap();
+        check_failed(
+            server.start(server.request(Role::Source)).await,
+            Code::AlreadyExists,
+            Api::MigrationIdInUse,
+            &["migration_id"],
+        );
+        let mut other = server.request(Role::Source);
+        other.migration_id = "n".into();
+        check_failed(
+            server.start(other).await,
+            Code::FailedPrecondition,
+            Api::MigrationActive,
+            &["migration_id"],
+        );
+        check_failed(
+            server.finalize(Action::Unspecified).await,
+            Code::InvalidArgument,
+            Api::MissingField,
+            &["action"],
+        );
+        check_failed(
+            server.finalize(Action::Stop).await,
+            Code::FailedPrecondition,
+            Api::ActionNotAccepted,
+            &["action"],
+        );
+        let unknown = vmservice::CancelMigrationRequest {
+            migration_id: "x".into(),
+        };
+        let call = server.client.call();
+        check_failed(
+            call.start(vmservice::Vm::CancelMigration, unknown).await,
+            Code::NotFound,
+            Api::MigrationIdUnknown,
+            &["migration_id"],
+        );
+    }
+}

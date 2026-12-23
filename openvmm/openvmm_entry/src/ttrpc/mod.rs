@@ -15,6 +15,7 @@
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+mod migration;
 mod resource_passing;
 
 cfg_select! {
@@ -45,6 +46,7 @@ use crate::vm_controller::InspectTarget;
 use crate::vm_controller::VmController;
 use crate::vm_controller::VmControllerEvent;
 use crate::vm_controller::VmControllerRpc;
+use crate::vm_controller::migration::MigrationUpdate;
 use anyhow::Context;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -105,6 +107,8 @@ use openvmm_defs::config::VmbusConfig;
 use openvmm_defs::config::VpAssignment;
 use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
+use openvmm_defs::migration::MigrationErrorItem;
+use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
@@ -429,6 +433,10 @@ impl Worker for TtrpcWorker {
                 rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
+                migration_settings: Err(migration::no_vm()),
+                is_destination: false,
+                attempt: None,
+                stop_response: None,
                 worker_mode: self.worker_mode,
                 trace_dir: self.trace_dir,
             };
@@ -554,7 +562,8 @@ impl VmService {
                         return Ok(code);
                     }
                 }
-                Action::ControllerEvent(None) => {} // handled above
+                // The controller ended, and the VM with it.
+                Action::ControllerEvent(None) => self.finish_stop("VM torn down").await,
                 Action::WaitVmCancelled(reason) => {
                     tracing::debug!("WaitVm client cancelled");
                     if let Some((_, response)) = self.wait_vm_response.take() {
@@ -565,26 +574,23 @@ impl VmService {
             }
         };
 
-        // If the controller is still alive (non-Quit exit), shut it down.
-        if !quit {
-            if let Some(controller) = self.vm_controller.take() {
-                controller.send(VmControllerRpc::Quit);
-            }
-        }
-        if let Some(task) = self.controller_task.take() {
-            task.await;
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().close();
         }
 
-        // Complete any pending WaitVm with an error.
-        if let Some((_, response)) = self.wait_vm_response.take() {
-            response.send(Err(grpc_error(anyhow!("server shutting down"))));
+        // If the controller is still alive (non-Quit exit), shut it down.
+        let vm = self.vm.as_ref().map(Arc::downgrade);
+        if !quit {
+            self.begin_stop("stop of the RPC server");
         }
+        self.finish_stop("server shutting down").await;
 
         // Drain any remaining RPCs.
         while self.rpc_tasks.next().await.is_some() {}
-        if let Some(vm) = self.vm.take() {
-            let _ = Arc::try_unwrap(vm).ok().expect("no more VM references");
-        }
+        assert!(
+            vm.is_none_or(|vm| vm.strong_count() == 0),
+            "no more VM references"
+        );
         drop(cancel_send);
         server_task.await?;
         Ok(0)
@@ -986,9 +992,35 @@ struct VmService {
     /// handle-passing protocol, resolvable by name (e.g. for tap NIC backends
     /// or virtio-fs user tokens).
     registry: ResourceRegistry,
+    /// Whether the VM can migrate, and its settings that must be equal on both
+    /// nodes.
+    migration_settings:
+        Result<openvmm_defs::migration::VmSettings, openvmm_defs::migration::MigrationError>,
+    /// The VM waits for a migration, and must not start in another way.
+    is_destination: bool,
+    /// The latest migration attempt.
+    attempt: Option<Arc<parking_lot::Mutex<migration::Attempt>>>,
+    /// Completed when the VM that FinalizeMigration stops is gone.
+    stop_response: Option<mesh::OneshotSender<anyhow::Result<()>>>,
+}
+
+/// How CreateVM and RestoreVM start a VM.
+enum VmStart {
+    Boot,
+    Restore(Box<RestoreParameters>),
+    MigrationDestination,
 }
 
 fn grpc_error(err: anyhow::Error) -> Status {
+    if let Some(error) = err.chain().find_map(|err| err.downcast_ref()) {
+        let status = migration::CallError::status(error);
+        tracing::warn!(
+            code = status.code,
+            error = status.message,
+            "migration call failed"
+        );
+        return status;
+    }
     let root_cause = err.root_cause();
     let code = if let Some(code) = root_cause.downcast_ref::<Code>() {
         *code
@@ -1012,6 +1044,17 @@ fn map_grpc<T>(r: anyhow::Result<T>) -> Result<T, Status> {
     r.map_err(grpc_error)
 }
 
+/// Returns the result of a migration call, or that the client stopped waiting.
+fn migration_response(
+    result: Result<Result<anyhow::Result<()>, mesh::RecvError>, CancelReason>,
+) -> anyhow::Result<()> {
+    match result {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(anyhow!(Code::Unavailable).context("the server ends")),
+        Err(reason) => Err(anyhow!(reason).context("stopped waiting")),
+    }
+}
+
 enum HandleAction {
     None,
     Quit,
@@ -1029,18 +1072,8 @@ impl VmService {
             }
             vmservice::Vm::Quit((), response) => {
                 // Shut down the controller (which stops and joins the worker).
-                // Drop the VM's device RPC channels first; see `teardown_vm`.
-                self.vm.take();
-                if let Some(controller) = self.vm_controller.take() {
-                    controller.send(VmControllerRpc::Quit);
-                }
-                if let Some(task) = self.controller_task.take() {
-                    task.await;
-                }
-                self.vm_controller_events.take();
-                if let Some((_, wait_response)) = self.wait_vm_response.take() {
-                    wait_response.send(Err(grpc_error(anyhow!("VM quit"))));
-                }
+                self.begin_stop("Quit");
+                self.finish_stop("VM quit").await;
                 response.send(Ok(()));
                 return HandleAction::Quit;
             }
@@ -1092,7 +1125,9 @@ impl VmService {
                 response.send(map_grpc(r));
             }
             vmservice::Vm::ShutdownVm(request, response) => {
-                let r = self.shutdown_vm(ctx, request);
+                let r = self
+                    .check_guest_can_react()
+                    .and_then(|()| self.shutdown_vm(ctx, request));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::WaitVm((), response) => {
@@ -1107,15 +1142,23 @@ impl VmService {
                 }
             }
             vmservice::Vm::ModifyResource(request, response) => {
-                let r = self.modify_resource(request);
+                let r = self
+                    .change_devices("ModifyResource")
+                    .and_then(|()| self.modify_resource(request));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::AddPcieDevice(request, response) => {
-                let r = self.add_pcie_device(request);
+                let r = self
+                    .change_devices("AddPcieDevice")
+                    .and_then(|()| self.add_pcie_device(request));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemovePcieDevice(request, response) => {
                 use vmservice::PcieRemovalMode as Mode;
+                if let Err(err) = self.change_devices("RemovePcieDevice") {
+                    response.send(Err(grpc_error(err)));
+                    return HandleAction::None;
+                }
                 let result = match Mode::from_i32(request.mode) {
                     Some(Mode::Unspecified) if request.request_id.is_empty() => {
                         let r = self.remove_pcie_device(request.port_name);
@@ -1144,15 +1187,42 @@ impl VmService {
                 response.send(map_grpc(self.get_pcie_removal_status(request)));
             }
             vmservice::Vm::AddVpciDevice(request, response) => {
-                let r = self.add_vpci_device(request);
+                let r = self
+                    .change_devices("AddVpciDevice")
+                    .and_then(|()| self.add_vpci_device(request));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
-                let r = self.remove_vpci_device(request);
+                let r = self
+                    .change_devices("RemoveVpciDevice")
+                    .and_then(|()| self.remove_vpci_device(request));
                 self.start_rpc(response, r);
             }
             vmservice::Vm::ResizeRam(request, response) => {
-                let r = self.resize_ram(ctx, request);
+                let r = self
+                    .change_devices("ResizeRAM")
+                    .and_then(|()| self.resize_ram(ctx, request));
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::StartMigration(request, response) => {
+                response.send(map_grpc(self.start_migration(request).await));
+            }
+            vmservice::Vm::CancelMigration(request, response) => {
+                let r = self.cancel_migration(ctx, &request.migration_id);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::FinalizeMigration(request, response) => {
+                let r = self.finalize_migration(ctx, &request);
+                self.start_rpc(response, r);
+            }
+            vmservice::Vm::GetMigrationStatus(request, response) => {
+                let r = self.attempt(&request.migration_id);
+                response.send(map_grpc(r.map(|attempt| attempt.lock().status())));
+            }
+            vmservice::Vm::WaitMigrationEvents(request, response) => {
+                let r = self
+                    .attempt(&request.migration_id)
+                    .and_then(|attempt| migration::wait_events(attempt, &request, ctx));
                 self.start_rpc(response, r);
             }
         }
@@ -1219,7 +1289,263 @@ impl VmService {
 
     async fn create_vm(&mut self, request: vmservice::CreateVmRequest) -> anyhow::Result<()> {
         let req_config = request.config.context("missing configuration")?;
-        self.create_vm_inner(req_config, None).await.map(drop)
+        let start = if request.migration_destination.is_some() {
+            VmStart::MigrationDestination
+        } else {
+            VmStart::Boot
+        };
+        self.create_vm_inner(req_config, start).await.map(drop)
+    }
+
+    /// Returns the latest attempt, if it has the ID.
+    fn attempt(&self, id: &str) -> anyhow::Result<Arc<parking_lot::Mutex<migration::Attempt>>> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| attempt.lock().id() == id)
+            .cloned()
+            .ok_or_else(|| {
+                let latest = match &self.attempt {
+                    Some(attempt) => {
+                        format!("the ID of the latest attempt is {}", attempt.lock().id())
+                    }
+                    None => "this process has no attempt".into(),
+                };
+                let item = MigrationErrorItem::new("migration_id", latest);
+                let error = migration::rejected(Reason::MigrationIdUnknown, "unknown migration ID");
+                migration::CallError::from(error.with(item)).into()
+            })
+    }
+
+    /// Fails if an operation would interfere with a migration.
+    fn check_no_migration(&self) -> anyhow::Result<()> {
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().check_ended()?;
+        }
+        if self.is_destination {
+            let error = migration::rejected(
+                Reason::WaitingForMigration,
+                "the VM was created as a migration destination",
+            );
+            return Err(migration::CallError::from(error).into());
+        }
+        Ok(())
+    }
+
+    /// Fails if a migration stopped the VM until the client decides. The guest
+    /// would react only after a later resume.
+    fn check_guest_can_react(&self) -> anyhow::Result<()> {
+        let waits = self.attempt.as_ref().is_some_and(|a| a.lock().waits());
+        if self.is_destination || waits {
+            self.check_no_migration()?;
+        }
+        Ok(())
+    }
+
+    /// Prepares a change of the devices. Such a VM cannot migrate later.
+    fn change_devices(&mut self, call: &str) -> anyhow::Result<()> {
+        self.check_no_migration()?;
+        if self.vm.is_some() && self.migration_settings.is_ok() {
+            let error = migration::rejected(
+                Reason::DevicesChanged,
+                "the VM was changed after its creation",
+            );
+            let item = MigrationErrorItem::new(call, "called after CreateVM");
+            self.migration_settings = Err(error.with(item));
+        }
+        Ok(())
+    }
+
+    async fn start_migration(
+        &mut self,
+        request: vmservice::StartMigrationRequest,
+    ) -> anyhow::Result<()> {
+        let rejected = |reason, message: &str, item: MigrationErrorItem| {
+            let error = migration::rejected(reason, message).with(item);
+            Err(migration::CallError::from(error).into())
+        };
+        if self.attempt(&request.migration_id).is_ok() {
+            return rejected(
+                Reason::MigrationIdInUse,
+                "the migration ID is in use",
+                MigrationErrorItem::new("migration_id", "the latest attempt has this ID"),
+            );
+        }
+        let role = migration::role(&request)?;
+        let controller = self
+            .vm_controller
+            .clone()
+            .ok_or_else(|| migration::CallError::from(migration::no_vm()))?;
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().check_ended()?;
+        }
+        let is_source = role == migration_transport_defs::Role::Source;
+        if is_source == self.is_destination {
+            let (expected, actual) = if is_source {
+                ("destination", "source")
+            } else {
+                ("source", "destination")
+            };
+            let text = format!("{actual} instead of {expected}");
+            return rejected(
+                Reason::RoleMismatch,
+                "the role does not match the VM",
+                MigrationErrorItem::new("role", text).values(expected, actual),
+            );
+        }
+        if is_source
+            && (!matches!(self.lifecycle, VmLifecycle::Running | VmLifecycle::Paused)
+                || self.snapshot_saved)
+        {
+            let expected = "running or paused";
+            let actual = match &self.lifecycle {
+                _ if self.snapshot_saved => "saved".into(),
+                VmLifecycle::Uninitialized => "not created".into(),
+                VmLifecycle::Running => "running".into(),
+                VmLifecycle::Paused => "paused".into(),
+                VmLifecycle::Halted(reason) => format!("halted ({reason})"),
+            };
+            let text = format!("{actual} instead of {expected}");
+            return rejected(
+                Reason::InvalidVmState,
+                "the VM cannot migrate in its current state",
+                MigrationErrorItem::new("VM state", text).values(expected, actual),
+            );
+        }
+        let settings = self
+            .migration_settings
+            .clone()
+            .map_err(migration::CallError::from)?;
+        let request = migration::parse_start(request, settings, &self.registry)?;
+        let attempt = migration::Attempt::new(request.migration_id.clone(), role);
+        controller
+            .call(VmControllerRpc::StartMigration, request)
+            .await
+            .unwrap_or_else(|error| Err(migration::worker_gone(role, &error)))
+            .map_err(migration::CallError::from)?;
+        self.attempt = Some(Arc::new(parking_lot::Mutex::new(attempt)));
+        Ok(())
+    }
+
+    fn cancel_migration(
+        &self,
+        mut ctx: mesh::CancelContext,
+        id: &str,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        let attempt = self.attempt(id)?;
+        let (send, recv) = mesh::oneshot();
+        if attempt.lock().cancel(send) {
+            if let Some(controller) = &self.vm_controller {
+                controller.send(VmControllerRpc::CancelMigration);
+            }
+        }
+        Ok(async move { migration_response(ctx.until_cancelled(recv).await) })
+    }
+
+    fn finalize_migration(
+        &mut self,
+        mut ctx: mesh::CancelContext,
+        request: &vmservice::FinalizeMigrationRequest,
+    ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
+        use vmservice::MigrationFinalizeAction as Action;
+        let attempt = self.attempt(&request.migration_id)?;
+        let action = request.action();
+        let mut attempt = attempt.lock();
+        let (send, recv) = mesh::oneshot();
+        attempt.check_stopped()?;
+        match action {
+            Action::Unspecified => {
+                return Err(migration::missing("action").into());
+            }
+            // The VM is already gone.
+            Action::Stop
+                if attempt.is_ended() && (attempt.vm_is_gone() || self.vm_controller.is_none()) =>
+            {
+                send.send(Ok(()));
+            }
+            Action::Resume => {
+                attempt.check_accepts(action)?;
+                attempt.resume(send);
+                if let Some(controller) = &self.vm_controller {
+                    controller.send(VmControllerRpc::ResumeMigratedVm);
+                }
+            }
+            Action::Stop => {
+                attempt.check_accepts(action)?;
+                drop(attempt);
+                // Do not wait here, because the service must stay responsive.
+                self.begin_stop("FinalizeMigration");
+                self.stop_response = Some(send);
+            }
+        }
+        Ok(async move { migration_response(ctx.until_cancelled(recv).await) })
+    }
+
+    /// Records an update of the attempt.
+    fn update_migration(&mut self, update: MigrationUpdate) {
+        let Some(attempt) = &self.attempt else { return };
+        let mut attempt = attempt.lock();
+        match attempt.apply(update) {
+            Some(migration::VmChange::Stopped) => self.lifecycle = VmLifecycle::Paused,
+            Some(migration::VmChange::Continues { running }) => {
+                self.is_destination = false;
+                self.lifecycle = if running {
+                    VmLifecycle::Running
+                } else {
+                    VmLifecycle::Paused
+                };
+            }
+            None => {}
+        }
+        if let Err(error) = attempt.check_stopped()
+            && let Some(response) = self.stop_response.take()
+        {
+            response.send(Err(error.into()));
+        }
+    }
+
+    /// Tells the controller to stop the VM, on behalf of `call`. Returns whether
+    /// there is a VM to stop.
+    fn begin_stop(&mut self, call: &'static str) -> bool {
+        // Drop the VM's device RPC channels before waiting on the controller.
+        // A live `ScsiControllerRequest` sender keeps the detached storvsp task
+        // running, which in turn stops the VM worker from ever finishing its
+        // stop, so waiting for the controller first would hang forever. The
+        // REPL's quit path works around the same bug.
+        self.vm.take();
+        let Some(controller) = self.vm_controller.take() else {
+            return false;
+        };
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().stop(call);
+        }
+        controller.send(VmControllerRpc::Quit);
+        true
+    }
+
+    /// Waits until the controller has ended, and completes all calls that wait
+    /// for the VM. `reason` is the error of a pending WaitVM.
+    async fn finish_stop(&mut self, reason: &'static str) {
+        // The controller reports the end of a migration before it ends.
+        if let Some(mut events) = self.vm_controller_events.take() {
+            while let Some(event) = events.next().await {
+                if let VmControllerEvent::Migration(update) = event {
+                    self.update_migration(update);
+                }
+            }
+        }
+        if let Some(task) = self.controller_task.take() {
+            task.await;
+        }
+        self.lifecycle = VmLifecycle::Uninitialized;
+        self.is_destination = false;
+        self.snapshot_saved = false;
+        self.memory_backing_file = None;
+        if let Some((_, response)) = self.wait_vm_response.take() {
+            response.send(Err(grpc_error(anyhow!(reason))));
+        }
+        if let Some(response) = self.stop_response.take() {
+            response.send(Ok(()));
+        }
     }
 
     async fn restore_vm(
@@ -1282,12 +1608,12 @@ impl VmService {
         let snapshot_id = self
             .create_vm_inner(
                 config,
-                Some(RestoreParameters {
+                VmStart::Restore(Box::new(RestoreParameters {
                     source_dir,
                     snapshot,
                     kind,
                     population,
-                }),
+                })),
             )
             .await?
             .context("restore did not produce a snapshot ID")?;
@@ -1301,11 +1627,28 @@ impl VmService {
     async fn create_vm_inner(
         &mut self,
         mut req_config: vmservice::VmConfig,
-        restore: Option<RestoreParameters>,
+        start: VmStart,
     ) -> anyhow::Result<Option<Guid>> {
         if self.vm.is_some() {
             bail!("VM already created");
         }
+        if self.stop_response.is_some() {
+            let error =
+                migration::rejected(Reason::StopPending, "the previous VM is not stopped yet");
+            return Err(migration::CallError::from(error).into());
+        }
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().check_stopped()?;
+        }
+        let migration_settings = migration::vm_settings(&req_config);
+        let is_destination = matches!(start, VmStart::MigrationDestination);
+        if let (true, Err(error)) = (is_destination, &migration_settings) {
+            return Err(migration::CallError::from(error.clone()).into());
+        }
+        let restore = match start {
+            VmStart::Restore(restore) => Some(*restore),
+            VmStart::Boot | VmStart::MigrationDestination => None,
+        };
 
         validate_platform_config(&req_config)?;
 
@@ -1767,8 +2110,8 @@ impl VmService {
         let (notify_send, notify_recv) = mesh::channel();
 
         let mesh = VmmMesh::new(&self.driver, self.worker_mode, self.trace_dir.clone())?;
-        let vm_host = mesh
-            .make_worker_host(SandboxRole::Vm, None)
+        let (vm_host, vm_process) = mesh
+            .make_worker_process(SandboxRole::Vm, None)
             .await
             .context("spawning vm process failed")?;
 
@@ -1805,7 +2148,11 @@ impl VmService {
                 VmWorkerParameters {
                     hypervisor: openvmm_helpers::hypervisor::choose_hypervisor()?,
                     cfg: config,
-                    start: worker_restore.map_or(VmStartMode::Boot, VmStartMode::Restore),
+                    start: match worker_restore {
+                        Some(restore) => VmStartMode::Restore(restore),
+                        None if is_destination => VmStartMode::MigrationDestination,
+                        None => VmStartMode::Boot,
+                    },
                     guest_ram,
                     rpc: recv,
                     notify: notify_send,
@@ -1838,6 +2185,9 @@ impl VmService {
             log_file: None,
             crash_dump_path: req_config.crash_dump_path.map(Into::into),
             guest_power_actions,
+            vm_process,
+            migration: None,
+            stop_limits: None,
         };
 
         // Spawn the controller task.
@@ -1859,30 +2209,23 @@ impl VmService {
             iommufds: Arc::new(iommufds),
         }));
         self.snapshot_saved = false;
+        self.migration_settings = migration_settings;
+        self.is_destination = is_destination;
+        self.attempt = None;
         self.memory_backing_file = active_memory_backing_file;
         self.lifecycle = VmLifecycle::Paused;
         Ok(snapshot_id)
     }
 
     async fn teardown_vm(&mut self) -> anyhow::Result<()> {
-        let controller = self.vm_controller.take().context("vm not created")?;
-        // Drop the VM's device RPC channels before waiting on the controller.
-        // A live `ScsiControllerRequest` sender keeps the detached storvsp task
-        // running, which in turn stops the VM worker from ever finishing its
-        // stop, so waiting for the controller first would hang forever. The
-        // REPL's quit path works around the same bug.
-        self.vm.take();
-        controller.send(VmControllerRpc::Quit);
-        drop(controller);
-        if let Some(task) = self.controller_task.take() {
-            task.await;
+        // A FinalizeMigration that stops the VM can be pending. Both calls
+        // complete then.
+        if !self.begin_stop("TeardownVM") && self.stop_response.is_none() {
+            bail!("vm not created");
         }
-        self.vm_controller_events.take();
-        self.lifecycle = VmLifecycle::Uninitialized;
-        self.snapshot_saved = false;
-        self.memory_backing_file = None;
-        if let Some((_, response)) = self.wait_vm_response.take() {
-            response.send(Err(grpc_error(anyhow!("VM torn down"))));
+        self.finish_stop("VM torn down").await;
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().check_stopped()?;
         }
         Ok(())
     }
@@ -1937,6 +2280,7 @@ impl VmService {
             state: vmservice::VmState::from(&self.lifecycle) as i32,
             halt_reason,
             memory: vec![],
+            migration: self.attempt.as_ref().map(|attempt| attempt.lock().status()),
         }
     }
 
@@ -1967,6 +2311,7 @@ impl VmService {
                 },
             ],
             supported_guest_os: vec![SupportedGuestOs::Linux as i32],
+            migration: migration::capabilities(),
         }
     }
 
@@ -2081,6 +2426,7 @@ impl VmService {
     }
 
     async fn pause_vm(&mut self) -> anyhow::Result<()> {
+        self.check_no_migration()?;
         let vm = self.vm.clone().context("VM not created yet")?;
         vm.worker_rpc
             .call(VmRpc::Pause, ())
@@ -2094,6 +2440,7 @@ impl VmService {
     }
 
     async fn resume_vm(&mut self) -> anyhow::Result<()> {
+        self.check_no_migration()?;
         if self.snapshot_saved {
             bail!("cannot resume a VM after SaveVM");
         }
@@ -2103,6 +2450,9 @@ impl VmService {
             .await
             .map(drop)
             .context("resume failed")?;
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().vm_resumed();
+        }
         if !matches!(self.lifecycle, VmLifecycle::Halted(_)) {
             self.lifecycle = VmLifecycle::Running;
         }
@@ -2118,6 +2468,7 @@ impl VmService {
                 anyhow!(Code::InvalidArgument).context("missing snapshot destination directory")
             );
         }
+        self.check_no_migration()?;
         if !matches!(self.lifecycle, VmLifecycle::Running | VmLifecycle::Paused) {
             return Err(
                 anyhow!(Code::FailedPrecondition).context("SaveVM requires a running or paused VM")
@@ -2197,12 +2548,14 @@ impl VmService {
                     };
                     response.send(Err(status));
                 }
-                // Clear VM state since the worker is gone. The controller
-                // task will be awaited during final cleanup.
+                // Clear VM state since the worker is gone. The rest follows when
+                // the controller ends.
                 self.vm.take();
                 self.vm_controller.take();
                 self.lifecycle = VmLifecycle::Uninitialized;
+                self.is_destination = false;
             }
+            VmControllerEvent::Migration(update) => self.update_migration(update),
             VmControllerEvent::VncWorkerStopped { error } => {
                 if let Some(err) = &error {
                     tracing::error!(error = %err, "VNC worker stopped unexpectedly");
@@ -4656,7 +5009,7 @@ mod tests {
         });
     }
 
-    fn service(
+    pub(super) fn service(
         driver: DefaultDriver,
         shutdown_rpc: Option<mesh::Sender<ShutdownRpc>>,
     ) -> VmService {
@@ -4682,6 +5035,10 @@ mod tests {
             rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
+            migration_settings: Err(migration::no_vm()),
+            is_destination: false,
+            attempt: None,
+            stop_response: None,
             worker_mode: WorkerMode::SingleProcess,
             trace_dir: None,
         }
@@ -6177,6 +6534,10 @@ mod tests {
                         .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
+                    migration_settings: Err(migration::no_vm()),
+                    is_destination: false,
+                    attempt: None,
+                    stop_response: None,
                     worker_mode: WorkerMode::SingleProcess,
                     trace_dir: None,
                 };

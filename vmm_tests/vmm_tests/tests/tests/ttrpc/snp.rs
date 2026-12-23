@@ -148,6 +148,7 @@ async fn virtio_blk_file<A>(
                     ..Default::default()
                 }),
                 log_id: String::new(),
+                migration_destination: None,
             },
         )
         .await

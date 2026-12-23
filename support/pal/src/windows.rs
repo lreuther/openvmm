@@ -15,6 +15,7 @@ pub mod job;
 pub mod pipe;
 pub mod process;
 pub mod security;
+pub mod socket;
 pub mod tp;
 
 use self::security::SecurityDescriptor;
