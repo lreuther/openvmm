@@ -29,6 +29,7 @@ members = [
   "petri/burette",
   "vmm_tests/vmm_perf",
   # live migration tooling
+  "openvmm/migration/migration_orchestration",
   "openvmm/migration/migration_transport_harness",
   # hyper-v tooling
   "hyperv/tools/hypestv",

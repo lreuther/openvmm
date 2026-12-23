@@ -5068,6 +5068,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "migration_orchestration"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "guestmem",
+ "memory_range",
+ "mesh",
+ "migration_transport",
+ "migration_transport_defs",
+ "migration_transport_loopback",
+ "openvmm_defs",
+ "pal_async",
+ "test_with_tracing",
+ "tracing",
+]
+
+[[package]]
 name = "migration_transport"
 version = "0.0.0"
 dependencies = [
@@ -6457,6 +6474,7 @@ dependencies = [
  "memory_range",
  "mesh",
  "mesh_worker",
+ "migration_transport_defs",
  "net_backend_resources",
  "openvmm_pcat_locator",
  "serial_uart_resources",

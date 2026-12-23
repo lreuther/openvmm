@@ -8,5 +8,6 @@
 
 pub mod config;
 pub mod entrypoint;
+pub mod migration;
 pub mod rpc;
 pub mod worker;
