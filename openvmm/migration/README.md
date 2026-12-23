@@ -1,23 +1,29 @@
-# Live migration data transport
+# Live migration
 
-This directory contains the library that moves guest memory and device state
-between the two hosts of a live migration, its TCP implementation, and the tools
-to test it. This file is for developers who change or use the code.
+This directory contains the *orchestration* of a live migration, and the
+*transport* that moves guest memory and device state between the two hosts, with
+its TCP implementation and the tools to test it. This file is for developers who
+change or use the code.
 
-The transport does not perform a migration. It does not decide what to send,
-when to stop the VM, or how to recover from a failure. The *orchestration*, a
-separate component that does not exist yet, is responsible for that. OpenVMM
-links the transport, but nothing uses it.
+The orchestration decides what to send, when to stop the VM, and how to recover
+from a failure. It runs in the VM worker. The transport does not know what it
+transfers.
 
-For the concepts, the behavior of channels and failures, and how to tune a run,
-see [Live Migration Data Transport][guide] in the OpenVMM Guide.
+The OpenVMM Guide contains the concepts:
 
+- [Live Migration][lm-guide] describes the complete feature, and the rules for
+  error reporting.
+- [Live Migration Data Transport][guide] describes the behavior of channels and
+  failures, and how to tune a run.
+
+[lm-guide]: ../../Guide/src/reference/architecture/openvmm/live-migration.md
 [guide]: ../../Guide/src/reference/architecture/openvmm/migration-transport.md
 
 ## Directory layout
 
 | Directory | Content |
 | --- | --- |
+| [`migration_orchestration`](./migration_orchestration/) | Moves a VM over the transport, on the source and on the destination |
 | [`migration_transport`](./migration_transport/) | The core: the API for the orchestration, and the contract for backends |
 | [`migration_transport_protocol`](./migration_transport_protocol/) | The wire format, i.e. the layout and the validation of all frames. No I/O and no state |
 | [`migration_transport_tcp`](./migration_transport_tcp/) | The TCP backend. Its module `establish` creates the connections in a management process |
@@ -35,6 +41,7 @@ The dependencies point from the tools to the core:
 
 ```mermaid
 flowchart TB
+    orchestration["migration_orchestration"]
     harness["migration_transport_harness"]
     providers["migration_transport_providers"]
     conformance["migration_transport_conformance"]
@@ -43,6 +50,7 @@ flowchart TB
     core["migration_transport"]
     defs["migration_transport_defs"]
     protocol["migration_transport_protocol"]
+    orchestration --> core
     harness --> tcp
     harness --> loopback
     providers --> tcp
@@ -79,7 +87,7 @@ cargo nextest run --profile agent \
     -p migration_transport -p migration_transport_protocol \
     -p migration_transport_defs -p migration_transport_tcp \
     -p migration_transport_loopback -p migration_transport_providers \
-    -p migration_transport_harness
+    -p migration_transport_harness -p migration_orchestration
 ```
 
 `cargo xtask fuzz list` shows the fuzz targets. This command runs one of them for

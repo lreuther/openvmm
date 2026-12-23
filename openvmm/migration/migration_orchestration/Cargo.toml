@@ -1,0 +1,29 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "migration_orchestration"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+migration_transport.workspace = true
+migration_transport_defs.workspace = true
+openvmm_defs.workspace = true
+
+guestmem.workspace = true
+memory_range = { workspace = true, features = ["mesh"] }
+
+mesh.workspace = true
+
+futures.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+migration_transport_loopback.workspace = true
+
+pal_async.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

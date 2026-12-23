@@ -1,0 +1,334 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Types for live migration that the VM controller, the VM worker, and the
+//! orchestration share.
+
+use memory_range::MemoryRange;
+use mesh::CancelContext;
+use mesh::MeshPayload;
+use mesh::payload::Protobuf;
+use mesh::payload::Timestamp;
+use mesh::rpc::Rpc;
+use migration_transport_defs::BackendHandle;
+use migration_transport_defs::Role;
+use std::time::Duration;
+use std::time::SystemTime;
+
+/// A valid request to start an attempt.
+#[derive(Debug, MeshPayload)]
+pub struct StartMigration {
+    /// Identifies the attempt on both nodes. 1 to 128 bytes.
+    pub migration_id: String,
+    pub role: Role,
+    /// The transport of the request, with its connections.
+    pub backend: BackendHandle,
+    /// How long to wait until both nodes are ready.
+    pub setup_timeout: Option<Duration>,
+    /// How long the other node can be silent.
+    pub peer_timeout: Option<Duration>,
+    /// How long the other node can take for one step.
+    pub step_timeout: Option<Duration>,
+    /// The settings of the VM that must be equal on both nodes.
+    pub settings: VmSettings,
+}
+
+/// Starts one migration attempt in the VM worker.
+#[derive(Debug, MeshPayload)]
+pub struct StartMigrationParams {
+    pub request: StartMigration,
+    /// Cancelled by the controller, also if the controller terminates.
+    pub cancel: CancelContext,
+    /// The worker drops the sender when it has nothing more to report.
+    pub events: mesh::Sender<MigrationEvent>,
+}
+
+/// Settings of the VM that the main process knows. The worker adds what it
+/// knows itself.
+#[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct VmSettings {
+    /// The ID of the hypervisor backend.
+    #[mesh(1)]
+    pub hypervisor: String,
+    #[mesh(2)]
+    pub hyperv_enlightenments: bool,
+    #[mesh(3)]
+    pub vmbus: bool,
+    /// The COM ports that are connected.
+    #[mesh(4)]
+    pub serial_ports: Vec<u32>,
+}
+
+/// Starts an attempt.
+pub type StartMigrationRpc = Rpc<StartMigrationParams, Result<(), MigrationError>>;
+
+/// Runs the VM on this node after the transfer.
+pub type ResumeMigratedVmRpc = Rpc<(), Result<(), MigrationError>>;
+
+/// An event of the VM worker.
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub struct MigrationEvent {
+    pub time: Timestamp,
+    pub kind: MigrationEventKind,
+}
+
+impl MigrationEvent {
+    /// Returns an event that happens now.
+    pub fn now(kind: MigrationEventKind) -> Self {
+        Self {
+            time: SystemTime::now().into(),
+            kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub enum MigrationEventKind {
+    SetupDone,
+    MemoryTransferStarted,
+    FirstMemoryPassDone,
+    /// The transfer makes progress. Sent at most once per second.
+    Progress,
+    BlackoutStarted,
+    OwnershipTransferReady,
+    TransferEnded(TransferResult),
+    /// The VM is in the state from before the migration, on this node.
+    BlackoutEnded {
+        running: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub enum TransferResult {
+    Succeeded,
+    /// The transfer ended without success, for the given reason. This includes a
+    /// cancellation and a guest that changed its power state.
+    Ended(MigrationError),
+}
+
+/// Why a request was rejected, or why an attempt or an action failed.
+///
+/// Each error names its exact cause:
+///
+/// - The reason is specific. A new kind of failure gets a new reason.
+/// - `items` names each part that failed, with its own error. If several parts
+///   failed, all of them are listed.
+/// - Texts contain all causes of an error, also the ones of the operating
+///   system.
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub struct MigrationError {
+    pub reason: MigrationErrorReason,
+    /// The node on which the error occurred, if it is known.
+    pub node: Option<Role>,
+    /// What failed, in one sentence.
+    pub message: String,
+    pub items: Vec<MigrationErrorItem>,
+    /// The number of items that the other node did not send, because they
+    /// exceed the size limit.
+    pub omitted_items: u32,
+    /// What the guest did, for [`MigrationErrorReason::GuestInitiated`].
+    pub guest_event: Option<GuestEvent>,
+}
+
+/// A part that failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct MigrationErrorItem {
+    /// For example the name of a state unit, a setting, or a socket.
+    #[mesh(1)]
+    pub name: String,
+    /// The error, with all of its causes.
+    #[mesh(2)]
+    pub error: String,
+    /// The value that is required. For different VMs, the one of the source.
+    #[mesh(3)]
+    pub expected: Option<String>,
+    /// The value that was found. For different VMs, the one of the destination.
+    #[mesh(4)]
+    pub actual: Option<String>,
+    /// The error code of the operating system.
+    #[mesh(5)]
+    pub os_error: Option<i32>,
+}
+
+impl MigrationErrorItem {
+    pub fn new(name: impl Into<String>, error: impl std::fmt::Display) -> Self {
+        Self {
+            name: name.into(),
+            error: format!("{error:#}"),
+            ..Default::default()
+        }
+    }
+
+    /// Returns an item with the text of `error` and all of its sources.
+    pub fn from_error(name: impl Into<String>, error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut item = Self {
+            name: name.into(),
+            error: error.to_string(),
+            ..Default::default()
+        };
+        let mut next = Some(error);
+        while let Some(error) = next {
+            item.os_error = item.os_error.or_else(|| {
+                let error = error.downcast_ref::<std::io::Error>()?;
+                error.raw_os_error()
+            });
+            next = error.source();
+            if let Some(source) = next {
+                item.error += &format!(": {source}");
+            }
+        }
+        item
+    }
+
+    pub fn values(mut self, expected: impl ToString, actual: impl ToString) -> Self {
+        self.expected = Some(expected.to_string());
+        self.actual = Some(actual.to_string());
+        self
+    }
+}
+
+impl MigrationError {
+    pub fn new(
+        reason: MigrationErrorReason,
+        node: Option<Role>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            reason,
+            node,
+            message: message.into(),
+            items: Vec::new(),
+            omitted_items: 0,
+            guest_event: None,
+        }
+    }
+
+    pub fn with(mut self, item: MigrationErrorItem) -> Self {
+        self.items.push(item);
+        self
+    }
+}
+
+impl std::error::Error for MigrationError {}
+
+impl std::fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)?;
+        for (index, item) in self.items.iter().enumerate() {
+            let separator = if index == 0 { ": " } else { "; " };
+            write!(f, "{separator}{}: {}", item.name, item.error)?;
+        }
+        if self.omitted_items != 0 {
+            write!(f, "; and {} more", self.omitted_items)?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! numbered_enum {
+    ($(#[$meta:meta])* $type:ident { $($name:ident = $value:literal,)* }) => {
+        $(#[$meta])*
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
+        #[repr(u32)]
+        pub enum $type { $($name = $value,)* }
+
+        impl From<u32> for $type {
+            /// Returns `Unspecified` for unknown values.
+            fn from(value: u32) -> Self {
+                match value {
+                    $($value => Self::$name,)*
+                    _ => Self::Unspecified,
+                }
+            }
+        }
+    };
+}
+
+numbered_enum! {
+    /// The values are part of the protocol between the nodes, and equal to the
+    /// ones of `MigrationErrorReason` in `vmservice.proto`, which describes them.
+    MigrationErrorReason {
+        Unspecified = 0,
+        Incompatible = 1,
+        SetupTimeout = 2,
+        ConnectionLost = 3,
+        ProtocolViolation = 4,
+        SaveFailed = 5,
+        ReleaseFailed = 6,
+        ResourceUnavailable = 7,
+        RestoreFailed = 8,
+        WorkerTerminated = 9,
+        StateInvalid = 10,
+        PeerTimeout = 11,
+        GuestInitiated = 12,
+        Cancelled = 13,
+        WorkerNotStopped = 14,
+        GuestMemoryAccess = 15,
+        DeviceSetupFailed = 16,
+        Internal = 17,
+        NotSupported = 100,
+        MissingField = 101,
+        InvalidValue = 102,
+        SocketNotUsable = 103,
+        MigrationIdInUse = 104,
+        MigrationIdUnknown = 105,
+        NoVm = 106,
+        InvalidVmState = 107,
+        UnsupportedVm = 108,
+        DevicesChanged = 109,
+        RoleMismatch = 110,
+        MigrationActive = 111,
+        WaitingForMigration = 112,
+        ActionNotAccepted = 113,
+        TransferCompleted = 114,
+        TooManyWaiters = 115,
+        StopPending = 116,
+    }
+}
+
+numbered_enum! {
+    /// How the guest changed its power state. The values are part of the
+    /// protocol between the nodes, and equal to the ones of
+    /// `MigrationGuestEvent` in `vmservice.proto`.
+    GuestEvent {
+        Unspecified = 0,
+        Shutdown = 1,
+        Reset = 2,
+        Hibernate = 3,
+        Crash = 4,
+        WatchdogTimeout = 5,
+        DebugStop = 6,
+    }
+}
+
+/// Requests of the source orchestration to the owner of the VM.
+#[derive(Debug, MeshPayload)]
+pub enum SourceRequest {
+    /// Stops the VM. Fails if the guest changed its power state.
+    Stop(Rpc<(), Result<(), MigrationError>>),
+    /// Saves the state of the stopped VM.
+    Save(Rpc<(), Result<SavedVm, MigrationError>>),
+    /// Releases all external resources of the stopped VM.
+    Release(Rpc<(), Result<(), MigrationError>>),
+    /// Ends the attempt without a transfer. Runs the VM again if the attempt
+    /// stopped it. Returns whether the attempt did this.
+    Continue(Rpc<(), bool>),
+}
+
+/// The state of a stopped VM without its memory.
+#[derive(Debug, MeshPayload)]
+pub struct SavedVm {
+    /// The encoded state of the devices and processors.
+    pub state: Vec<u8>,
+    /// Whether the VM ran before it was stopped for the migration.
+    pub running: bool,
+}
+
+/// What the orchestration needs to know about the VM.
+#[derive(Debug, Clone)]
+pub struct VmMemory {
+    pub ram: Vec<MemoryRange>,
+    pub processors: u32,
+}

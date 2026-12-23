@@ -28,6 +28,8 @@ tpm_resources.workspace = true
 virt.workspace = true
 vmm_core_defs.workspace = true
 
+migration_transport_defs.workspace = true
+
 guid.workspace = true
 mesh_worker.workspace = true
 mesh.workspace = true
