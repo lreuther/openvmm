@@ -8,12 +8,11 @@
 //! not create connections itself. The module [`establish`] contains the
 //! functions that create the connections.
 
-#![forbid(unsafe_code)]
-
 pub mod establish;
 mod io;
 mod pace;
 mod provider;
+mod raw_send;
 mod reader;
 #[cfg(test)]
 mod test_support;

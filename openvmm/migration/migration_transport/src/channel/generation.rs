@@ -87,7 +87,8 @@ impl ChannelSender {
     /// [depends on](crate::TransportInstance::set_generation_dependencies) has
     /// ended the previous generation, and the peer has processed all their
     /// messages up to this generation. A dependency that was closed gracefully
-    /// has ended all generations.
+    /// has ended all generations. The call does not wait for earlier messages of
+    /// this channel.
     ///
     /// The previous generation of this channel ends immediately. Messages that
     /// are sent after the call belong to the new generation, and wait until it

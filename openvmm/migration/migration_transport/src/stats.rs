@@ -72,6 +72,27 @@ pub struct InstanceStats {
     /// The number of round trips that took longer than the bounds allow with
     /// the configured service guarantees.
     pub control_delay_exceeded: u64,
+    /// The compression of messages that this node sent, or `None` if the nodes
+    /// did not negotiate it.
+    pub compression: Option<CompressionStats>,
+}
+
+/// Statistics of the compression.
+///
+/// Messages that were not compressed do not count.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompressionStats {
+    /// The size of the messages, in bytes.
+    pub content_bytes: u64,
+    /// The size of their encoded blocks, in bytes.
+    pub encoded_bytes: u64,
+    /// The number of compressed blocks.
+    pub lz4_blocks: u64,
+    /// The number of blocks that did not shrink enough.
+    pub raw_blocks: u64,
+    /// The number of blocks that contained only zeros.
+    pub zero_blocks: u64,
 }
 
 /// Statistics of a connection with its rates.

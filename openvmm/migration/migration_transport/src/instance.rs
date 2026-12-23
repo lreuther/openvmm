@@ -26,21 +26,27 @@ use crate::TransportError;
 use crate::backend::Backend;
 use crate::backend::BackendContext;
 use crate::backend::BackendDescription;
+use crate::backend::BufferMemoryKind;
 use crate::backend::IoLimits;
+use crate::buffer::BufferClass;
+use crate::buffer::BufferUsage;
 use crate::channel::abort;
 use crate::channel::generation;
 use crate::channel::table;
+use crate::codec;
 use crate::control::MAX_FRAMES_AHEAD;
+use crate::control::RESERVED_BUFFERS;
 use crate::core::Core;
 use crate::core::Sink;
 use crate::negotiation::COALESCING_LIMIT;
 use crate::stats::Rates;
+use crate::threads;
 use futures::FutureExt;
 use inspect::Inspect;
+use migration_transport_protocol::MAX_CONTROL_PAYLOAD;
 use migration_transport_protocol::MAX_INSTANCE_ID_LEN;
 use migration_transport_protocol::control::ControlMessage;
 use migration_transport_protocol::control::MAX_SIGNAL_PAYLOAD;
-use pal_async::DefaultPool;
 use pal_async::timer::PolledTimer;
 use std::sync::Arc;
 use tracing::Instrument;
@@ -91,6 +97,9 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
         .failure_detection
         .validate()
         .map_err(SetupError::InvalidConfig)?;
+    if let CompressionPolicy::Lz4 { block_size, .. } = config.compression {
+        codec::validate(config, block_size).map_err(SetupError::InvalidConfig)?;
+    }
     for (is_valid, message) in checks {
         if !is_valid {
             return Err(SetupError::InvalidConfig(message));
@@ -100,6 +109,25 @@ fn validate(config: &InstanceConfig, backend: &BackendDescription) -> Result<(),
         return Err(SetupError::SoftwareEncryptionUnavailable);
     }
     Ok(())
+}
+
+/// Returns the memory that a backend must allocate at setup.
+fn buffer_reservations(config: &InstanceConfig, backend: &BackendDescription) -> Vec<BufferClass> {
+    if backend.buffer_memory != BufferMemoryKind::FixedAtSetup {
+        return Vec::new();
+    }
+    let mut reservations = config.buffer_reservations.clone();
+    reservations.push(BufferClass {
+        buffer_size: MAX_CONTROL_PAYLOAD as u32,
+        count: config.limits.control_buffers + RESERVED_BUFFERS,
+        usage: BufferUsage::Control,
+    });
+    if let CompressionPolicy::Lz4 { block_size, .. } = config.compression {
+        let (output, staging) = codec::buffer_classes(config, block_size, backend.connections);
+        reservations.push(output);
+        reservations.extend((0..backend.connections).map(|_| staging));
+    }
+    reservations
 }
 
 impl TransportInstance {
@@ -115,9 +143,7 @@ impl TransportInstance {
         let driver = match &config.threading {
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
-                // The thread ends when the instance is gone.
-                let (_thread, driver) = DefaultPool::spawn_on_thread("migration-net-0");
-                Arc::new(driver)
+                threads::spawn_driver("migration-net-0", config.thread_placement.connection(0))
             }
         };
         let limits = &config.limits;
@@ -132,13 +158,15 @@ impl TransportInstance {
         // Ends the instance if the caller drops this future.
         let instance = Self { core };
         let config = &instance.core.config;
+        let buffer_reservations = buffer_reservations(config, backend.description());
         let io = backend
             .start(BackendContext {
                 sink: Arc::new(Sink(Arc::downgrade(&instance.core))),
                 control_driver: driver,
                 threading: config.threading.clone(),
+                thread_placement: config.thread_placement.clone(),
                 guest_memory: config.guest_memory.clone(),
-                buffer_reservations: config.buffer_reservations.clone(),
+                buffer_reservations,
                 limits: io_limits,
             })
             .await
@@ -181,6 +209,7 @@ impl TransportInstance {
             control_delay_bounds: table::delay_bounds(core),
             control_round_trips: core.probes.round_trips(),
             control_delay_exceeded: core.probes.exceeded(),
+            compression: core.codec.get().map(|codec| codec.stats()),
         }
     }
 

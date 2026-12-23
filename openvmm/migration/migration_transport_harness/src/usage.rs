@@ -128,46 +128,93 @@ mod platform {
             assert_eq!((usage.user, usage.kernel), (1.5, 0.25));
             assert!(parse_stat("7 (a) R 1 2").is_none());
         }
-
-        #[test]
-        fn measures_the_work_of_a_thread() {
-            let (send, recv) = std::sync::mpsc::channel::<()>();
-            let start = Usage::now().unwrap();
-            let (done, finished) = std::sync::mpsc::channel();
-            let thread = std::thread::Builder::new()
-                .name("busy-thread".into())
-                .spawn(move || {
-                    let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
-                    while std::time::Instant::now() < end {}
-                    done.send(()).unwrap();
-                    // Stay alive until the measurement.
-                    let _ = recv.recv();
-                })
-                .unwrap();
-            finished.recv().unwrap();
-            let usage = Usage::now().unwrap().since(&start);
-            drop(send);
-            thread.join().unwrap();
-            // Other processes can use the CPU, too, so there is no exact value.
-            assert!(usage.threads["busy-thread"].total() > 0.0);
-            assert!(usage.process.total() > 0.0);
-            assert!(usage.peak_memory > 0);
-        }
     }
 }
 
 #[cfg(windows)]
 mod platform {
-    // UNSAFETY: Needed to query the counters of this process.
+    // UNSAFETY: Needed to query the counters of this process and its threads.
     #![expect(unsafe_code)]
 
     use super::ThreadUsage;
     use super::Usage;
+    use std::collections::BTreeMap;
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
     use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Foundation::HLOCAL;
+    use windows::Win32::Foundation::LocalFree;
+    use windows::Win32::System::Diagnostics::ToolHelp::CreateToolhelp32Snapshot;
+    use windows::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD;
+    use windows::Win32::System::Diagnostics::ToolHelp::THREADENTRY32;
+    use windows::Win32::System::Diagnostics::ToolHelp::Thread32First;
+    use windows::Win32::System::Diagnostics::ToolHelp::Thread32Next;
     use windows::Win32::System::ProcessStatus::GetProcessMemoryInfo;
     use windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS;
     use windows::Win32::System::Threading::GetCurrentProcess;
     use windows::Win32::System::Threading::GetProcessTimes;
+    use windows::Win32::System::Threading::GetThreadDescription;
+    use windows::Win32::System::Threading::GetThreadTimes;
+    use windows::Win32::System::Threading::OpenThread;
+    use windows::Win32::System::Threading::THREAD_QUERY_LIMITED_INFORMATION;
+
+    fn thread_usage(user: &FILETIME, kernel: &FILETIME) -> ThreadUsage {
+        let seconds = |time: &FILETIME| {
+            let time = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+            time as f64 / 1e7
+        };
+        ThreadUsage {
+            user: seconds(user),
+            kernel: seconds(kernel),
+        }
+    }
+
+    /// Returns the IDs of the threads of this process.
+    fn thread_ids() -> windows::core::Result<Vec<u32>> {
+        // SAFETY: the function has no preconditions, and returns a new handle.
+        let snapshot = unsafe {
+            OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?.0)
+        };
+        let snapshot = HANDLE(snapshot.as_raw_handle());
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut ids = Vec::new();
+        // SAFETY: the snapshot is open, and `entry` contains its size.
+        unsafe { Thread32First(snapshot, &mut entry)? };
+        loop {
+            if entry.th32OwnerProcessID == std::process::id() {
+                ids.push(entry.th32ThreadID);
+            }
+            // SAFETY: see above. The call fails after the last thread.
+            if unsafe { Thread32Next(snapshot, &mut entry) }.is_err() {
+                return Ok(ids);
+            }
+        }
+    }
+
+    fn thread(id: u32) -> windows::core::Result<(String, ThreadUsage)> {
+        // SAFETY: the function has no preconditions, and returns a new handle.
+        let thread = unsafe {
+            OwnedHandle::from_raw_handle(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id)?.0)
+        };
+        let thread = HANDLE(thread.as_raw_handle());
+        let mut times = [FILETIME::default(); 4];
+        let [creation, exit, kernel, user] = &mut times;
+        // SAFETY: the handle is open, and the pointers are valid. The function
+        // allocates the description, which is freed after it is copied.
+        let name = unsafe {
+            GetThreadTimes(thread, creation, exit, kernel, user)?;
+            let description = GetThreadDescription(thread)?;
+            let name = description.to_string().unwrap_or_default();
+            LocalFree(Some(HLOCAL(description.0.cast())));
+            name
+        };
+        Ok((name, thread_usage(user, kernel)))
+    }
 
     pub fn now() -> Option<Usage> {
         let mut times = [FILETIME::default(); 4];
@@ -184,26 +231,52 @@ mod platform {
             )
             .ok()?;
         }
-        let seconds = |time: &FILETIME| {
-            let time = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
-            time as f64 / 1e7
-        };
+        let mut threads = BTreeMap::<_, ThreadUsage>::new();
+        // A thread can end at any time.
+        for (name, usage) in thread_ids()
+            .ok()?
+            .into_iter()
+            .filter_map(|id| thread(id).ok())
+        {
+            let sum = threads.entry(name).or_default();
+            sum.user += usage.user;
+            sum.kernel += usage.kernel;
+        }
         Some(Usage {
-            process: ThreadUsage {
-                user: seconds(user),
-                kernel: seconds(kernel),
-            },
-            threads: Default::default(),
+            process: thread_usage(user, kernel),
+            threads,
             peak_memory: memory.PeakWorkingSetSize as u64,
         })
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
-mod platform {
-    use super::Usage;
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod tests {
+    use super::*;
+    use test_with_tracing::test;
 
-    pub fn now() -> Option<Usage> {
-        None
+    #[test]
+    fn measures_the_work_of_a_thread() {
+        let (send, recv) = std::sync::mpsc::channel::<()>();
+        let start = Usage::now().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("busy-thread".into())
+            .spawn(move || {
+                let end = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                while std::time::Instant::now() < end {}
+                done.send(()).unwrap();
+                // Stay alive until the measurement.
+                let _ = recv.recv();
+            })
+            .unwrap();
+        finished.recv().unwrap();
+        let usage = Usage::now().unwrap().since(&start);
+        drop(send);
+        thread.join().unwrap();
+        // Other processes can use the CPU, too, so there is no exact value.
+        assert!(usage.threads["busy-thread"].total() > 0.0);
+        assert!(usage.process.total() > 0.0);
+        assert!(usage.peak_memory > 0);
     }
 }

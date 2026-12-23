@@ -12,6 +12,7 @@ use super::ChannelShared;
 use super::PeerSide;
 use super::SendClose;
 use super::abort::AbortState;
+use super::frames::allows_compression;
 use crate::ChannelConfig;
 use crate::ChannelId;
 use crate::ChannelKey;
@@ -438,6 +439,14 @@ pub(crate) async fn open(
         core.check_active()?;
         return Err(TransportError::ChannelClosed.into());
     };
+    if let Some(codec) = core.codec.get()
+        && allows_compression(&config)
+        && (parameters.buffer_count != 0 || parameters.response_buffers != 0)
+    {
+        codec
+            .prepare_receive(core.io().memory())
+            .map_err(open_error)?;
+    }
     let memory = total_bytes(parameters.buffer_size, parameters.buffer_count)
         + total_bytes(parameters.buffer_size, parameters.response_buffers);
     core.table.lock().reserve_memory(limits, memory)?;

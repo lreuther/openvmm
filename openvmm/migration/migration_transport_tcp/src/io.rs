@@ -37,6 +37,7 @@ use pal_async::socket::WriteHalf;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
 use pal_async::timer::PolledTimer;
+use smallvec::SmallVec;
 use socket2::Socket;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -142,7 +143,7 @@ impl Shared {
             }
             unit.complete();
         }
-        if let Err(error) = writer.close().await {
+        if let Err(error) = writer.close() {
             self.fail(error);
         }
     }
@@ -185,6 +186,15 @@ impl Shared {
             InboundTarget::Discard => {
                 reader.skip_payload(len).await?;
                 InboundPayload::Discarded
+            }
+            InboundTarget::Staged(mut target) => {
+                reader.read_payload(target.prefix()).await?;
+                let mut payload = target.acquire().await?;
+                {
+                    let mut buffers: SmallVec<[_; 32]> = payload.buffers().collect();
+                    reader.read_payload_parts(&mut buffers).await?;
+                }
+                InboundPayload::Staged(payload)
             }
             _ => return Err(BackendError::Unsupported("inbound target")),
         };

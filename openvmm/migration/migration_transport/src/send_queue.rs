@@ -618,6 +618,7 @@ mod tests {
             permit: None,
             reservation: None,
             token,
+            backend_data: 0,
         }
     }
 

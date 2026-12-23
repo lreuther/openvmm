@@ -59,7 +59,7 @@ async fn a_pending_generation_names_its_dependencies(driver: DefaultDriver) {
     let expected = format!(
         "{{generation: 1, waits_for: {{\
          {}: {{generation: 0, key: not ended, state: not_ended}}, \
-         {}: {{generation: 0, key: in flight, messages: 2, requests: 0, state: in_flight}}\
+         {}: {{generation: 0, key: in flight, messages: 2, placements: 0, requests: 0, state: in_flight}}\
          }}}}",
         ids[0], ids[1]
     );

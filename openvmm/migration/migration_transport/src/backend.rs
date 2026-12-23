@@ -25,12 +25,16 @@ use crate::ChannelId;
 use crate::GuestMemoryMode;
 use crate::GuestRange;
 use crate::ProtocolError;
+use crate::ThreadPlacement;
 use crate::Threading;
 use crate::TrafficClass;
 use crate::buffer::BufferClass;
 use crate::buffer::BufferMemory;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
+pub use crate::codec::StagedPayload;
+pub use crate::codec::StagingTarget;
+use crate::threads;
 use async_trait::async_trait;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryError;
@@ -43,7 +47,6 @@ use migration_transport_protocol::extension::ExtensionBytes;
 use migration_transport_protocol::header::FRAME_HEADER_SIZE;
 use migration_transport_protocol::header::FrameHeader;
 use migration_transport_protocol::header::REQUEST_STATUS_LEN;
-use pal_async::DefaultPool;
 use pal_async::driver::SpawnDriver;
 use smallvec::SmallVec;
 use std::fmt;
@@ -191,6 +194,8 @@ pub struct BackendContext {
     pub control_driver: Arc<dyn SpawnDriver>,
     /// Where other tasks run.
     pub threading: Threading,
+    /// The processors of the threads for the connections.
+    pub thread_placement: ThreadPlacement,
     /// The guest memory of the VM.
     pub guest_memory: Option<GuestMemory>,
     /// The buffers to allocate with [`BufferMemoryKind::FixedAtSetup`].
@@ -211,9 +216,10 @@ impl BackendContext {
             Threading::OnDriver(driver) => driver.clone(),
             Threading::Dedicated => {
                 // Linux shows only the first 15 characters.
-                let (_thread, driver) =
-                    DefaultPool::spawn_on_thread(format!("migration-net-{connection}"));
-                Arc::new(driver)
+                threads::spawn_driver(
+                    format!("migration-net-{connection}"),
+                    self.thread_placement.connection(connection),
+                )
             }
         }
     }
@@ -242,6 +248,9 @@ pub trait BackendIo: Inspect + Send + Sync {
     fn memory(&self) -> &dyn BufferMemory;
 
     /// Prepares for a channel. Frames of the channel can arrive from now on.
+    ///
+    /// If both nodes propose the same channel, the core binds the same buffers
+    /// twice, with different IDs. Only the channel of the last call is then used.
     fn bind_channel(&self, binding: ChannelBinding) -> Result<(), BackendError>;
 
     /// Reports the receive side of the peer. The core sends messages on the
@@ -432,6 +441,9 @@ pub struct OutboundFrame {
     pub reservation: Option<ControlReservation>,
     /// Identifies the frame in calls to the sink.
     pub token: CompletionToken,
+    /// Not used by the core. A backend can store a value here until it sends the
+    /// frame.
+    pub backend_data: u64,
 }
 
 impl OutboundFrame {
@@ -472,6 +484,8 @@ pub enum InboundTarget {
     Buffer(PoolBuffer),
     /// The backend skips the payload.
     Discard,
+    /// The memory for a compressed payload.
+    Staged(StagingTarget),
 }
 
 /// The payload of a received frame.
@@ -482,6 +496,8 @@ pub enum InboundPayload {
     Buffer(PoolBuffer),
     /// The payload was skipped.
     Discarded,
+    /// A compressed payload.
+    Staged(StagedPayload),
 }
 
 /// A received frame.
@@ -568,6 +584,9 @@ pub struct ConnectionStats {
     pub send_calls: u64,
     /// The number of system calls to receive data.
     pub receive_calls: u64,
+    /// The size of the guest memory that the backend had to copy, because the
+    /// kernel could not access it directly.
+    pub guest_bytes_copied: u64,
     /// The time during which the backend had data to send, but the connection
     /// accepted none.
     pub write_blocked: Duration,
@@ -592,6 +611,8 @@ pub struct ConnectionCounters {
     pub send_calls: SharedCounter,
     /// The number of system calls to receive data.
     pub receive_calls: SharedCounter,
+    /// The size of the guest memory that the backend had to copy.
+    pub guest_bytes_copied: SharedCounter,
     /// The time during which the connection accepted no data, in nanoseconds.
     pub write_blocked_ns: SharedCounter,
     /// Whether the connection currently accepts no data.
@@ -608,6 +629,7 @@ impl ConnectionCounters {
             frames_received: self.frames_received.get(),
             send_calls: self.send_calls.get(),
             receive_calls: self.receive_calls.get(),
+            guest_bytes_copied: self.guest_bytes_copied.get(),
             write_blocked: Duration::from_nanos(self.write_blocked_ns.get()),
             is_blocked: self.is_blocked.load(Ordering::Relaxed),
         }

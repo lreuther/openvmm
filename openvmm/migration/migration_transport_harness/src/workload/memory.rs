@@ -9,7 +9,7 @@
 use super::WorkloadOptions;
 use crate::Fill;
 use crate::NodeReport;
-use crate::Usage;
+use crate::measure::Measurement;
 use crate::memory;
 use crate::memory::PAGE_SIZE;
 use anyhow::Context;
@@ -29,7 +29,6 @@ use migration_transport::SendOptions;
 use migration_transport::TransportInstance;
 use pal_async::DefaultPool;
 use pal_async::task::Spawn;
-use std::time::Instant;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -180,26 +179,25 @@ impl Source {
             ..Default::default()
         };
         let channels = open_channels(instance, &self.options, config).await?;
-        let usage = Usage::now();
-        let start = Instant::now();
+        let measurement = Measurement::start(instance);
         let send = async |(index, channel): (u64, Channel)| {
             let (sender, mut receiver) = channel.split();
             for _ in 0..self.options.passes {
                 self.send(&sender, index).await?;
             }
             sender.finish().await?;
-            let seconds = start.elapsed().as_secs_f64();
+            let seconds = measurement.seconds();
             anyhow::ensure!(receiver.recv().await?.is_none(), "unexpected message");
             Ok(seconds)
         };
         let seconds = futures::future::try_join_all((0..).zip(channels).map(send)).await?;
         let passes = u64::from(self.options.passes);
-        Ok(NodeReport {
-            seconds: seconds.into_iter().fold(0.0, f64::max),
-            messages: passes * self.layout.messages(),
-            data_bytes: passes * self.layout.size,
-            usage: usage.and_then(|start| Some(Usage::now()?.since(&start))),
-        })
+        Ok(measurement.finish(
+            instance,
+            seconds.into_iter().fold(0.0, f64::max),
+            passes * self.layout.messages(),
+            passes * self.layout.size,
+        ))
     }
 
     /// Sends the part of the memory that belongs to a channel.
@@ -233,7 +231,7 @@ impl Source {
 /// The destination of the memory.
 #[derive(Clone)]
 pub struct Destination {
-    options: WorkloadOptions,
+    pub options: WorkloadOptions,
     memory: GuestMemory,
 }
 
@@ -262,16 +260,16 @@ impl Destination {
             ..Default::default()
         };
         let channels = open_channels(instance, &self.options, config).await?;
-        let usage = Usage::now();
-        let start = Instant::now();
+        let measurement = Measurement::start(instance);
         let counts =
             futures::future::try_join_all(channels.into_iter().map(|c| self.receive(c))).await?;
-        Ok(NodeReport {
-            seconds: start.elapsed().as_secs_f64(),
-            messages: counts.iter().map(|(messages, _)| messages).sum(),
-            data_bytes: counts.iter().map(|(_, bytes)| bytes).sum(),
-            usage: usage.and_then(|start| Some(Usage::now()?.since(&start))),
-        })
+        let seconds = measurement.seconds();
+        Ok(measurement.finish(
+            instance,
+            seconds,
+            counts.iter().map(|(messages, _)| messages).sum(),
+            counts.iter().map(|(_, bytes)| bytes).sum(),
+        ))
     }
 
     async fn receive(&self, channel: Channel) -> anyhow::Result<(u64, u64)> {

@@ -31,7 +31,8 @@
 //!    memory operands using the existing registers.
 //!
 //! 3. **Signal/exception handlers**: Global handlers for SIGSEGV/SIGBUS (Unix)
-//!    or vectored exception handlers (Windows) intercept access violations.
+//!    or vectored exception handlers (Windows) intercept access violations and
+//!    in-page errors.
 //!    When a fault occurs, the handler searches the recovery descriptor table
 //!    for a matching instruction pointer range and, if found, redirects
 //!    execution to the recovery code.
@@ -793,6 +794,7 @@ where
 #[cfg(windows)]
 unsafe fn install_signal_handlers() {
     use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::Foundation::EXCEPTION_IN_PAGE_ERROR;
     use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_EXECUTION;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
@@ -808,7 +810,12 @@ unsafe fn install_signal_handlers() {
             record = &*pointers.ExceptionRecord;
             context = &mut *pointers.ContextRecord;
         }
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION {
+        // An in-page error means that the page is mapped, but its content could
+        // not be read, for example from a file. It has the same parameters.
+        if !matches!(
+            record.ExceptionCode,
+            EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR
+        ) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
@@ -830,7 +837,7 @@ unsafe fn install_signal_handlers() {
     }
 
     // SAFETY: `exception_handler` has the required signature and only
-    // modifies the context for access violations in registered recovery
+    // modifies the context for access failures in registered recovery
     // regions, continuing the search otherwise. The caller guarantees this is
     // called once, so the handler is not registered twice.
     let handle = unsafe { AddVectoredExceptionHandler(1, Some(exception_handler)) };
@@ -1217,6 +1224,50 @@ mod tests {
             inaccessible_offset - error.offset() < width,
             "{error:?}, width={width}, inaccessible_offset={inaccessible_offset}"
         );
+    }
+
+    /// Recovers from an error while the system reads a mapped page.
+    #[cfg(windows)]
+    #[test]
+    fn test_in_page_error() {
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::Foundation::EXCEPTION_IN_PAGE_ERROR;
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
+        use windows_sys::Win32::System::Diagnostics::Debug::RemoveVectoredExceptionHandler;
+
+        thread_local! {
+            static CONVERTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+        }
+
+        /// Turns an access violation of this test into an in-page error, before
+        /// the handler of the crate gets it. A real one needs a broken disk.
+        extern "system" fn convert(pointers: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: Windows passes valid pointers, which only this handler
+            // uses until it returns.
+            let record = unsafe { &mut *(*pointers).ExceptionRecord };
+            if CONVERTED.get().is_some() && record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+                record.ExceptionCode = EXCEPTION_IN_PAGE_ERROR;
+                CONVERTED.set(Some(true));
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+
+        initialize_try_copy();
+        // SAFETY: the function has the required signature, and is safe to call
+        // for all exceptions.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(convert)) };
+        assert!(!handler.is_null());
+        CONVERTED.set(Some(false));
+        let mut value = 0u8;
+        // SAFETY: `value` is valid for writes. The source is not mapped, which
+        // the function supports.
+        let result = unsafe { try_copy(UNMAPPED, &mut value, 1) };
+        // SAFETY: the handler was added above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
+        assert_eq!(CONVERTED.take(), Some(true));
+        assert!(result.is_err());
     }
 
     /// An address in the first page, which is never mapped.

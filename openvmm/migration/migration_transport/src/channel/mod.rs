@@ -27,6 +27,8 @@ use crate::Signal;
 use crate::TrafficClass;
 use crate::TransportError;
 use crate::backend::BackendIo;
+use crate::backend::CompletionKind;
+use crate::backend::CompletionToken;
 use crate::backend::CutScope;
 use crate::backend::FrameClass;
 use crate::backend::PeerReceive;
@@ -260,11 +262,10 @@ impl ChannelShared {
     /// Returns the error of the sending direction, for an operation that failed
     /// because the direction ended.
     fn send_error(&self) -> TransportError {
-        self.state
-            .lock()
-            .send
-            .closed()
-            .cloned()
+        let error = self.state.lock().send.closed().cloned();
+        // The channel can learn of a failure later than the caller.
+        error
+            .or_else(|| self.core.failure())
             .unwrap_or(TransportError::ChannelClosed)
     }
 
@@ -284,23 +285,31 @@ impl ChannelShared {
         }
     }
 
-    /// Records the end of a frame. `dropped` is the sequence number of a
-    /// message that was not sent.
-    pub fn on_completed(self: &Arc<Self>, dropped: Option<u64>) {
+    /// Records the end of a frame. `kind` is `None` if it was dropped.
+    pub fn on_completed(self: &Arc<Self>, token: CompletionToken, kind: Option<CompletionKind>) {
         {
             let mut wakes = WakeList::new();
             let mut state = self.state.lock();
             state.tokens -= 1;
-            if let Some(sequence) = dropped {
-                // The peer will not answer a request that it did not get.
-                let error = state
-                    .send
-                    .closed()
-                    .cloned()
-                    .unwrap_or(TransportError::ChannelReset);
-                state
-                    .send
-                    .end_request(sequence, Outcome::Failed(error), &mut wakes);
+            match (token, kind) {
+                (CompletionToken::Message { sequence, .. }, None) => {
+                    // The peer will not answer a request that it did not get.
+                    let error = state
+                        .send
+                        .closed()
+                        .cloned()
+                        .unwrap_or(TransportError::ChannelReset);
+                    state
+                        .send
+                        .end_request(sequence, Outcome::Failed(error), &mut wakes);
+                }
+                (CompletionToken::Message { sequence, .. }, Some(CompletionKind::Placed)) => {
+                    state.send.on_message_placed(sequence, &mut wakes);
+                }
+                (CompletionToken::Placement { id, .. }, Some(_)) => {
+                    state.send.on_placed(id, &mut wakes);
+                }
+                _ => {}
             }
         }
         self.check_retired();

@@ -5,6 +5,9 @@
 
 use super::ChannelShared;
 use super::SendClose;
+use super::frames::Admitted;
+use super::frames::Payload;
+use super::frames::Resources;
 use crate::ChannelId;
 use crate::ChannelKey;
 use crate::ChannelStats;
@@ -12,6 +15,7 @@ use crate::Message;
 use crate::SendBuffer;
 use crate::SendOptions;
 use crate::TransportError;
+use crate::backend::SendPermit;
 use crate::buffer::BufferPool;
 use crate::buffer::PoolBuffer;
 use crate::sync::receive::Arrival;
@@ -20,12 +24,14 @@ use crate::sync::send::Cutoff;
 use crate::sync::send::Outcome;
 use crate::sync::send::Target;
 use crate::wake::WakeList;
+use futures::future::Either;
 use inspect_counters::SharedCounter;
 use migration_transport_protocol::control::CloseMode;
 use pal_async::timer::Instant;
 use std::fmt;
 use std::fmt::Debug;
 use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -159,11 +165,22 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let commit = channel.admit(&mut None).await?;
-        channel.send_message(commit, false, payload, options);
+        if payload.is_placement() {
+            let (placement, permit) = channel.admit_placement().await?;
+            channel.send_placement(placement, permit, payload);
+            return Ok(SendTicket {
+                channel: channel.clone(),
+                sequence: None,
+                placement: Some(placement),
+            });
+        }
+        let (admitted, placement) = channel.admit(&mut None, &payload, options).await?;
+        let sequence = admitted.commit.sequence;
+        channel.send_message(admitted, false, payload, options);
         Ok(SendTicket {
             channel: channel.clone(),
-            sequence: commit.sequence,
+            sequence: Some(sequence),
+            placement,
         })
     }
 
@@ -199,9 +216,11 @@ impl ChannelSender {
         let payload = channel
             .prepare(message, channel.peer().send_pool.as_ref())
             .await?;
-        let commit = channel.admit(&mut response.buffer).await?;
-        channel.send_message(commit, true, payload, options);
-        let sequence = commit.sequence;
+        let (admitted, _) = channel
+            .admit(&mut response.buffer, &payload, options)
+            .await?;
+        let sequence = admitted.commit.sequence;
+        channel.send_message(admitted, true, payload, options);
 
         let request = PendingRequest { channel, sequence };
         let outcome =
@@ -240,13 +259,60 @@ impl ChannelSender {
 }
 
 impl ChannelShared {
-    /// Waits until a message can be sent, and assigns its place in the sequence
-    /// of the channel. Takes `response` if it returns a value.
-    async fn admit(&self, response: &mut Option<PoolBuffer>) -> Result<Commit, TransportError> {
+    /// Waits for `future`, or until the channel accepts no more messages.
+    async fn unless_closed<T>(&self, future: impl Future<Output = T>) -> Result<T, TransportError> {
+        let closed = poll_fn(|cx| self.state.lock().send.poll_closed(cx.waker()));
+        match futures::future::select(pin!(future), closed).await {
+            Either::Left((result, _)) => Ok(result),
+            Either::Right((error, _)) => Err(error),
+        }
+    }
+
+    /// Waits until guest memory can be placed without a message. Returns the
+    /// number of the placement.
+    async fn admit_placement(&self) -> Result<(u64, SendPermit), TransportError> {
         loop {
-            let credit = Admission::new(self).await?;
-            if let Some(commit) = credit.commit(response)? {
-                return Ok(commit);
+            Admission::new(self, false).await?;
+            let permit = self
+                .unless_closed(self.io().acquire_placement_permit(self.id))
+                .await?
+                .map_err(|_| self.send_error())?;
+            let mut state = self.state.lock();
+            if let Some(placement) = state.send.commit_placement()? {
+                state.tokens += 1;
+                return Ok((placement, permit));
+            }
+        }
+    }
+
+    /// Waits until a message can be sent, and assigns its place in the sequence
+    /// of the channel. Takes `response` if it returns a value. Also returns the
+    /// number of the placement, if the message places guest memory.
+    async fn admit(
+        &self,
+        response: &mut Option<PoolBuffer>,
+        payload: &Payload,
+        options: &SendOptions,
+    ) -> Result<(Admitted, Option<u64>), TransportError> {
+        loop {
+            Admission::new(self, true).await?;
+            let credit = Credit {
+                channel: Some(self),
+            };
+            let permit = if self.core.negotiated().backend_credits {
+                let permit = self.io().acquire_send_permit(self.id);
+                let permit = self.unless_closed(permit).await?;
+                Some(permit.map_err(|_| self.send_error())?)
+            } else {
+                None
+            };
+            // All channels share the slots, so they are taken last. A connection
+            // that makes no progress can hold them for a long time.
+            let slots = self.acquire_slots(payload, options);
+            let slots = self.unless_closed(slots).await??;
+            if let Some((commit, placement)) = credit.commit(response, payload.places_memory())? {
+                let resources = Resources { slots, permit };
+                return Ok((Admitted { commit, resources }, placement));
             }
         }
     }
@@ -288,7 +354,10 @@ impl ChannelShared {
 #[must_use = "the message is sent, but the ticket reports whether the peer processed it"]
 pub struct SendTicket {
     channel: Arc<ChannelShared>,
-    sequence: u64,
+    /// `None` for guest memory without a message.
+    sequence: Option<u64>,
+    /// The placement of guest memory, if there is one.
+    placement: Option<u64>,
 }
 
 impl Debug for SendTicket {
@@ -300,16 +369,24 @@ impl Debug for SendTicket {
 }
 
 impl SendTicket {
-    /// Returns the sequence number of the message.
-    pub fn sequence(&self) -> u64 {
+    /// Returns the sequence number of the message, or `None` if it consists only
+    /// of guest memory that is placed directly.
+    pub fn sequence(&self) -> Option<u64> {
         self.sequence
     }
 
-    /// Waits until the peer has processed the message.
+    /// Waits until the peer has processed the message, and guest memory that is
+    /// placed directly is visible on the peer.
     pub async fn completed(self) -> Result<(), TransportError> {
         poll_fn(|cx| {
             let mut state = self.channel.state.lock();
-            state.send.poll_processed(self.sequence, cx.waker())
+            if let Some(sequence) = self.sequence {
+                std::task::ready!(state.send.poll_processed(sequence, cx.waker()))?;
+            }
+            match self.placement {
+                Some(placement) => state.send.poll_placed(placement, cx.waker()),
+                None => Poll::Ready(Ok(())),
+            }
         })
         .await
     }
@@ -469,7 +546,7 @@ impl ReceivedMessage {
     pub async fn respond(
         mut self,
         message: Message<'_>,
-        _options: &SendOptions,
+        options: &SendOptions,
     ) -> Result<(), TransportError> {
         if self.kind != MessageKind::Request {
             return Err(TransportError::InvalidArgument(
@@ -480,11 +557,17 @@ impl ReceivedMessage {
         let payload = channel
             .prepare(message, channel.peer().terminal_pool.as_ref())
             .await?;
+        if payload.places_memory() {
+            return Err(TransportError::InvalidArgument(
+                "a response cannot place guest memory",
+            ));
+        }
+        let slots = channel.acquire_slots(&payload, options).await?;
         if channel.state.lock().is_silent() {
             return Err(channel.send_error());
         }
         if self.buffer.take().is_some() {
-            channel.send_response(self.sequence, payload);
+            channel.send_response(self.sequence, payload, slots);
         }
         channel.check_unbound();
         Ok(())
@@ -500,26 +583,30 @@ impl Drop for ReceivedMessage {
     }
 }
 
-/// Waits for a credit.
+/// Waits for the turn of a message, and for its credit.
+///
+/// If it needs a credit, the caller must create a [`Credit`] immediately.
 struct Admission<'a> {
     channel: &'a ChannelShared,
+    needs_credit: bool,
     waiter: Option<u64>,
     /// When the wait began, and the counter for its duration.
     waiting: Option<(Instant, &'a SharedCounter)>,
 }
 
 impl<'a> Admission<'a> {
-    fn new(channel: &'a ChannelShared) -> Self {
+    fn new(channel: &'a ChannelShared, needs_credit: bool) -> Self {
         Self {
             channel,
+            needs_credit,
             waiter: None,
             waiting: None,
         }
     }
 }
 
-impl<'a> Future for Admission<'a> {
-    type Output = Result<Credit<'a>, TransportError>;
+impl Future for Admission<'_> {
+    type Output = Result<(), TransportError>;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
@@ -528,9 +615,12 @@ impl<'a> Future for Admission<'a> {
         let this = &mut *self;
         let mut wakes = WakeList::new();
         let mut state = this.channel.state.lock();
-        let result = state
-            .send
-            .poll_reserve(&mut this.waiter, cx.waker(), &mut wakes);
+        let send = &mut state.send;
+        let result = if this.needs_credit {
+            send.poll_reserve(&mut this.waiter, cx.waker(), &mut wakes)
+        } else {
+            send.poll_place(&mut this.waiter, cx.waker(), &mut wakes)
+        };
         if result.is_pending() && this.waiting.is_none() {
             let counters = &this.channel.counters;
             let counter = if state.send.is_generation_open() {
@@ -540,9 +630,7 @@ impl<'a> Future for Admission<'a> {
             };
             this.waiting = Some((Instant::now(), counter));
         }
-        result.map_ok(|()| Credit {
-            channel: Some(this.channel),
-        })
+        result
     }
 }
 
@@ -552,17 +640,22 @@ struct Credit<'a> {
 }
 
 impl Credit<'_> {
-    /// Returns `None` if the message must wait again.
+    /// Returns `None` if the message must wait again. Otherwise, also returns
+    /// the number of the placement, if the message places guest memory.
     fn commit(
         mut self,
         response: &mut Option<PoolBuffer>,
-    ) -> Result<Option<Commit>, TransportError> {
+        places_memory: bool,
+    ) -> Result<Option<(Commit, Option<u64>)>, TransportError> {
         let channel = self.channel.take().expect("credit is used once");
         let mut wakes = WakeList::new();
         let mut state = channel.state.lock();
-        let commit = state.send.commit(response, &mut wakes)?;
-        state.tokens += u64::from(commit.is_some());
-        Ok(commit)
+        let Some(commit) = state.send.commit(response, &mut wakes)? else {
+            return Ok(None);
+        };
+        state.tokens += 1;
+        let placement = places_memory.then(|| state.send.add_placement());
+        Ok(Some((commit, placement)))
     }
 }
 

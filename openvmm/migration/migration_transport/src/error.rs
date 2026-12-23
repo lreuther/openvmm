@@ -150,6 +150,9 @@ pub enum ProtocolError {
     /// A compressed payload is invalid.
     #[error("invalid compressed payload")]
     Block(#[from] BlockError),
+    /// A compressed block cannot be decoded.
+    #[error("invalid compressed block")]
+    Decompression,
     /// A frame type is not allowed in the current state of the instance.
     #[error("unexpected frame of type {0:?}")]
     UnexpectedFrame(FrameType),
@@ -203,6 +206,9 @@ pub enum ChannelViolation {
     /// The channel does not allow compressed frames.
     #[error("channel does not allow compressed frames")]
     CompressionNotAllowed,
+    /// The channel does not use direct placement.
+    #[error("channel does not allow placed guest memory")]
+    PlacementNotAllowed,
     /// A terminal frame does not name an outstanding request.
     #[error("no outstanding request {0}")]
     UnknownRequest(u64),

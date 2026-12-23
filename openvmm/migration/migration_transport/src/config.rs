@@ -89,6 +89,31 @@ pub enum Threading {
     OnDriver(Arc<dyn SpawnDriver>),
 }
 
+/// The processors on which the threads of an instance run.
+///
+/// Has no effect with [`Threading::OnDriver`]. The lists contain the indexes of
+/// logical processors. An empty list allows all processors. If a list is not
+/// valid, or the platform does not support it, the thread also runs on all
+/// processors, and the instance logs a warning.
+///
+/// On Windows, an index counts the active processors of all processor groups.
+/// The processors of one thread must belong to the same group.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThreadPlacement {
+    /// The processors of each connection, by its index. The first thread also
+    /// processes the control frames. Missing entries are like empty ones.
+    pub connections: Vec<Vec<u32>>,
+    /// The processors of the threads for compression and decompression.
+    pub codec: Vec<u32>,
+}
+
+impl ThreadPlacement {
+    pub(crate) fn connection(&self, connection: u32) -> Option<&[u32]> {
+        self.connections.get(connection as usize).map(Vec::as_slice)
+    }
+}
+
 impl Debug for Threading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -145,7 +170,14 @@ pub struct InstanceConfig {
     pub codec_threads: usize,
     /// Where the tasks of the instance run.
     pub threading: Threading,
-    /// The buffers that a backend with fixed buffer memory allocates at setup.
+    /// The processors of the threads that the instance starts.
+    pub thread_placement: ThreadPlacement,
+    /// The buffers for channels that a backend with
+    /// [fixed buffer memory](crate::backend::BufferMemoryKind::FixedAtSetup)
+    /// allocates at setup. The instance adds those that it needs itself.
+    ///
+    /// A channel needs buffers for each of its pools. It takes them from the
+    /// reservation with the same usage whose buffers fit best.
     pub buffer_reservations: Vec<BufferClass>,
     /// How to measure the round trips of control frames under load. `None`
     /// disables the measurement.
@@ -167,6 +199,7 @@ impl InstanceConfig {
             protection: ProtectionPolicy::None,
             codec_threads: 2,
             threading: Threading::Dedicated,
+            thread_placement: ThreadPlacement::default(),
             buffer_reservations: Vec::new(),
             latency_probes: None,
             limits: InstanceLimits::default(),
@@ -416,6 +449,13 @@ pub struct ChannelConfig {
     /// The send side of this node.
     pub send: SendConfig,
     /// How the channel transfers guest memory. Equal on both nodes.
+    ///
+    /// [`GuestMemoryMode::DirectPlacement`] transfers the ranges of different
+    /// messages in any order. Before the same range is sent again, its last
+    /// transfer must be complete, or the older content can remain. Wait for this
+    /// with [`SendTicket::completed`](crate::SendTicket::completed) or
+    /// [`ChannelSender::flush`](crate::ChannelSender::flush). A new generation
+    /// of the channel does not wait for it.
     pub guest_memory: GuestMemoryMode,
     /// The protection of the channel. Equal on both nodes.
     pub protection: ChannelProtection,

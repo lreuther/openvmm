@@ -15,12 +15,14 @@ guestmem.workspace = true
 inspect = { workspace = true, features = ["std"] }
 inspect_counters.workspace = true
 mesh.workspace = true
+pal.workspace = true
 pal_async.workspace = true
 tracelimit.workspace = true
 
 async-trait.workspace = true
 futures.workspace = true
 linkme.workspace = true
+lz4_flex.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true

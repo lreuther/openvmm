@@ -6,8 +6,10 @@
 //! The source describes the workload in its first request, so the destination
 //! needs no options.
 
+mod latency;
 mod memory;
 
+pub use latency::LatencyReport;
 pub use memory::Source;
 
 use crate::ByteSize;
@@ -34,6 +36,9 @@ use serde::Serialize;
 pub enum WorkloadKind {
     /// Guest memory. The destination writes it to its own memory.
     Memory,
+    /// Guest memory, and small requests at the same time. Measures how long the
+    /// requests take.
+    Latency,
 }
 
 /// The options of a workload.
@@ -111,7 +116,7 @@ enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 enum Response {
     Ready,
-    Report(NodeReport),
+    Report(Box<NodeReport>),
     Error(String),
 }
 
@@ -164,6 +169,7 @@ async fn respond(message: ReceivedMessage, response: &Response) -> anyhow::Resul
 pub struct Outcome {
     pub source: NodeReport,
     pub destination: NodeReport,
+    pub latency: Option<LatencyReport>,
 }
 
 /// Runs a workload on the source.
@@ -173,7 +179,21 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     let Response::Ready = call(&sender, &start).await? else {
         anyhow::bail!("unexpected response");
     };
+    let probe = match source.options.workload {
+        WorkloadKind::Memory => None,
+        WorkloadKind::Latency => Some(latency::Probe::start(&instance).await?),
+    };
     let report = source.run(&instance).await?;
+    let latency = match probe {
+        Some(probe) => Some(probe.finish().await?),
+        None => None,
+    };
+    // The bounds count only if the user states what the network guarantees.
+    anyhow::ensure!(
+        report.transport.control_delay_exceeded == 0,
+        "{} round trips of control frames exceeded the bounds",
+        report.transport.control_delay_exceeded
+    );
     let finish = Request::Finish {
         checksum: source.checksum,
     };
@@ -185,7 +205,8 @@ pub async fn run_source(instance: TransportInstance, source: Source) -> anyhow::
     instance.shutdown().await?;
     Ok(Outcome {
         source: report,
-        destination,
+        destination: *destination,
+        latency,
     })
 }
 
@@ -202,14 +223,22 @@ pub async fn run_destination(instance: TransportInstance) -> anyhow::Result<Node
             return Err(error);
         }
     };
+    let workload = destination.options.workload;
     respond(message, &Response::Ready).await?;
+    let responder = match workload {
+        WorkloadKind::Memory => None,
+        WorkloadKind::Latency => Some(latency::respond(&instance).await?),
+    };
     let report = destination.run(&instance).await?;
+    if let Some(responder) = responder {
+        responder.await?;
+    }
     let Some((Request::Finish { checksum }, message)) = next_request(&mut receiver).await? else {
         anyhow::bail!("unexpected request");
     };
     let result = destination.verify(checksum);
     let response = match &result {
-        Ok(()) => Response::Report(report.clone()),
+        Ok(()) => Response::Report(Box::new(report.clone())),
         Err(error) => Response::Error(format!("{error:#}")),
     };
     respond(message, &response).await?;

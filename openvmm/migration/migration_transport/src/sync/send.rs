@@ -20,6 +20,8 @@ use std::task::Waker;
 pub(crate) struct Cutoff {
     /// The last message before the point.
     sequence: u64,
+    /// The last placement of guest memory before the point.
+    placement: u64,
 }
 
 /// What an operation waits for.
@@ -77,6 +79,8 @@ struct Request<B> {
 struct Waiter {
     id: u64,
     waker: Waker,
+    /// A placement without a message only waits for its generation.
+    needs_credit: bool,
     /// The barrier that the operation waited for is withdrawn.
     cancelled: bool,
 }
@@ -128,6 +132,14 @@ pub(crate) struct SendState<B> {
     requests: BTreeMap<u64, Request<B>>,
     /// Ends of requests that the callers did not take yet.
     outcomes: HashMap<u64, Outcome<B>>,
+    /// The number of placements of guest memory that started. It is also the
+    /// number of the last one.
+    started_placements: u64,
+    /// The placements that the backend has not reported, with the wakers of
+    /// their tickets.
+    placements: BTreeMap<u64, Option<Waker>>,
+    /// The placements that belong to a message, by its sequence number.
+    message_placements: HashMap<u64, u64>,
     /// Set when no more messages are accepted.
     closed: Option<TransportError>,
     /// Set when messages can be lost.
@@ -145,6 +157,7 @@ impl<B> Inspect for SendState<B> {
             .field("waiting_sends", self.waiters.len())
             .field("waiting_operations", self.target_waiters.len())
             .field("open_requests", self.requests.len())
+            .field("open_placements", self.placements.len())
             .field("generation", self.generation)
             .field("is_generation_open", self.is_generation_open())
             // A closed channel has ended all generations.
@@ -171,6 +184,7 @@ pub(crate) enum GenerationProgress {
     InFlight {
         messages: u64,
         requests: usize,
+        placements: usize,
     },
     Complete,
     Failed,
@@ -196,6 +210,9 @@ impl<B> SendState<B> {
             request_waiters: Vec::new(),
             requests: BTreeMap::new(),
             outcomes: HashMap::new(),
+            started_placements: 0,
+            placements: BTreeMap::new(),
+            message_placements: HashMap::new(),
             closed: None,
             failure: None,
         }
@@ -239,11 +256,12 @@ impl<B> SendState<B> {
         self.window - (self.committed - self.processed_through) - self.reserved
     }
 
-    fn new_waiter(&mut self, waker: &Waker) -> Waiter {
+    fn new_waiter(&mut self, waker: &Waker, needs_credit: bool) -> Waiter {
         self.next_waiter += 1;
         Waiter {
             id: self.next_waiter,
             waker: waker.clone(),
+            needs_credit,
             cancelled: false,
         }
     }
@@ -255,9 +273,9 @@ impl<B> SendState<B> {
 
     /// Wakes the first waiting send if it can continue.
     fn wake_next(&self, wakes: &mut WakeList) {
-        if self.credits() != 0
-            && self.is_generation_open()
+        if self.is_generation_open()
             && let Some(waiter) = self.waiters.front()
+            && (self.credits() != 0 || !waiter.needs_credit)
         {
             wakes.push(waiter.waker.clone());
         }
@@ -271,6 +289,34 @@ impl<B> SendState<B> {
     pub fn poll_reserve(
         &mut self,
         waiter: &mut Option<u64>,
+        waker: &Waker,
+        wakes: &mut WakeList,
+    ) -> Poll<Result<(), TransportError>> {
+        std::task::ready!(self.poll_turn(waiter, true, waker, wakes))?;
+        self.reserved += 1;
+        self.wake_next(wakes);
+        Poll::Ready(Ok(()))
+    }
+
+    /// Like [`Self::poll_reserve`], for a placement of guest memory without a
+    /// message. It needs no credit.
+    ///
+    /// The caller must then call [`Self::commit_placement`].
+    pub fn poll_place(
+        &mut self,
+        waiter: &mut Option<u64>,
+        waker: &Waker,
+        wakes: &mut WakeList,
+    ) -> Poll<Result<(), TransportError>> {
+        std::task::ready!(self.poll_turn(waiter, false, waker, wakes))?;
+        self.wake_next(wakes);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_turn(
+        &mut self,
+        waiter: &mut Option<u64>,
+        needs_credit: bool,
         waker: &Waker,
         wakes: &mut WakeList,
     ) -> Poll<Result<(), TransportError>> {
@@ -291,19 +337,17 @@ impl<B> SendState<B> {
             Some(position) => position == 0,
             None => self.waiters.is_empty(),
         };
-        if is_next && self.credits() != 0 && self.is_generation_open() {
+        if is_next && (self.credits() != 0 || !needs_credit) && self.is_generation_open() {
             if position.is_some() {
                 self.waiters.pop_front();
             }
             *waiter = None;
-            self.reserved += 1;
-            self.wake_next(wakes);
             return Poll::Ready(Ok(()));
         }
         match position {
             Some(position) => self.waiters[position].waker.clone_from(waker),
             None => {
-                let new = self.new_waiter(waker);
+                let new = self.new_waiter(waker, needs_credit);
                 *waiter = Some(new.id);
                 self.waiters.push_back(new);
             }
@@ -364,6 +408,61 @@ impl<B> SendState<B> {
             generation: self.generation,
             credit_exhausted: self.credits() == 0,
         }))
+    }
+
+    /// Assigns the generation to a placement without a message. Returns its
+    /// number, or `None` if the generation ended in the meantime.
+    pub fn commit_placement(&mut self) -> Result<Option<u64>, TransportError> {
+        if let Some(error) = &self.closed {
+            return Err(error.clone());
+        }
+        Ok(self.is_generation_open().then(|| self.start_placement()))
+    }
+
+    /// Records that the last message also places guest memory. Returns the
+    /// number of the placement.
+    pub fn add_placement(&mut self) -> u64 {
+        let placement = self.start_placement();
+        self.message_placements.insert(self.committed, placement);
+        placement
+    }
+
+    fn start_placement(&mut self) -> u64 {
+        self.started_placements += 1;
+        self.placements.insert(self.started_placements, None);
+        self.started_placements
+    }
+
+    /// Records that guest memory is visible on the peer.
+    pub fn on_placed(&mut self, placement: u64, wakes: &mut WakeList) {
+        wakes.extend(self.placements.remove(&placement).flatten());
+        self.wake_reached(wakes);
+    }
+
+    /// Like [`Self::on_placed`], for the guest memory of a message.
+    pub fn on_message_placed(&mut self, sequence: u64, wakes: &mut WakeList) {
+        if let Some(placement) = self.message_placements.remove(&sequence) {
+            self.on_placed(placement, wakes);
+        }
+    }
+
+    /// Checks whether guest memory is visible on the peer. Registers `waker` if
+    /// not.
+    pub fn poll_placed(
+        &mut self,
+        placement: u64,
+        waker: &Waker,
+    ) -> Poll<Result<(), TransportError>> {
+        // A placement that the backend dropped stays here, and its channel has
+        // failed.
+        let Some(waiter) = self.placements.get_mut(&placement) else {
+            return Poll::Ready(Ok(()));
+        };
+        if let Some(error) = &self.failure {
+            return Poll::Ready(Err(error.clone()));
+        }
+        *waiter = Some(waker.clone());
+        Poll::Pending
     }
 
     /// Records that the backend starts to send a message.
@@ -433,6 +532,7 @@ impl<B> SendState<B> {
     pub fn cutoff(&self) -> Cutoff {
         Cutoff {
             sequence: self.committed,
+            placement: self.started_placements,
         }
     }
 
@@ -442,6 +542,10 @@ impl<B> SendState<B> {
                 .requests
                 .first_key_value()
                 .is_none_or(|(&sequence, _)| sequence > cutoff.sequence)
+            && self
+                .placements
+                .first_key_value()
+                .is_none_or(|(&placement, _)| placement > cutoff.placement)
     }
 
     fn is_reached(&self, target: Target) -> bool {
@@ -476,6 +580,7 @@ impl<B> SendState<B> {
                 GenerationProgress::InFlight {
                     messages: last.saturating_sub(self.processed_through),
                     requests: self.requests.range(..=last).count(),
+                    placements: self.placements.range(..=entry.cutoff.placement).count(),
                 }
             }
         }
@@ -527,7 +632,7 @@ impl<B> SendState<B> {
             match position {
                 Some(position) => self.target_waiters[position].1.waker.clone_from(waker),
                 None => {
-                    let new = self.new_waiter(waker);
+                    let new = self.new_waiter(waker, false);
                     *waiter = Some(new.id);
                     self.target_waiters.push((target, new));
                 }
@@ -654,6 +759,16 @@ impl<B> SendState<B> {
         Poll::Pending
     }
 
+    /// Waits until no more messages are accepted.
+    pub fn poll_closed(&mut self, waker: &Waker) -> Poll<TransportError> {
+        if let Some(error) = &self.closed {
+            return Poll::Ready(error.clone());
+        }
+        // These wakers are also called when the direction closes.
+        register(&mut self.request_waiters, waker);
+        Poll::Pending
+    }
+
     /// Returns whether no barrier can wait for this channel any more.
     pub fn is_finished(&self) -> bool {
         self.ended == Some(u64::MAX) && self.incomplete.is_empty() && self.failure.is_none()
@@ -726,6 +841,7 @@ impl<B> SendState<B> {
         self.failure.get_or_insert(error);
         self.wake_closed(wakes);
         wakes.extend(self.in_flight.iter_mut().filter_map(|m| m.waker.take()));
+        wakes.extend(self.placements.values_mut().filter_map(Option::take));
         wakes.extend(self.target_waiters.iter().map(|(_, w)| w.waker.clone()));
     }
 
@@ -935,6 +1051,70 @@ mod tests {
             }))
         ));
     }
+
+    #[test]
+    fn placements_count_for_cutoffs_and_generations() {
+        let mut state = SendState::new(1);
+        let mut wakes = WakeList::new();
+        try_send(&mut state).unwrap();
+        let first = state.add_placement();
+        state.on_wire(1);
+        // A placement alone needs no credit, but keeps its place in the order.
+        let mut message = None;
+        assert!(
+            state
+                .poll_reserve(&mut message, noop(), &mut wakes)
+                .is_pending()
+        );
+        let mut placement = None;
+        assert!(
+            state
+                .poll_place(&mut placement, noop(), &mut wakes)
+                .is_pending()
+        );
+        state.cancel_wait(message.unwrap(), &mut wakes);
+        assert!(
+            state
+                .poll_place(&mut placement, noop(), &mut wakes)
+                .is_ready()
+        );
+        let second = state.commit_placement().unwrap().unwrap();
+        let cutoff = Target::Cutoff(state.cutoff());
+        state.end_generation(0, &mut wakes);
+        assert!(state.poll_place(&mut None, noop(), &mut wakes).is_pending());
+        assert_eq!(state.commit_placement().unwrap(), None);
+
+        // The acknowledgement does not cover the placement.
+        ack(&mut state, 1).unwrap();
+        assert!(state.poll_processed(1, noop()).is_ready());
+        assert!(state.poll_placed(first, noop()).is_pending());
+        state.on_placed(second, &mut wakes);
+        assert!(state.poll_placed(second, noop()).is_ready());
+        assert!(!is_reached(&mut state, cutoff));
+        assert_eq!(
+            state.generation_progress(0),
+            GenerationProgress::InFlight {
+                messages: 0,
+                requests: 0,
+                placements: 1
+            }
+        );
+        state.on_message_placed(1, &mut wakes);
+        assert!(state.poll_placed(first, noop()).is_ready());
+        assert!(is_reached(&mut state, cutoff));
+        assert!(is_reached(&mut state, Target::Generation(0)));
+
+        // A failure ends the wait for a placement that is never reported.
+        let mut state = SendState::<()>::new(1);
+        let placement = state.commit_placement().unwrap().unwrap();
+        state.fail(TransportError::ChannelReset, &mut wakes);
+        assert!(matches!(
+            state.poll_placed(placement, noop()),
+            Poll::Ready(Err(TransportError::ChannelReset))
+        ));
+        assert!(state.commit_placement().is_err());
+    }
+
     #[test]
     fn generation_is_complete_when_it_ended_and_is_processed() {
         let mut state = SendState::new(8);
