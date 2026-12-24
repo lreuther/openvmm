@@ -44,6 +44,11 @@ before their implementation is connected end to end.
 * GetPcieRemovalStatus
 * AddVpciDevice
 * RemoveVpciDevice
+* StartMigration
+* CancelMigration
+* FinalizeMigration
+* GetMigrationStatus
+* WaitMigrationEvents
 * Quit
 
 ## ACPI PCIe hotplug
@@ -124,6 +129,52 @@ restored VM immediately; otherwise it is created paused.
 `kind` is required: `RESTORE_KIND_SAME_VM` if the restored VM is the VM that
 was saved, or `RESTORE_KIND_CLONE` if it is a new copy (e.g. from a template
 snapshot, or a rollback).
+
+## Live migration
+
+These calls move a running VM to another OpenVMM process. Read
+[Live Migration](../../architecture/openvmm/live-migration.md) first: a client
+that breaks its [rules](../../architecture/openvmm/live-migration.md#rules-for-clients)
+can run the VM twice. The sample client `migration_client` in
+`openvmm/migration/` implements the complete workflow.
+
+| Call | Node | Returns when |
+| --- | --- | --- |
+| `CreateVM` with `migration_destination` | Destination | Memory and partition exist. The VM waits for the migration |
+| `StartMigration` | Both, in any order | OpenVMM accepted the attempt |
+| `WaitMigrationEvents` | Both | An event exists, or the wait time ended |
+| `FinalizeMigration` | Both | The VM runs on this node, or its worker ended |
+| `CancelMigration` | Both | The transfer ended on this node |
+| `GetMigrationStatus` | Both | Immediately |
+
+Before you create a destination, check that `CapabilitiesVM` returns `migration`.
+An older version ignores `migration_destination`, and creates a normal VM.
+
+**Connections.** Establish the TCP connections, register the sockets with the
+[resource-passing protocol], and name them in `StartMigration`. An accepted
+request takes the sockets out of the registry. A request that fails a check leaves
+them there. After `ABORTED` or `INTERNAL`, establish new connections.
+
+**Events.** Call `WaitMigrationEvents` with the sequence number of the last event
+that you received. No event is lost if a connection breaks. The events of the
+latest attempt stay available until another attempt starts, another VM is
+created, or the process ends.
+
+**Early `RESUME`.** You can send `RESUME` to the destination at any time after
+`StartMigration`. It takes effect as soon as the transfer has succeeded. Only
+`CancelMigration` revokes it. A deadline ends only the wait.
+
+**Lost replies.** `GetMigrationStatus` shows whether a call took effect. Only
+`CancelMigration` can be repeated.
+
+**Errors.** The status of a failed call contains a `MigrationError` in its
+`details`, with a specific reason and each part that failed. The code is only a
+category. A gRPC client can limit the size of the details. `GetMigrationStatus`
+always returns the complete error of an attempt.
+
+**Other calls.** While a migration is active, and while the VM waits for one,
+calls that change the VM fail with `FAILED_PRECONDITION`. `TeardownVM` and `Quit`
+cancel the migration.
 
 ## Virtio-console file output
 

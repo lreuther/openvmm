@@ -29,7 +29,6 @@ members = [
   "petri/burette",
   "vmm_tests/vmm_perf",
   # live migration tooling
-  "openvmm/migration/migration_client",
   "openvmm/migration/migration_transport_harness",
   # hyper-v tooling
   "hyperv/tools/hypestv",
@@ -118,6 +117,7 @@ openvmm_resources = { path = "openvmm/openvmm_resources" }
 openvmm_ttrpc_vmservice = { path = "openvmm/openvmm_ttrpc_vmservice" }
 hypervisor_resources = { path = "openvmm/hypervisor_resources" }
 membacking = { path = "openvmm/membacking" }
+migration_client = { path = "openvmm/migration/migration_client" }
 migration_orchestration = { path = "openvmm/migration/migration_orchestration" }
 migration_transport = { path = "openvmm/migration/migration_transport" }
 migration_transport_conformance = { path = "openvmm/migration/migration_transport_conformance" }

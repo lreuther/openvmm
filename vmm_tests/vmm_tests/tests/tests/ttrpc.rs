@@ -11,6 +11,8 @@
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+#[cfg(any(target_os = "linux", windows))]
+mod migration;
 #[cfg(target_os = "linux")]
 mod snp;
 
@@ -3020,12 +3022,17 @@ async fn wait_for_block_device(
         .with_context(|| format!("waiting for /dev/{name}"))
 }
 
-/// Spawns `openvmm --rpc path=<socket_path>,transport=ttrpc --pidfile
-/// <pidfile_path>`, waits for it to signal readiness (by closing stdout),
-/// validates the pidfile, and connects a ttrpc client.
-///
-/// Returns the child process, a connected ttrpc client, and the stderr-pump
-/// task (which must be kept alive for the child's lifetime).
+/// How [`launch_openvmm_with`] runs OpenVMM.
+struct LaunchOptions<'a> {
+    /// The name of the log file for the standard error.
+    log_file: &'a str,
+    /// The protocols that OpenVMM accepts.
+    transport: &'a str,
+    /// Additional arguments.
+    arguments: &'a [&'a str],
+}
+
+/// Like [`launch_openvmm_with`], with a ttrpc endpoint.
 async fn launch_openvmm(
     driver: &DefaultDriver,
     log_source: &petri::PetriLogSource,
@@ -3033,15 +3040,54 @@ async fn launch_openvmm(
     socket_path: &Path,
     pidfile_path: &Path,
 ) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
-    tracing::info!(socket_path = %socket_path.display(), "launching OpenVMM with ttrpc");
+    let options = LaunchOptions {
+        log_file: "stderr",
+        transport: "ttrpc",
+        arguments: &[],
+    };
+    launch_openvmm_with(
+        driver,
+        log_source,
+        openvmm,
+        socket_path,
+        pidfile_path,
+        options,
+    )
+    .await
+}
+
+/// Spawns `openvmm --rpc path=<socket_path>,transport=<transport> --pidfile
+/// <pidfile_path>`, waits for it to signal readiness (by closing stdout),
+/// validates the pidfile, and connects a ttrpc client.
+///
+/// Returns the child process, a connected ttrpc client, and the stderr-pump
+/// task (which must be kept alive for the child's lifetime).
+async fn launch_openvmm_with(
+    driver: &DefaultDriver,
+    log_source: &petri::PetriLogSource,
+    openvmm: &ResolvedArtifact,
+    socket_path: &Path,
+    pidfile_path: &Path,
+    options: LaunchOptions<'_>,
+) -> anyhow::Result<(TestChild, mesh_rpc::Client, Task<anyhow::Result<()>>)> {
+    let LaunchOptions {
+        log_file,
+        transport,
+        arguments,
+    } = options;
+    tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
 
     let (stderr_read, stderr_write) = std::io::pipe()?;
     let (stdout_read, stdout_write) = std::io::pipe()?;
     let child = std::process::Command::new(openvmm)
         .arg("--rpc")
-        .arg(format!("path={},transport=ttrpc", socket_path.display()))
+        .arg(format!(
+            "path={},transport={transport}",
+            socket_path.display()
+        ))
         .arg("--pidfile")
         .arg(pidfile_path)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(stdout_write)
         .stderr(stderr_write)
@@ -3056,7 +3102,7 @@ async fn launch_openvmm(
     let stderr_task = driver.spawn(
         "stderr",
         petri::log_task(
-            log_source.log_file("stderr")?,
+            log_source.log_file(log_file)?,
             PolledPipe::new(driver, stderr_read)?,
             "openvmm stderr",
         ),
