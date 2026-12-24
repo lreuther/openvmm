@@ -189,6 +189,8 @@ guest memory of the destination, or prolong an outage.
   the convention of the crate `tracing-opentelemetry`, so an exporter needs no
   change of the transport. See [OpenVMM Logging][logging] for how to see the
   events, and for the effect on OpenTelemetry traces.
-- **Windows and macOS.** The tests ran only on Linux until now.
+- **Windows and macOS.** On Windows, the tests of the transport ran only by hand.
+  `control_frames_overtake_bulk_frames` of the TCP backend can fail there under
+  load. On macOS, no test ran until now.
 
 [logging]: ../../Guide/src/reference/openvmm/logging.md#metrics

@@ -153,6 +153,9 @@ closes the connection.
 - Resolving a name **duplicates** the resource; the registry entry stays valid.
   Deregistering, or closing the registering connection, does not invalidate a
   resource already handed to a running VM.
+- The sockets of `StartMigration` are an exception. A request that passes all
+  checks **takes** them, and their names are free afterwards. Other requests take
+  none of them.
 
 > *Rationale.* A global namespace is required because the ttrpc/gRPC connection
 > that creates a VM is separate from the connection that registered the
@@ -235,6 +238,7 @@ the RPC. Once the RPC succeeds, the name may be deregistered.
 | `FileDisk.resource_name` | Windows | whole physical disk handle opened for synchronous (non-overlapped) I/O, or VHD or VHDX handle opened with `OpenVirtualDisk` and attached for raw access |
 | `FileDisk.resource_name` | Linux | block device fd |
 | `VirtioFs.WindowsOptions.user_token_name` | Windows | access token that virtio-fs impersonates for host file access |
+| `TcpMigrationConnections.socket_names` | Windows, UNIX | connected TCP socket. On Windows, only a socket of the system provider |
 
 ## Wire format examples
 

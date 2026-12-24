@@ -16,6 +16,127 @@ Three components take part on each node:
 | Orchestration | `migration_orchestration` | Decides what to transfer and when, and when the other node may run the VM |
 | Transport | `migration_transport` | Moves guest memory and state. See [Live Migration Data Transport](./migration-transport.md) |
 
+## VMs that can migrate
+
+| Setting | Supported |
+| --- | --- |
+| Boot | Linux direct boot |
+| Memory | Fixed size, without a backing file or a NUMA configuration |
+| Devices | The built-in devices, and COM ports on a local socket |
+| Hosts | x86-64, Windows or Linux. Both nodes need the same hypervisor and the same build of OpenVMM |
+
+OpenVMM rejects everything else with the reason `UNSUPPORTED_VM`, and names each
+unsupported setting. This includes disks, network adapters, PCIe and isolation.
+A VM whose devices or memory size changed after its creation cannot migrate
+either.
+
+```admonish warning
+The nodes do not compare the features of their processors. If they differ, the
+guest can crash after the migration.
+```
+
+## How a migration works
+
+A *client*, for example a management service, controls both nodes with the
+[gRPC or ttrpc API](../../openvmm/management/grpc.md#live-migration). It
+establishes the TCP connections between the nodes, and passes the sockets to
+OpenVMM.
+
+```mermaid
+sequenceDiagram
+    participant S as Source
+    participant C as Client
+    participant D as Destination
+    C->>D: CreateVM(migration_destination)
+    C->>D: StartMigration(destination, sockets)
+    C->>S: StartMigration(source, sockets)
+    Note over S: Stops the VM
+    S->>D: Guest memory and state
+    S-->>C: OWNERSHIP_TRANSFER_READY
+    S->>D: Ready
+    D-->>C: OWNERSHIP_TRANSFER_READY
+    Note over C: Transfers the ownership<br/>of shared resources
+    C->>D: FinalizeMigration(RESUME)
+    Note over D: Runs the VM
+    S-->>C: TRANSFER_ENDED
+    C->>S: FinalizeMigration(STOP)
+```
+
+This version stops the VM first, and then transfers everything once. The time
+during which the VM does not run therefore grows with the memory size. The clock
+of the guest stands still during that time, so the guest should use NTP.
+
+The nodes do not need the client during the transfer. A client that lost its
+connection connects again, and continues with the migration ID.
+
+## Rules for clients
+
+After the connection between the nodes is lost, one node cannot know what happens
+on the other one. OpenVMM reports reliable facts, and the client decides.
+
+1. **Until the source reports `OWNERSHIP_TRANSFER_READY`, it continues the VM by
+   itself** after a failure or a cancellation. Afterwards, it only waits for
+   `FinalizeMigration`.
+2. **Resume the destination first.** Stop the source only after this succeeded,
+   and after the transfer has ended on the source. Until then, the source is the
+   way back.
+3. **Resume the source only with proof** that the VM never ran on the
+   destination, and cannot start there any more. Each of these is a proof:
+   - The client never sent `RESUME` to the destination, and will not send it.
+   - `RESUME` failed there, and the status shows `vm_has_run = false`.
+   - `CancelMigration` or `STOP` succeeded there, and the status shows
+     `vm_has_run = false`.
+
+```admonish danger
+OpenVMM cannot enforce the last two rules. A client that resumes both nodes runs
+the VM twice, which corrupts everything that the VM shares, such as its storage.
+```
+
+After the transfer, the client acts like this:
+
+| Destination | Source | Client |
+| --- | --- | --- |
+| Accepts `RESUME` | Waits, or its worker terminated | `RESUME` on the destination, then `STOP` on the source |
+| Failed | Continued the VM | Nothing |
+| Did not run the VM | Waits | `RESUME` on the source |
+| `RESUME` failed, `vm_has_run = true` | Waits | `STOP` on both nodes, then boot the VM again |
+
+The decision depends only on `allowed_actions` and `vm_has_run` in the status, not
+on the result or the error. A source can report a failure although the
+destination has everything, if only the last confirmation was lost.
+
+## Process modes
+
+| Mode | The VM worker crashes | The VM worker hangs |
+| --- | --- | --- |
+| `--rpc` | The RPC server ends, too. Treat it like a lost node | `STOP` fails after 2 minutes. End the process |
+| `--rpc --multi-process` | The client receives the end of the migration | OpenVMM ends the worker process, and `STOP` succeeds |
+
+Use `--multi-process` in production.
+
+OpenVMM asks the worker process to end. A process that is completely blocked
+cannot react, so `STOP` fails after 2.5 minutes. Then end OpenVMM and the worker
+process. On Windows, the worker process ends together with OpenVMM or earlier. On
+Linux, it can remain.
+
+If a client stops the VM during a migration, OpenVMM first tells the other node
+the reason. This delays the stop by up to 5 seconds if the other node does not
+react.
+
+## Security
+
+The connections are neither encrypted nor authenticated. The client must
+authenticate the other node before it passes the sockets, and must protect the
+network. A malicious source controls the memory and the state of the VM.
+
+Access to the management endpoint includes access to the guest memory, because
+`StartMigration` can send it to another computer.
+
+## Try it
+
+The sample client `migration_client` moves a VM between two OpenVMM processes. See
+[`openvmm/migration/README.md`](https://github.com/microsoft/openvmm/blob/main/openvmm/migration/README.md).
+
 ## Error reporting
 
 Each error of a live migration names its exact cause. A person who sees only the

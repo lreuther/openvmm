@@ -2,11 +2,11 @@
 
 The live migration data transport moves guest memory and device state between
 two hosts. It is a library, and it does not decide what to send or when to
-switch the VM to the other host. The component that uses it does that.
+switch the VM to the other host. The orchestration does that, see
+[Live Migration](./live-migration.md).
 
 ```admonish warning
-The transport is under development. OpenVMM contains it, but nothing uses it
-yet, so there is no live migration. The protocol between the hosts can still
+The transport is under development. The protocol between the hosts can still
 change without notice.
 ```
 
