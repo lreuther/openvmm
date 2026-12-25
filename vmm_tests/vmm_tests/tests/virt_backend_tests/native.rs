@@ -10,21 +10,25 @@ use petri::requirements::OpenVmmHypervisor;
 use petri::requirements::TestCaseRequirements;
 use petri::requirements::TestRequirement;
 use std::sync::OnceLock;
+use virt::Hv1;
 use virt::Hypervisor;
 use virt::Partition as _;
+use virt::PartitionMemoryMapper;
 
 pub(crate) struct Capabilities {
     pub(crate) time_control: bool,
     pub(crate) reset: bool,
     pub(crate) deadline: bool,
     pub(crate) hv1: bool,
+    pub(crate) dirty_tracking: bool,
+    pub(crate) monitor_page: bool,
 }
 
 // Probe the same enlightenment configuration used by the test, including
 // configuration-dependent restrictions such as MSHV Windows-guest reset.
 fn probe<H: Hypervisor>(mut hv: H, hv1: bool) -> anyhow::Result<Capabilities>
 where
-    H::Partition: virt::Partition,
+    H::Partition: virt::Partition + PartitionMemoryMapper + Hv1,
 {
     let mut pool = pal_async::DefaultPool::new();
     let driver = pool.driver();
@@ -36,6 +40,11 @@ where
             reset: partition.supports_reset().is_some(),
             deadline: partition.caps().tsc_deadline,
             hv1: partition.caps().hv1,
+            dirty_tracking: partition.dirty_tracking().is_some(),
+            monitor_page: hv1
+                && partition
+                    .synic()
+                    .is_ok_and(|synic| synic.monitor_support().is_some()),
         })
     })
 }
@@ -112,14 +121,29 @@ macro_rules! backend_test {
         $crate::native::backend_test!($test, hv1: false, requires: [$($requirement),*]);
     };
     ($test:ident, hv1: $hv1:literal, requires: [$($requirement:ident),* $(,)?]) => {
-        #[cfg(target_os = "linux")]
-        $crate::native::backend_test!(@backend kvm, $test, $hv1, [$($requirement),*]);
-        #[cfg(target_os = "linux")]
-        $crate::native::backend_test!(@backend mshv, $test, $hv1, [$($requirement),*]);
-        #[cfg(windows)]
-        $crate::native::backend_test!(@backend whp, $test, $hv1, [$($requirement),*]);
+        $crate::native::backend_test!(@all $test, $hv1, [$($requirement),*], async |driver, mut hv| {
+            use virt::BindProcessor as _;
+            let fixture = $crate::fixture::Fixture::new(driver).await?;
+            let (partition, mut binder) = fixture.build(&mut hv, $hv1)?;
+            let mut processor = binder.bind()?;
+            $test(&partition, &mut processor)
+        });
     };
-    (@backend $backend:ident, $test:ident, $hv1:literal, [$($requirement:ident),*]) => {
+    // The function creates its partitions.
+    ($test:ident, creates_partition, hv1: $hv1:literal, requires: [$($requirement:ident),* $(,)?]) => {
+        $crate::native::backend_test!(@all $test, $hv1, [$($requirement),*], async |driver, mut hv| {
+            $test(driver, &mut hv).await
+        });
+    };
+    (@all $test:ident, $hv1:literal, [$($requirement:ident),*], $run:expr) => {
+        #[cfg(target_os = "linux")]
+        $crate::native::backend_test!(@backend kvm, $test, $hv1, [$($requirement),*], $run);
+        #[cfg(target_os = "linux")]
+        $crate::native::backend_test!(@backend mshv, $test, $hv1, [$($requirement),*], $run);
+        #[cfg(windows)]
+        $crate::native::backend_test!(@backend whp, $test, $hv1, [$($requirement),*], $run);
+    };
+    (@backend $backend:ident, $test:ident, $hv1:literal, [$($requirement:ident),*], $run:expr) => {
         petri::multitest!(vec![
             $crate::native::$backend::test(
                 concat!(stringify!($backend), "::", stringify!($test)),
@@ -130,13 +154,7 @@ macro_rules! backend_test {
                         let _ = caps;
                         true $(&& caps.$requirement)*
                     }),
-                async |driver, mut hv| {
-                    use virt::BindProcessor as _;
-                    let fixture = $crate::fixture::Fixture::new(driver).await?;
-                    let (partition, mut binder) = fixture.build(&mut hv, $hv1)?;
-                    let mut processor = binder.bind()?;
-                    $test(&partition, &mut processor)
-                },
+                $run,
             ),
         ]);
     };

@@ -841,10 +841,14 @@ impl virt::ProtoPartition for KvmProtoPartition<'_> {
             }
         };
 
+        let supports_dirty_log = self.vm.enable_manual_dirty_log()?;
+
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
             memory: Default::default(),
             memory_backing_mode: KvmMemoryBackingMode::Userspace,
+            supports_dirty_log,
+            vm_ends: false.into(),
             ram_ranges: config
                 .mem_layout
                 .ram()

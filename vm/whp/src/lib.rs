@@ -593,6 +593,25 @@ impl Partition {
         unsafe { check_hresult(api::WHvUnmapGpaRange(self.handle, addr, size)) }
     }
 
+    /// Returns which pages changed since the last call, with one bit for each page,
+    /// and resets this record. All of the range must be mapped with
+    /// [`abi::WHvMapGpaRangeFlagTrackDirtyPages`].
+    ///
+    /// When this returns, all processors record each new write.
+    pub fn query_dirty_bitmap(&self, addr: u64, size: u64, bitmap: &mut [u64]) -> Result<()> {
+        assert!(bitmap.len() as u64 * 64 >= size.div_ceil(4096));
+        // SAFETY: the bitmap has space for all pages.
+        unsafe {
+            check_hresult(api::WHvQueryGpaRangeDirtyBitmap(
+                self.handle,
+                addr,
+                size,
+                bitmap.as_mut_ptr(),
+                size_of_val(bitmap).try_into().unwrap(),
+            ))
+        }
+    }
+
     pub fn populate_ranges(
         &self,
         ranges: &[abi::WHV_MEMORY_RANGE_ENTRY],

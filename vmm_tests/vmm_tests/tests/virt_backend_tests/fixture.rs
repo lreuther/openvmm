@@ -1,11 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Shared single-VP fixture without mapped RAM or VP execution.
+//! Shared fixture without mapped RAM or VP execution.
 
 use anyhow::Context as _;
 use guestmem::GuestMemory;
 use pal_async::DefaultDriver;
+use std::sync::Arc;
 use virt::BindProcessor;
 use virt::Hypervisor;
 use virt::Partition;
@@ -22,23 +23,36 @@ pub(crate) struct Fixture {
     topology: ProcessorTopology,
     memory_layout: MemoryLayout,
     memory: GuestMemory,
+    fault_resolver: Option<Arc<dyn virt::ResolveMemoryFault>>,
     time_source: VmTimeSource,
     _keeper: VmTimeKeeper,
 }
 
 impl Fixture {
     pub(crate) async fn new(driver: DefaultDriver) -> anyhow::Result<Self> {
-        let topology = TopologyBuilder::new_x86()
-            .x2apic(X2ApicState::Supported)
-            .build(1)?;
         let memory_layout = MemoryLayout::new(4096, &[], &[], &[], None)?;
         let memory = GuestMemory::allocate(4096);
+        Self::with_memory(driver, 1, memory_layout, memory, None).await
+    }
+
+    /// Creates a fixture with several VPs. The caller maps the memory.
+    pub(crate) async fn with_memory(
+        driver: DefaultDriver,
+        vps: u32,
+        memory_layout: MemoryLayout,
+        memory: GuestMemory,
+        fault_resolver: Option<Arc<dyn virt::ResolveMemoryFault>>,
+    ) -> anyhow::Result<Self> {
+        let topology = TopologyBuilder::new_x86()
+            .x2apic(X2ApicState::Supported)
+            .build(vps)?;
         let keeper = VmTimeKeeper::new(&driver, VmTime::from_100ns(0));
         let time_source = keeper.builder().build(&driver).await?;
         Ok(Self {
             topology,
             memory_layout,
             memory,
+            fault_resolver,
             time_source,
             _keeper: keeper,
         })
@@ -52,6 +66,22 @@ impl Fixture {
     where
         H::Partition: Partition,
     {
+        let (partition, binders) = self.build_with_vps(hv, hv1)?;
+        let [binder] = binders
+            .try_into()
+            .ok()
+            .context("backend contract tests require exactly one VP")?;
+        Ok((partition, binder))
+    }
+
+    pub(crate) fn build_with_vps<'a, H: Hypervisor>(
+        &'a self,
+        hv: &'a mut H,
+        hv1: bool,
+    ) -> anyhow::Result<(H::Partition, Vec<impl 'static + BindProcessor + Send>)>
+    where
+        H::Partition: Partition,
+    {
         let proto = hv.new_partition(virt::ProtoPartitionConfig {
             processor_topology: &self.topology,
             hv_config: hv1.then_some(virt::HvConfig {
@@ -62,17 +92,12 @@ impl Fixture {
             isolation: virt::ProtoPartitionIsolation::None,
             nested_virt: false,
         })?;
-        let (partition, binders) = proto.build(virt::PartitionConfig {
+        Ok(proto.build(virt::PartitionConfig {
             mem_layout: &self.memory_layout,
             guest_memory: &self.memory,
             cpuid: &[],
             vtl0_alias_map: None,
-            fault_resolver: None,
-        })?;
-        let [binder] = binders
-            .try_into()
-            .ok()
-            .context("backend contract tests require exactly one VP")?;
-        Ok((partition, binder))
+            fault_resolver: self.fault_resolver.clone(),
+        })?)
     }
 }

@@ -49,6 +49,8 @@ mod ioctl {
     #[cfg(target_arch = "x86_64")]
     ioctl_readwrite!(kvm_get_supported_hv_cpuid, KVMIO, 0xc1, kvm_cpuid2);
     ioctl_write_int_bad!(kvm_create_vcpu, request_code_none!(KVMIO, 0x41));
+    ioctl_write_ptr!(kvm_get_dirty_log, KVMIO, 0x42, kvm_dirty_log);
+    ioctl_readwrite!(kvm_clear_dirty_log, KVMIO, 0xc0, kvm_clear_dirty_log);
     ioctl_write_ptr!(
         kvm_set_user_memory_region,
         KVMIO,
@@ -248,6 +250,28 @@ pub struct KvmArmRmiPopulate {
     pub reserved: u32,
 }
 
+/// The options of a memory slot.
+#[derive(Debug, Copy, Clone, Default)]
+pub struct SlotOptions {
+    /// The guest cannot write the memory.
+    pub readonly: bool,
+    /// KVM logs which pages change.
+    pub log_dirty_pages: bool,
+}
+
+impl SlotOptions {
+    fn flags(self) -> u32 {
+        let mut flags = 0;
+        if self.readonly {
+            flags |= KVM_MEM_READONLY;
+        }
+        if self.log_dirty_pages {
+            flags |= KVM_MEM_LOG_DIRTY_PAGES;
+        }
+        flags
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("failed to open /dev/kvm")]
@@ -256,6 +280,10 @@ pub enum Error {
     SignalMsi(#[source] nix::Error),
     #[error("SetMemoryRegion")]
     SetMemoryRegion(#[source] nix::Error),
+    #[error("GetDirtyLog")]
+    GetDirtyLog(#[source] nix::Error),
+    #[error("ClearDirtyLog")]
+    ClearDirtyLog(#[source] nix::Error),
     #[error("SetMemoryAttributes")]
     SetMemoryAttributes(#[source] nix::Error),
     #[error("CreateGuestMemfd")]
@@ -418,6 +446,10 @@ unsafe impl Sync for VpPtr {}
 #[derive(Debug)]
 pub struct Kvm(File);
 
+/// A query of the log of changed pages does not reset it, and all pages of a new
+/// log are changed.
+const MANUAL_DIRTY_LOG: u32 = KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE | KVM_DIRTY_LOG_INITIALLY_SET;
+
 impl Kvm {
     /// Opens `/dev/kvm`.
     pub fn new() -> Result<Self> {
@@ -428,6 +460,15 @@ impl Kvm {
             .map_err(Error::OpenKvm)?;
 
         Ok(Self(kvm))
+    }
+
+    /// Returns whether VMs can have logs of their changed pages that a query does
+    /// not reset. See [`Partition::enable_manual_dirty_log`].
+    pub fn supports_manual_dirty_log(&self) -> Result<bool> {
+        let supported = self
+            .check_extension(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2)
+            .map_err(Error::CheckExtension)?;
+        Ok(supported as u32 & MANUAL_DIRTY_LOG == MANUAL_DIRTY_LOG)
     }
 
     /// Returns the CPUID values that are supported by the hypervisor.
@@ -838,6 +879,33 @@ impl Partition {
         Ok(())
     }
 
+    /// Lets [`Self::clear_dirty_log`] reset the logs of the changed pages, instead of
+    /// each query. This has no effect until a slot has a log. In a new log, all
+    /// pages are changed.
+    ///
+    /// Returns false if the kernel does not support this.
+    pub fn enable_manual_dirty_log(&self) -> Result<bool> {
+        let supported = self
+            .check_extension(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2)
+            .map_err(Error::CheckExtension)?;
+        if supported as u32 & MANUAL_DIRTY_LOG != MANUAL_DIRTY_LOG {
+            return Ok(false);
+        }
+        // SAFETY: Calling IOCTL as documented, with no special requirements.
+        unsafe {
+            ioctl::kvm_enable_cap(
+                self.vm.as_raw_fd(),
+                &kvm_enable_cap {
+                    cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
+                    args: [MANUAL_DIRTY_LOG.into(), 0, 0, 0],
+                    ..Default::default()
+                },
+            )
+            .map_err(|err| Error::EnableCap("manual_dirty_log_protect2", err))?;
+        }
+        Ok(true)
+    }
+
     /// Set the VCPU index of the BSP. This must be called before any VCPUs are
     /// created.
     #[cfg(target_arch = "x86_64")]
@@ -942,11 +1010,11 @@ impl Partition {
         data: *mut u8,
         size: usize,
         addr: u64,
-        readonly: bool,
+        options: SlotOptions,
     ) -> Result<()> {
         let region = kvm_userspace_memory_region {
             slot,
-            flags: if readonly { KVM_MEM_READONLY } else { 0 },
+            flags: options.flags(),
             guest_phys_addr: addr,
             memory_size: size as u64,
             userspace_addr: data as usize as u64,
@@ -976,7 +1044,7 @@ impl Partition {
         data: *mut u8,
         size: usize,
         addr: u64,
-        readonly: bool,
+        options: SlotOptions,
         guest_memfd: Option<(&File, u64)>,
     ) -> Result<()> {
         let (guest_memfd, guest_memfd_offset, guest_memfd_flag) = guest_memfd
@@ -984,7 +1052,7 @@ impl Partition {
             .unwrap_or((0, 0, 0));
         let region = kvm_userspace_memory_region2 {
             slot,
-            flags: if readonly { KVM_MEM_READONLY } else { 0 } | guest_memfd_flag,
+            flags: options.flags() | guest_memfd_flag,
             guest_phys_addr: addr,
             memory_size: size as u64,
             userspace_addr: data as usize as u64,
@@ -998,6 +1066,58 @@ impl Partition {
         unsafe {
             ioctl::kvm_set_user_memory_region2(self.vm.as_raw_fd(), &region)
                 .map_err(Error::SetMemoryRegion)?;
+        }
+        Ok(())
+    }
+
+    /// Copies the log of the changed pages of a slot, with one bit for each page.
+    /// This does not reset the log. [`Self::enable_manual_dirty_log`] must have
+    /// enabled this mode.
+    ///
+    /// # Safety
+    ///
+    /// `bitmap` must have a bit for each page of the slot.
+    pub unsafe fn get_dirty_log(&self, slot: u32, bitmap: &mut [u64]) -> Result<()> {
+        let log = kvm_dirty_log {
+            slot,
+            __bindgen_anon_1: kvm_dirty_log__bindgen_ty_1 {
+                dirty_bitmap: bitmap.as_mut_ptr().cast(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: the caller guarantees that KVM does not write behind the end of
+        // the bitmap.
+        unsafe {
+            ioctl::kvm_get_dirty_log(self.vm.as_raw_fd(), &log).map_err(Error::GetDirtyLog)?;
+        }
+        Ok(())
+    }
+
+    /// Resets the log for the pages whose bit is set in `bitmap`. When this
+    /// returns, all processors log each new write to these pages.
+    ///
+    /// Bit 0 is `first_page`, relative to the slot. This must be a multiple of 64,
+    /// and also `pages`, except at the end of the slot.
+    pub fn clear_dirty_log(
+        &self,
+        slot: u32,
+        first_page: u64,
+        pages: u32,
+        bitmap: &[u64],
+    ) -> Result<()> {
+        assert!(bitmap.len() * 64 >= pages as usize);
+        let mut log = kvm_clear_dirty_log {
+            slot,
+            num_pages: pages,
+            first_page,
+            __bindgen_anon_1: kvm_clear_dirty_log__bindgen_ty_1 {
+                dirty_bitmap: bitmap.as_ptr().cast_mut().cast(),
+            },
+        };
+        // SAFETY: the bitmap contains all pages, and KVM only reads it.
+        unsafe {
+            ioctl::kvm_clear_dirty_log(self.vm.as_raw_fd(), &mut log)
+                .map_err(Error::ClearDirtyLog)?;
         }
         Ok(())
     }

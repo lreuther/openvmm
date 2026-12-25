@@ -69,6 +69,7 @@
 // UNSAFETY: Mapping guest and device memory and implementing raw memory access traits.
 #![expect(unsafe_code)]
 
+mod change_tracker;
 mod mapping_manager;
 mod memory_manager;
 mod partition_mapper;
@@ -95,6 +96,11 @@ mod sys {
 /// On Unix, this is an empty (uninhabitable) enum.
 pub type RemoteProcess = sys::RemoteProcess;
 
+pub use change_tracker::ChangeTracker;
+pub use change_tracker::ChangeTracking;
+pub use change_tracker::ChangeTrackingError;
+pub use change_tracker::CollectedPages;
+pub use change_tracker::PassEstimate;
 pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
 pub use memory_manager::DeviceMemoryMapper;
@@ -104,6 +110,7 @@ pub use memory_manager::GuestMemoryManager;
 pub use memory_manager::MemoryBuildError;
 pub use memory_manager::PartitionAttachError;
 pub use memory_manager::RamBackingRequest;
+pub use memory_manager::RamProperties;
 pub use memory_manager::RamVisibility;
 pub use memory_manager::RamVisibilityControl;
 pub use memory_manager::SharedMemoryBacking;

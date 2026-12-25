@@ -3408,6 +3408,8 @@ dependencies = [
  "criterion",
  "guestmem_core",
  "inspect",
+ "loom",
+ "memory_range",
  "minircu",
  "pal_event",
  "parking_lot",
@@ -4827,6 +4829,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tracing",
  "virt",
+ "virt_support_dirty_tracking",
  "vmcore",
  "windows-sys 0.61.0",
 ]
@@ -10603,6 +10606,7 @@ dependencies = [
  "libc",
  "memory_range",
  "open_enum",
+ "pal_async",
  "pal_event",
  "parking_lot",
  "pci_core",
@@ -10741,6 +10745,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virt_support_dirty_tracking"
+version = "0.0.0"
+dependencies = [
+ "guestmem",
+ "memory_range",
+ "parking_lot",
+ "test_with_tracing",
+ "virt",
+]
+
+[[package]]
 name = "virt_support_gic"
 version = "0.0.0"
 dependencies = [
@@ -10798,6 +10813,7 @@ dependencies = [
  "pci_core",
  "range_map_vec",
  "sparse_mmap",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10805,6 +10821,7 @@ dependencies = [
  "virt",
  "virt_support_aarch64emu",
  "virt_support_apic",
+ "virt_support_dirty_tracking",
  "virt_support_x86emu",
  "vm_topology",
  "vmcore",
@@ -11835,6 +11852,7 @@ dependencies = [
  "inspect_proto",
  "jiff",
  "kmsg",
+ "membacking",
  "memory_range",
  "mesh",
  "mesh_rpc",
@@ -11870,6 +11888,7 @@ dependencies = [
  "virt",
  "virt_kvm",
  "virt_mshv",
+ "virt_support_dirty_tracking",
  "virt_whp",
  "virtio_resources",
  "vm_resource",

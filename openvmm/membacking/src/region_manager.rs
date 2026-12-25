@@ -17,6 +17,7 @@ use crate::memory_manager::dynamic_ram::RamRequest;
 use crate::partition_mapper::PartitionMapper;
 use anyhow::Context as _;
 use futures::StreamExt;
+use guestmem::write_log::UntrackedAccess;
 use inspect::Inspect;
 use inspect::InspectMut;
 use memory_range::MemoryRange;
@@ -1041,12 +1042,14 @@ impl RegionManagerClient {
 #[derive(Clone)]
 pub struct DmaMapperClient {
     req_send: mesh::Sender<RegionRequest>,
+    untracked: UntrackedAccess,
 }
 
 impl DmaMapperClient {
-    pub(crate) fn new(region_manager: &RegionManagerClient) -> Self {
+    pub(crate) fn new(region_manager: &RegionManagerClient, untracked: UntrackedAccess) -> Self {
         Self {
             req_send: region_manager.req_send.clone(),
+            untracked,
         }
     }
 
@@ -1072,12 +1075,19 @@ impl DmaMapperClient {
     /// the caller must clean up by dropping the [`DmaTarget`] (e.g., closing
     /// the VFIO container fd).
     ///
+    /// `user` names the target in [`GuestMemoryManager::untracked_access`],
+    /// because nobody sees when its devices write the memory.
+    ///
     /// Returns a [`DmaMapperHandle`] that removes the mapper when dropped.
+    ///
+    /// [`GuestMemoryManager::untracked_access`]: crate::GuestMemoryManager::untracked_access
     pub async fn add_dma_mapper(
         &self,
+        user: &str,
         target: Arc<dyn DmaTarget>,
         needs_fd: bool,
     ) -> anyhow::Result<DmaMapperHandle> {
+        self.untracked.record(user);
         let id = self
             .req_send
             .call(
@@ -1214,6 +1224,8 @@ mod tests {
     use crate::region_manager::RegionId;
     use crate::region_manager::RegionMappingParams;
     use crate::region_manager::RegionParams;
+    use guestmem::MemoryMapper;
+    use hvdef::Vtl;
     use memory_range::MemoryRange;
     use pal_async::async_test;
     use pal_async::task::Spawn;
@@ -1230,6 +1242,7 @@ mod tests {
         Unmap(MemoryRange),
     }
 
+    #[derive(Default)]
     struct RecordingPartition {
         events: Mutex<Vec<PartitionEvent>>,
     }
@@ -1480,7 +1493,7 @@ mod tests {
             manager
                 .dma_mapper_client()
                 .unwrap()
-                .add_dma_mapper(target.clone(), false)
+                .add_dma_mapper("test", target.clone(), false)
                 .await
                 .is_err()
         );
@@ -1491,9 +1504,71 @@ mod tests {
                 .guest_memory()
                 .await
                 .unwrap()
-                .sharing()
+                .sharing("test")
                 .is_none()
         );
+    }
+
+    /// Everything that can write the memory without a mark in the write log.
+    #[async_test]
+    async fn untracked_access_is_recorded(_spawn: impl Spawn) {
+        const SIZE: u64 = 0x200000;
+        let partition =
+            || -> Arc<dyn PartitionMemoryMap> { Arc::new(RecordingPartition::default()) };
+        let ram = || crate::RamBackingRequest::new(vec![MemoryRange::new(0..SIZE)]);
+        let mut manager = crate::GuestMemoryBuilder::new()
+            .add_backing(ram())
+            .build(SIZE)
+            .await
+            .unwrap();
+        let memory = manager.client().guest_memory().await.unwrap();
+        manager
+            .attach_partition(Vtl::Vtl0, &partition(), None, None, true)
+            .await
+            .unwrap();
+        let section = sparse_mmap::alloc_shared_memory(0x10000, "test").unwrap();
+        let mapper = manager.device_memory_mapper();
+        let (_control, region) = mapper.new_region(0x10000, "rom".into()).unwrap();
+        region.map(0, &section, 0, 0x10000, false).unwrap();
+        let mut expected = Vec::new();
+        let mut check = |manager: &crate::GuestMemoryManager, user: Option<&str>| {
+            expected.extend(user.map(String::from));
+            expected.sort();
+            assert_eq!(manager.untracked_access().users(), expected);
+        };
+        // The usual access of a device is not recorded.
+        memory.write_plain(0, &1_u64).unwrap();
+        check(&manager, None);
+
+        let (_control, region) = mapper.new_region(0x10000, "bar".into()).unwrap();
+        region.map(0, &section, 0, 0x10000, true).unwrap();
+        check(&manager, Some("device memory bar"));
+        memory.full_mapping("driver").unwrap();
+        check(&manager, Some("driver"));
+        let target = Arc::new(RecordingDmaTarget::default());
+        let client = manager.dma_mapper_client().unwrap();
+        let handle = client.add_dma_mapper("device", target, false).await;
+        // A device can still write after its handle is gone.
+        drop(handle.unwrap());
+        check(&manager, Some("device"));
+        manager
+            .attach_partition(Vtl::Vtl2, &partition(), None, None, true)
+            .await
+            .unwrap();
+        check(&manager, Some("partition of Vtl2"));
+
+        let mut manager = crate::GuestMemoryBuilder::new()
+            .add_backing(ram())
+            .pin_mappings(true)
+            .build(SIZE)
+            .await
+            .unwrap();
+        assert!(manager.untracked_access().users().is_empty());
+        manager
+            .attach_partition(Vtl::Vtl0, &partition(), None, None, true)
+            .await
+            .unwrap();
+        assert_eq!(manager.untracked_access().users(), ["assigned device"]);
     }
 
     /// Records map/unmap calls for test assertions.

@@ -8,6 +8,7 @@
 //! Windows process, but the intention is that this code could be moved to a new
 //! crate and used for any underlying virt implementation.
 
+use super::MapFlags;
 use super::MemoryMapper;
 use super::SimpleMemoryMap;
 use super::VtlAccess;
@@ -152,9 +153,14 @@ impl VtlMemoryMapper {
             "map_deferred_internal"
         );
         let process = process.as_ref().map(|owned| owned.as_handle());
+        let flags = MapFlags {
+            writable: *writable,
+            executable: *exec,
+            track_changes: false,
+        };
         // SAFETY: The caller must guarantee these values are a valid mapping
         // call.
-        unsafe { partition.map_range(process, *data, *size, *addr, *writable, *exec) }
+        unsafe { partition.map_range(process, *data, *size, *addr, flags) }
     }
 }
 
@@ -171,6 +177,11 @@ fn map_subset(
     exec: bool,
     allowed_ranges: impl Iterator<Item = RangeInclusive<u64>>,
 ) -> anyhow::Result<RangeMap<u64, ()>> {
+    let flags = MapFlags {
+        writable,
+        executable: exec,
+        track_changes: false,
+    };
     let total_range_inclusive = addr..=(addr + size as u64 - 1);
     let mut unmapped_ranges: RangeMap<u64, ()> = RangeMap::new();
     unmapped_ranges.insert(total_range_inclusive, ());
@@ -197,7 +208,7 @@ fn map_subset(
                 let allowed_data = data.add(offset);
 
                 tracing::trace!(allowed_base, len, "mapping allowed range");
-                partition.map_range(process, allowed_data, len, allowed_base, writable, exec)?
+                partition.map_range(process, allowed_data, len, allowed_base, flags)?
             }
 
             if removed_start < allowed_base {
@@ -318,10 +329,15 @@ impl MemoryMapper for VtlMemoryMapper {
                 mapped_ranges,
                 reset_state: _,
             } => {
+                let flags = MapFlags {
+                    writable,
+                    executable: exec,
+                    track_changes: false,
+                };
                 // SAFETY: caller guarantees `data` is a valid pointer
                 // describing `size` bytes until this range is unmapped.
                 unsafe {
-                    partition.map_range(process, data, size, addr, writable, exec)?;
+                    partition.map_range(process, data, size, addr, flags)?;
                 }
 
                 // Remove existing ranges that overlap with this new mapped
@@ -655,8 +671,11 @@ impl MemoryMapper for VtlMemoryMapper {
                             data,
                             mapping_size,
                             base_addr,
-                            writeable,
-                            exec,
+                            MapFlags {
+                                writable: writeable,
+                                executable: exec,
+                                track_changes: false,
+                            },
                         )?;
                     }
 
@@ -849,8 +868,11 @@ impl MemoryMapper for VtlMemoryMapper {
                             mapping_data,
                             len,
                             mapping_base,
-                            mapping.writable,
-                            mapping.exec,
+                            MapFlags {
+                                writable: mapping.writable,
+                                executable: mapping.exec,
+                                track_changes: false,
+                            },
                         )?
                     }
 

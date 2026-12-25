@@ -69,6 +69,8 @@ use guestmem::cached::CacheBacking;
 use guestmem::cached::CacheInvalidation;
 use guestmem::cached::CacheMapping;
 use guestmem::cached::CachePermissions;
+use guestmem::write_log::UntrackedAccess;
+use guestmem::write_log::WriteLog;
 use inspect::Inspect;
 use inspect_counters::SharedCounter;
 use memory_range::MemoryRange;
@@ -138,6 +140,9 @@ pub(crate) enum MapperRole {
 pub(crate) struct VaMapperConfig {
     pub eager: bool,
     pub role: MapperRole,
+    /// If set, the mapper records the writes of this process, and names the users
+    /// that it cannot see here.
+    pub untracked: Option<UntrackedAccess>,
     pub supports_locking: bool,
     pub supports_reclaim: bool,
 }
@@ -243,6 +248,8 @@ impl Inspect for VaMapper {
 #[derive(Debug)]
 struct MapperInner {
     mapping: SparseMapping,
+    /// Records the writes of this process. Only the primary mapper has one.
+    write_log: Option<Arc<WriteLog>>,
     /// Waiters for lazy mapping requests. `None` after the mapper task exits.
     waiters: Mutex<Option<Vec<MapWaiter>>>,
     /// Index of active mappings recorded as they are established, keyed by GPA.
@@ -1258,6 +1265,7 @@ impl VaMapper {
         let VaMapperConfig {
             eager,
             role,
+            untracked,
             supports_locking,
             supports_reclaim,
         } = config;
@@ -1294,8 +1302,15 @@ impl VaMapper {
 
         let (send, req_recv) = mesh::channel();
 
+        let write_log = untracked
+            .filter(|_| mapping.is_local())
+            .zip(NonNull::new(mapping.as_ptr().cast()))
+            .map(|(untracked, base)| {
+                Arc::new(WriteLog::new(base, mapping.len() as u64, untracked))
+            });
         let inner = Arc::new(MapperInner {
             mapping,
+            write_log,
             waiters: Mutex::new(Some(Vec::new())),
             mappings: mapping_state::MappingState::new(supports_reclaim),
             eager: AtomicBool::new(eager),
@@ -1465,6 +1480,10 @@ unsafe impl GuestMemoryAccess for VaMapper {
 
     fn max_address(&self) -> u64 {
         self.inner.mapping.len() as u64
+    }
+
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        self.inner.write_log.clone()
     }
 
     fn cache_backing(&self) -> Option<CacheBacking> {
@@ -1776,6 +1795,7 @@ mod tests {
         let mapper = Arc::new(VaMapper {
             inner: Arc::new(MapperInner {
                 mapping,
+                write_log: None,
                 waiters: Mutex::new(Some(Vec::new())),
                 mappings: mapping_state::MappingState::default(),
                 eager: AtomicBool::new(true),
@@ -1975,7 +1995,7 @@ mod tests {
         for memory in [&gm, &range] {
             assert!(!memory.supports_user_lock());
             assert!(!memory.supports_kernel_lock());
-            assert!(memory.full_mapping().is_none());
+            assert!(memory.full_mapping("test").is_none());
             for access in [guestmem::AccessType::Read, guestmem::AccessType::Write] {
                 assert!(memory.lock_kernel_gpns(access, &[0]).is_err());
                 assert!(memory.lock_kernel_gpns(access, &[]).is_err());
@@ -1998,9 +2018,9 @@ mod tests {
         record(&mapper, 3 * page, 4 * page, true);
         let gm = GuestMemory::new("scoped", mapper.clone());
         let range = gm.subrange(0, page, false).unwrap();
-        assert!(gm.full_mapping().is_none());
+        assert!(gm.full_mapping("test").is_none());
         let host = install_test_host(&mapper);
-        assert!(gm.full_mapping().is_none());
+        assert!(gm.full_mapping("test").is_none());
         assert!(!gm.supports_kernel_lock());
         assert!(!gm.supports_user_lock());
         gm.read_at(page - 1, &mut [0; 2]).unwrap();

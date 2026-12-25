@@ -513,11 +513,14 @@ impl VirtioDevice for VhostUserFrontend {
         // connection-scoped, not device-scoped), and the guest memory
         // backing doesn't change for the lifetime of the connection.
         if !self.mem_table_sent {
-            let sharing = resources.guest_memory.sharing().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "vhost-user requires file-backed guest memory (sharing() returned None)"
-                )
-            })?;
+            let sharing = resources
+                .guest_memory
+                .sharing("vhost-user backend")
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "vhost-user requires file-backed guest memory (sharing() returned None)"
+                    )
+                })?;
             let exported_regions = sharing
                 .get_regions()
                 .await

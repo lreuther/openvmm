@@ -9,6 +9,7 @@ pub(crate) mod dynamic_ram;
 pub use device_memory::DeviceMemoryMapper;
 
 use crate::RemoteProcess;
+use crate::change_tracker::ChangeTracking;
 use crate::mapping_manager::FileMappingMode;
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
@@ -23,6 +24,8 @@ use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
 use crate::region_manager::RegionManager;
 use guestmem::GuestMemory;
+use guestmem::GuestMemoryAccess;
+use guestmem::write_log::UntrackedAccess;
 use hvdef::Vtl;
 use inspect::Inspect;
 use memory_range::MemoryRange;
@@ -33,6 +36,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use thiserror::Error;
+use virt::dirty_tracking::DirtyTracking;
 
 /// The OpenVMM memory manager.
 #[derive(Debug, Inspect)]
@@ -67,6 +71,18 @@ pub struct GuestMemoryManager {
     dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
 }
 
+/// Properties of the RAM that matter for whoever tracks its changes.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RamProperties {
+    /// A part of the RAM is in an object that existed before, e.g. a file. Others
+    /// can write it.
+    pub existing: bool,
+    /// A part of the RAM uses huge pages that the caller requested.
+    pub hugepages: bool,
+    /// The host can take RAM from the VM.
+    pub reclaimable: bool,
+}
+
 /// A single RAM backing allocation — one memfd or anonymous region.
 #[derive(Debug)]
 struct RamBacking {
@@ -77,6 +93,10 @@ struct RamBacking {
     file_mapping_mode: FileMappingMode,
     /// GPA ranges covered by this backing.
     ranges: Vec<MemoryRange>,
+    /// The caller provided the memory object.
+    existing: bool,
+    /// The caller requested huge pages.
+    hugepages: bool,
     /// Prefetch pages at build time.
     prefetch: bool,
     /// THP is enabled for this backing.
@@ -674,6 +694,7 @@ impl GuestMemoryBuilder {
         let mut backings = Vec::with_capacity(num_backings);
         for (i, req) in backing_requests.into_iter().enumerate() {
             let size: u64 = req.ranges.iter().map(|r| r.len()).sum();
+            let existing = req.existing_mappable.is_some();
             let hugetlb_page_size = (cfg!(target_os = "linux") && req.hugepages)
                 .then(|| req.hugepage_size.unwrap_or(DEFAULT_HUGEPAGE_SIZE));
             if req.private_memory {
@@ -681,6 +702,8 @@ impl GuestMemoryBuilder {
                     mappable: None,
                     file_mapping_mode: FileMappingMode::Shared,
                     ranges: req.ranges,
+                    existing,
+                    hugepages: req.hugepages,
                     prefetch: req.prefetch,
                     transparent_hugepages: req.transparent_hugepages,
                     host_numa_node: req.host_numa_node,
@@ -714,6 +737,8 @@ impl GuestMemoryBuilder {
                 mappable: Some(mappable),
                 file_mapping_mode: req.file_mapping_mode,
                 ranges: req.ranges,
+                existing,
+                hugepages: req.hugepages,
                 // On Windows, hugepage (SEC_LARGE_PAGES) backing only yields 2 MB
                 // SLAT entries when the SLAT is populated in >= 512-page batches;
                 // lazy per-page demand faults produce 4 KB entries. Prefetching
@@ -970,7 +995,10 @@ impl GuestMemoryManager {
 
     /// Returns an object to map device memory into the VM.
     pub fn device_memory_mapper(&self) -> DeviceMemoryMapper {
-        DeviceMemoryMapper::new(self.region_manager.client().clone())
+        DeviceMemoryMapper::new(
+            self.region_manager.client().clone(),
+            self.untracked_access().clone(),
+        )
     }
 
     /// Returns a client for registering DMA mappers (VFIO, iommufd), unless
@@ -981,7 +1009,35 @@ impl GuestMemoryManager {
         }
         Some(crate::region_manager::DmaMapperClient::new(
             self.region_manager.client(),
+            self.untracked_access().clone(),
         ))
+    }
+
+    /// Returns the users of the guest memory whose writes nobody sees.
+    pub fn untracked_access(&self) -> &UntrackedAccess {
+        self.mapping_manager.untracked_access()
+    }
+
+    /// Returns an object that can find all changes of `ram`, whose ranges are
+    /// sorted. `hypervisor` finds the ones by the VM, if the host supports this.
+    pub fn change_tracking(
+        &self,
+        ram: Vec<MemoryRange>,
+        hypervisor: Option<Arc<dyn DirtyTracking>>,
+    ) -> ChangeTracking {
+        let write_log = self.va_mapper.write_log();
+        let write_log = write_log.expect("this mapping has a write log");
+        ChangeTracking::new(ram, write_log, hypervisor)
+    }
+
+    /// Describes the RAM of the VM.
+    pub fn ram_properties(&self) -> RamProperties {
+        let any = |property: fn(&RamBacking) -> bool| self.guest_ram.iter().any(property);
+        RamProperties {
+            existing: any(|ram| ram.existing),
+            hugepages: any(|ram| ram.hugepages),
+            reclaimable: self.dynamic_ram.is_some(),
+        }
     }
 
     /// Returns an object for manipulating the visibility state of different RAM
@@ -1045,6 +1101,14 @@ impl GuestMemoryManager {
         host_access: Option<Arc<dyn virt::PartitionHostAccess>>,
         supports_device_memory: bool,
     ) -> Result<(), PartitionAttachError> {
+        if self.pin_mappings {
+            self.untracked_access().record("assigned device");
+        }
+        if vtl != Vtl::Vtl0 {
+            // The page table of VTL0 does not show the writes of this partition.
+            self.untracked_access()
+                .record(format!("partition of {vtl:?}"));
+        }
         if let Some(host_access) = host_access {
             assert_eq!(
                 vtl,
@@ -1204,6 +1268,34 @@ mod tests {
         (mgr, gm)
     }
 
+    /// All objects for the memory in this process share one write log.
+    #[async_test]
+    async fn write_log_covers_the_process() {
+        let size = SparseMapping::page_size() as u64;
+        let ranges = vec![MemoryRange::new(0..size)];
+        let (manager, memory) = build_and_get_memory(&[&ranges]).await;
+        assert_eq!(manager.ram_properties(), RamProperties::default());
+        let session = manager.va_mapper.write_log().unwrap().start().unwrap();
+        memory.write_plain(0, &1_u8).unwrap();
+        assert_eq!(session.count(), 1);
+        let other = manager.client().guest_memory().await.unwrap();
+        other.write_plain(0, &1_u8).unwrap();
+        assert_eq!(session.count(), 1);
+        assert!(manager.untracked_access().users().is_empty());
+
+        // For example a mapping in another process.
+        let client = &manager.client().mapping_manager;
+        let mapper = client.new_uncached_eager_mapper().await.unwrap();
+        assert!(mapper.write_log().is_none());
+        assert_eq!(manager.untracked_access().users().len(), 1);
+
+        let mappable = sparse_mmap::alloc_shared_memory(size as usize, "test").unwrap();
+        let request = RamBackingRequest::new(ranges).existing_mappable(mappable.into());
+        let builder = GuestMemoryBuilder::new().add_backing(request);
+        let manager = builder.build(size).await.unwrap();
+        assert!(manager.ram_properties().existing);
+    }
+
     #[async_test]
     async fn test_hugepages_with_existing_backing_rejected() {
         const SIZE: u64 = 2 * 1024 * 1024;
@@ -1265,7 +1357,7 @@ mod tests {
         assert_eq!(memory.read_plain::<u8>(1).unwrap(), 0x5a);
 
         assert!(manager.shared_memory_backing().is_none());
-        assert!(memory.sharing().is_none());
+        assert!(memory.sharing("test").is_none());
 
         file.rewind().unwrap();
         let mut file_bytes = Vec::new();

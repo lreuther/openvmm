@@ -8,7 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 hvdef.workspace = true
-guestmem.workspace = true
+guestmem = { workspace = true, features = ["write_log"] }
 vmcore.workspace = true
 virt.workspace = true
 memory_range = { workspace = true, features = ["mesh"] }
@@ -43,3 +43,4 @@ range_map_vec.workspace = true
 tempfile.workspace = true
 guestmem_core.workspace = true
 test_with_tracing.workspace = true
+virt_support_dirty_tracking = { workspace = true, features = ["testing"] }

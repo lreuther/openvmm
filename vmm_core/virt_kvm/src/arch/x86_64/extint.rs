@@ -127,7 +127,7 @@ mod tests {
             // SAFETY: the mapping stays valid until `drop` clears the slot.
             unsafe {
                 partition
-                    .set_user_memory_region(0, ptr, len, 0, false)
+                    .set_user_memory_region(0, ptr, len, 0, Default::default())
                     .unwrap();
             }
             Self {
@@ -154,7 +154,7 @@ mod tests {
             // the mapping.
             let cleared = unsafe {
                 self.partition
-                    .set_user_memory_region(0, std::ptr::null_mut(), 0, 0, false)
+                    .set_user_memory_region(0, std::ptr::null_mut(), 0, 0, Default::default())
             };
             // Leak the mapping if KVM might still reference it.
             if cleared.is_ok() {

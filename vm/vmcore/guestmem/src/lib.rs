@@ -8,7 +8,9 @@
 #![expect(missing_docs)]
 
 pub mod cached;
+pub mod page_bitmap;
 pub mod ranges;
+pub mod write_log;
 
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
@@ -25,6 +27,10 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
+use write_log::HeldWrites;
+use write_log::IoWrites;
+use write_log::LockedMemory;
+use write_log::WriteLog;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -220,6 +226,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
         self.0.max_address()
     }
 
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        self.0.write_log()
+    }
+
     #[cfg(feature = "bitmap")]
     fn access_bitmap(&self) -> Option<BitmapInfo> {
         self.0.access_bitmap()
@@ -412,6 +422,18 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// The maximum address that can be passed to the `*_fallback` methods, as
     /// well as the maximum offset into the VA range described by `mapping`.
     fn max_address(&self) -> u64;
+
+    /// Returns the log that records the writes of this process, if the backing
+    /// has one. It must cover all addresses in [`mapping`](Self::mapping), and
+    /// all pointers of [`refresh_cache`](Self::refresh_cache).
+    ///
+    /// The log uses host addresses. An adapter that returns the mapping of
+    /// another backing must therefore also return its log, or writes are missed.
+    /// An adapter without a mapping forwards its accesses, so the inner object
+    /// records them.
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        None
+    }
 
     /// Establishes the backing's cache capability at GuestMemory construction.
     ///
@@ -864,6 +886,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
         self.as_ref().max_address()
     }
 
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        self.as_ref().write_log()
+    }
+
     fn cache_backing(&self) -> Option<cached::CacheBacking> {
         self.as_ref().cache_backing()
     }
@@ -1049,6 +1075,11 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
 
     fn max_address(&self) -> u64 {
         self.len
+    }
+
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        // The log uses host addresses, so it also fits to a part of the memory.
+        self.base.regions[self.region].write_log().cloned()
     }
 
     #[cfg(feature = "bitmap")]
@@ -1372,6 +1403,9 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     /// Cached backing capabilities for hot zero-copy paths.
     supports_kernel_lock: bool,
     supports_user_lock: bool,
+    /// The different logs of the regions.
+    #[cfg(feature = "write_log")]
+    write_logs: Vec<Arc<WriteLog>>,
     imp: T,
 }
 
@@ -1396,6 +1430,27 @@ struct MemoryRegion {
     bitmap_page_offset: u16,
     len: u64,
     base_iova: Option<u64>,
+    #[cfg(feature = "write_log")]
+    write_log: Option<Arc<WriteLog>>,
+}
+
+/// Why this process accesses the mapping.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Purpose {
+    Read,
+    /// The content can change, also if the access fails.
+    Write,
+    /// Makes the page writable, but does not change it.
+    PrepareWrite,
+}
+
+impl Purpose {
+    fn access_type(self) -> AccessType {
+        match self {
+            Self::Read => AccessType::Read,
+            Self::Write | Self::PrepareWrite => AccessType::Write,
+        }
+    }
 }
 
 /// The type of access that guest memory will be used for.
@@ -1451,7 +1506,48 @@ impl MemoryRegion {
             bitmap_page_offset: 0,
             len: imp.max_address(),
             base_iova: imp.base_iova(),
+            #[cfg(feature = "write_log")]
+            write_log: imp.write_log(),
         }
+    }
+
+    /// Records a write to the mapping that has ended, also if it failed.
+    #[inline]
+    fn wrote(&self, address: *const u8, len: usize) {
+        if cfg!(feature = "write_log") && write_log::is_any_on() {
+            self.mark(address, len);
+        }
+    }
+
+    /// This must stay out of line. Otherwise, all writes become slower.
+    #[cold]
+    #[inline(never)]
+    fn mark(&self, address: *const u8, len: usize) {
+        if let Some(log) = self.write_log() {
+            cached::with_access(|scope| log.mark(scope, address, len));
+        }
+    }
+
+    /// Returns each log of the regions once.
+    #[cfg(feature = "write_log")]
+    fn write_logs(regions: &[Self]) -> Vec<Arc<WriteLog>> {
+        let mut logs = Vec::<Arc<WriteLog>>::new();
+        for log in regions.iter().filter_map(Self::write_log) {
+            if !logs.iter().any(|known| Arc::ptr_eq(known, log)) {
+                logs.push(log.clone());
+            }
+        }
+        logs
+    }
+
+    /// Always `None` without the feature `write_log`, so that the compiler can
+    /// remove the code for it.
+    #[inline]
+    fn write_log(&self) -> Option<&Arc<WriteLog>> {
+        #[cfg(feature = "write_log")]
+        return self.write_log.as_ref();
+        #[cfg(not(feature = "write_log"))]
+        None
     }
 
     /// # Safety
@@ -1595,6 +1691,8 @@ impl GuestMemory {
                     region_mask: !0 >> 1,
                     region_bits: 63, // right shift of 64 isn't valid, so restrict the space
                 },
+                #[cfg(feature = "write_log")]
+                write_logs: MemoryRegion::write_logs(&regions),
                 regions,
                 allocated,
                 supports_kernel_lock,
@@ -1698,6 +1796,8 @@ impl GuestMemory {
         let inner = GuestMemoryInner {
             debug_name: debug_name.into(),
             region_def,
+            #[cfg(feature = "write_log")]
+            write_logs: MemoryRegion::write_logs(&regions),
             regions,
             imp,
             allocated: false,
@@ -1825,9 +1925,12 @@ impl GuestMemory {
 
     /// Returns the mapping for all of guest memory.
     ///
+    /// Nobody sees when `user` writes through the pointer, so this names it in the
+    /// write log of the backing. A VM with such a user cannot be migrated.
+    ///
     /// Returns `None` if there is more than one region or if the memory is not
     /// mapped or usermode locking is unsupported.
-    pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
+    pub fn full_mapping(&self, user: &str) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
             return None;
         }
@@ -1836,11 +1939,22 @@ impl GuestMemory {
             if region.bitmaps.is_some() {
                 return None;
             }
-            region
-                .mapping
-                .map(|SendPtrU8(ptr)| (ptr.as_ptr(), region.len as usize))
+            let SendPtrU8(ptr) = region.mapping?;
+            self.record_untracked(user);
+            Some((ptr.as_ptr(), region.len as usize))
         } else {
             None
+        }
+    }
+
+    fn record_untracked(&self, user: &str) {
+        for log in self
+            .inner
+            .regions
+            .iter()
+            .filter_map(MemoryRegion::write_log)
+        {
+            log.untracked().record(user);
         }
     }
 
@@ -1853,8 +1967,13 @@ impl GuestMemory {
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
-    pub fn sharing(&self) -> Option<GuestMemorySharing> {
-        self.inner.imp.sharing()
+    ///
+    /// Nobody sees when `user` writes the memory, so this names it as
+    /// [`full_mapping`](Self::full_mapping) does.
+    pub fn sharing(&self, user: &str) -> Option<GuestMemorySharing> {
+        let sharing = self.inner.imp.sharing()?;
+        self.record_untracked(user);
+        Some(sharing)
     }
 
     /// Returns whether this memory supports locking pages via
@@ -1874,21 +1993,21 @@ impl GuestMemory {
         self.inner.supports_user_lock
     }
 
-    /// Gets a pointer to the VA range for `gpa..gpa+len`.
+    /// Gets a pointer to the VA range for `gpa..gpa+len`, which is at `offset` in
+    /// `region`.
     ///
-    /// Returns `Ok(None)` if there is no mapping. Returns `Err(_)` if the
-    /// memory is out of range.
+    /// Returns `Ok(None)` if there is no mapping.
     fn mapping_range(
         &self,
         access_type: AccessType,
+        (region, offset): (&MemoryRegion, u64),
         gpa: u64,
         len: usize,
     ) -> Result<Option<*mut u8>, GuestMemoryBackingError> {
-        let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
-                // SAFETY: `region()` checked that `offset + len` is inside the
-                // region, and `self` keeps the backing (and its bitmaps) alive.
+                // SAFETY: the caller got `offset` from `region()`, which checked that
+                // `offset + len` is inside the region, and `self` keeps the backing (and its bitmaps) alive.
                 let fault_offset = unsafe {
                     match region.check_access(access_type, offset, len as u64) {
                         Ok(()) => return Ok(Some(ptr.as_ptr().add(offset as usize))),
@@ -1924,23 +2043,38 @@ impl GuestMemory {
     /// If there is no mapping for the memory, or if the fault handler requests
     /// it, call `fallback` instead. `fallback` will not be called unless `gpa`
     /// and `len` are in range.
+    ///
+    /// Records a write in the log of the backing, also if it fails.
     fn run_on_mapping<T, P>(
         &self,
-        access_type: AccessType,
+        purpose: Purpose,
         gpa: u64,
         len: usize,
         mut param: P,
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
+        let access_type = purpose.access_type();
         let op = || {
-            let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
+            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+            let fallback = |param: &mut P| {
+                let result = fallback(param);
+                if let (Purpose::Write, Some(SendPtrU8(mapping))) = (purpose, region.mapping) {
+                    region.wrote(mapping.as_ptr().wrapping_add(offset as usize), len);
+                }
+                result
+            };
+            let Some(mapping) = self.mapping_range(access_type, (region, offset), gpa, len)? else {
                 return fallback(&mut param);
             };
 
             // Try until the fault fails to resolve.
             loop {
-                match f(&mut param, mapping) {
+                let result = f(&mut param, mapping);
+                if purpose == Purpose::Write {
+                    region.wrote(mapping, len);
+                }
+                match result {
                     Ok(t) => return Ok(t),
                     Err(fault) => match fault.kind() {
                         trycopy::MemoryErrorKind::UnalignedAtomicAccess
@@ -1991,7 +2125,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::Write,
             gpa,
             len,
             (),
@@ -2047,7 +2181,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::Write,
             gpa,
             len,
             (),
@@ -2073,7 +2207,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Read,
+            Purpose::Read,
             gpa,
             len,
             (),
@@ -2135,7 +2269,7 @@ impl GuestMemory {
         let len = size_of::<T>();
         self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
             self.run_on_mapping(
-                AccessType::Write,
+                Purpose::Write,
                 gpa,
                 len,
                 (),
@@ -2181,7 +2315,7 @@ impl GuestMemory {
             || {
                 // Assume that if write is allowed, then read is allowed.
                 self.run_on_mapping(
-                    AccessType::Write,
+                    Purpose::Write,
                     gpa,
                     len,
                     (),
@@ -2234,7 +2368,7 @@ impl GuestMemory {
     ) -> Result<T, GuestMemoryBackingError> {
         let len = size_of::<T>();
         self.run_on_mapping(
-            AccessType::Read,
+            Purpose::Read,
             gpa,
             len,
             (),
@@ -2315,7 +2449,7 @@ impl GuestMemory {
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::PrepareWrite,
             gpa,
             1,
             (),
@@ -2377,14 +2511,21 @@ impl GuestMemory {
             }
             let mut lock = PendingPageLock::acquire(&self.inner, gpns, with_kernel_access)?;
             let mut pages = Vec::with_capacity(gpns.len());
+            let logs = self.inner.write_logs(access);
+            let mut memory = LockedMemory::default();
             for &gpn in gpns {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 let page = self.probe_page_for_lock(access, with_kernel_access, gpa)?;
+                if !logs.is_empty() {
+                    memory.add(page.cast(), PAGE_SIZE);
+                }
                 pages.push(PagePtr(page));
             }
+            let logs = logs.iter();
             Ok(LockedPages {
                 pages: pages.into_boxed_slice(),
                 gpns: lock.gpns.take(),
+                writes: logs.map(|log| HeldWrites::new(log, &memory)).collect(),
                 mem: self.inner.clone(),
             })
         })
@@ -2415,8 +2556,9 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Gets a slice of guest memory assuming the memory was already locked and
-    /// probed for `access`, as in [`GuestMemory::lock_range`].
+    /// Gets a slice of guest memory, which is at `offset` in `region`, assuming the
+    /// memory was already locked and probed for `access`, as in
+    /// [`GuestMemory::lock_range`].
     ///
     /// This is dangerous--if the pages have not been locked, then it could
     /// cause an access violation or guest memory corruption.
@@ -2425,15 +2567,18 @@ impl GuestMemory {
     /// in this process. Even if there is an access violation, the underlying VA
     /// space is known to be reserved.
     ///
-    /// Panics if the requested buffer is out of range or not accessible for
-    /// `access`.
+    /// Panics if the requested buffer is not accessible for `access`.
     fn dangerous_access_pre_locked_memory(
         &self,
         access: AccessType,
+        (region, offset): (&MemoryRegion, u64),
         gpa: u64,
         len: usize,
     ) -> &[AtomicU8] {
-        let addr = self.mapping_range(access, gpa, len).unwrap().unwrap();
+        let addr = self
+            .mapping_range(access, (region, offset), gpa, len)
+            .unwrap()
+            .unwrap();
         // SAFETY: `mapping_range` checked that `addr..addr+len` is within the
         // backing's reserved VA range, which lives as long as `self`, and is
         // never referenced by non-atomic Rust references. The caller has
@@ -2572,17 +2717,28 @@ impl GuestMemory {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 self.probe_page_for_lock(access, true, gpa)?;
             }
+            let logs = self.inner.write_logs(access);
+            let mut writes = (!logs.is_empty()).then(|| IoWrites::new(logs));
             for range in paged_range.ranges() {
                 let range = range.map_err(GuestMemoryBackingError::gpn)?;
-                locked_range.push_sub_range(self.dangerous_access_pre_locked_memory(
+                let len = range.len() as usize;
+                let (region, offset, _) = self.inner.region(range.start, len as u64)?;
+                let memory = self.dangerous_access_pre_locked_memory(
                     access,
+                    (region, offset),
                     range.start,
-                    range.len() as usize,
-                ));
+                    len,
+                );
+                if let Some(writes) = &mut writes {
+                    writes.memory.add(memory.as_ptr().cast(), len);
+                }
+                locked_range.push_sub_range(memory);
             }
             Ok(LockedRangeImpl {
                 mem: &self.inner,
                 gpns: lock.gpns.take(),
+                #[cfg(feature = "write_log")]
+                writes,
                 inner: locked_range,
             })
         })
@@ -2619,6 +2775,16 @@ impl RegionDefinition {
 }
 
 impl GuestMemoryInner {
+    /// Returns the logs that must know about a lock.
+    fn write_logs(&self, access: AccessType) -> &[Arc<WriteLog>] {
+        #[cfg(feature = "write_log")]
+        if access == AccessType::Write {
+            return &self.write_logs;
+        }
+        let _ = access;
+        &[]
+    }
+
     fn region(
         &self,
         gpa: u64,
@@ -2677,12 +2843,15 @@ impl Drop for PendingPageLock<'_> {
 pub struct LockedPages {
     pages: Box<[PagePtr]>,
     gpns: Option<Box<[u64]>>,
+    writes: Vec<HeldWrites>,
     // maintain a reference to the backing memory
     mem: Arc<GuestMemoryInner>,
 }
 
 impl Drop for LockedPages {
     fn drop(&mut self) {
+        // The backing can change the pages after the unlock.
+        self.writes.clear();
         if let Some(gpns) = &self.gpns {
             self.mem.imp.unlock_gpns(gpns);
         }
@@ -2760,6 +2929,9 @@ pub unsafe trait LockedRange<'a> {
 pub struct LockedRangeImpl<'a, T: LockedRange<'a>> {
     mem: &'a GuestMemoryInner,
     gpns: Option<Box<[u64]>>,
+    /// `None` if the lock is only for reading, or if there is no log.
+    #[cfg(feature = "write_log")]
+    writes: Option<IoWrites<'a>>,
     inner: T,
 }
 
@@ -2775,6 +2947,9 @@ impl<'a, T: LockedRange<'a>> LockedRangeImpl<'a, T> {
 
 impl<'a, T: LockedRange<'a>> Drop for LockedRangeImpl<'a, T> {
     fn drop(&mut self) {
+        // The backing can change the pages after the unlock.
+        #[cfg(feature = "write_log")]
+        drop(self.writes.take());
         if let Some(gpns) = &self.gpns {
             self.mem.imp.unlock_gpns(gpns);
         }
@@ -3341,7 +3516,7 @@ mod tests {
         for memory in [memory, &range, &nested] {
             assert!(!memory.supports_kernel_lock());
             assert!(!memory.supports_user_lock());
-            assert!(memory.full_mapping().is_none());
+            assert!(memory.full_mapping("test").is_none());
             for access in [AccessType::Read, AccessType::Write] {
                 assert!(memory.lock_kernel_gpns(access, &[0]).is_err());
                 assert!(memory.lock_user_gpns(access, &[0]).is_err());
@@ -3370,7 +3545,7 @@ mod tests {
             NonLockable(AlignedHeapMemory::new(PAGE_SIZE * 4)),
         );
         check_non_lockable_copies(&memory);
-        assert!(memory.sharing().is_none());
+        assert!(memory.sharing("test").is_none());
     }
 
     #[test]
@@ -3385,7 +3560,7 @@ mod tests {
             });
             let memory = GuestMemory::new("adapter", NonLockable(backing.clone()));
             check_non_lockable_copies(&memory);
-            assert!(memory.sharing().is_some());
+            assert!(memory.sharing("test").is_some());
             #[cfg(feature = "bitmap")]
             if mapped {
                 // Bitmap failures must use the backing's fault and fallback
@@ -4611,7 +4786,7 @@ mod lock_mode_tests {
             for kernel in [false, true] {
                 let backing = Arc::new(LockMapping::new(user, kernel));
                 let memory = GuestMemory::new("lock-modes", backing.clone());
-                assert_eq!(memory.full_mapping().is_some(), user);
+                assert_eq!(memory.full_mapping("test").is_some(), user);
                 memory.write_plain(0, &0x5au8).unwrap();
                 assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0x5a);
                 check_lock_modes(&memory, &[backing], &[0]);
@@ -4626,10 +4801,10 @@ mod lock_mode_tests {
                 let backing = Arc::new(LockMapping::new(user, kernel));
                 let memory = GuestMemory::new("subrange-lock-modes", backing.clone());
                 let range = memory.subrange(0, PAGE_SIZE64, false).unwrap();
-                assert_eq!(range.full_mapping().is_some(), user);
+                assert_eq!(range.full_mapping("test").is_some(), user);
                 check_lock_modes(&range, std::slice::from_ref(&backing), &[0]);
                 let nested = range.subrange(0, PAGE_SIZE64, false).unwrap();
-                assert_eq!(nested.full_mapping().is_some(), user);
+                assert_eq!(nested.full_mapping("test").is_some(), user);
                 check_lock_modes(&nested, &[backing], &[0]);
             }
         }

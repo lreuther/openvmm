@@ -19,6 +19,7 @@ guestmem.workspace = true
 vmcore.workspace = true
 virt.workspace = true
 virt_support_apic.workspace = true
+virt_support_dirty_tracking.workspace = true
 whp.workspace = true
 x86defs.workspace = true
 
@@ -47,6 +48,9 @@ virt_support_aarch64emu.workspace = true
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 virt_support_x86emu.workspace = true
 x86emu.workspace = true
+
+[dev-dependencies]
+test_with_tracing.workspace = true
 
 [build-dependencies]
 build_rs_guest_arch.workspace = true

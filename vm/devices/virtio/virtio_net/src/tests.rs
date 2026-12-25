@@ -816,7 +816,7 @@ async fn nonlockable_software_tx_rx(driver: DefaultDriver) {
                 NonLockable(AlignedHeapMemory::new(TOTAL_MEM_SIZE)),
             ),
         );
-        assert!(harness.mem.full_mapping().is_none());
+        assert!(harness.mem.full_mapping("test").is_none());
         assert!(harness.device.supports_save_restore());
         let mut handle = harness.enable_and_get_handle().await;
         handle.tx_avail_behavior.lock().sync = sync;

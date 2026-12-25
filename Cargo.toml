@@ -489,6 +489,7 @@ virt_kvm = { path = "vmm_core/virt_kvm" }
 virt_mshv = { path = "vmm_core/virt_mshv" }
 virt_support_aarch64emu = { path = "vmm_core/virt_support_aarch64emu" }
 virt_support_apic = { path = "vmm_core/virt_support_apic" }
+virt_support_dirty_tracking = { path = "vmm_core/virt_support_dirty_tracking" }
 virt_support_gic = { path = "vmm_core/virt_support_gic" }
 virt_support_x86emu = { path = "vmm_core/virt_support_x86emu" }
 virt_whp = { path = "vmm_core/virt_whp" }

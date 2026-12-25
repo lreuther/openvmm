@@ -41,6 +41,7 @@ use virt::PartitionMemoryMapper;
 use virt::Processor;
 use virt::StopVp;
 use virt::VpHaltReason;
+use virt::dirty_tracking::DirtyTracking;
 use virt::io::CpuIo;
 use virt::vm::AccessVmState;
 use virt::vm::VmSavedState;
@@ -76,6 +77,9 @@ pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
 
     /// Whether this partition supports device-backed memory mappings.
     fn supports_device_memory(&self) -> bool;
+
+    /// Gets the interface to find changed memory, if the host supports this.
+    fn dirty_tracking(&self) -> Option<Arc<dyn DirtyTracking>>;
 
     /// Gets the host-access interface, if the partition requires it.
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>>;
@@ -226,6 +230,10 @@ where
 
     fn memory_mapper(&self, vtl: Vtl) -> Arc<dyn PartitionMemoryMap> {
         self.memory_mapper(vtl)
+    }
+
+    fn dirty_tracking(&self) -> Option<Arc<dyn DirtyTracking>> {
+        PartitionMemoryMapper::dirty_tracking(self)
     }
 
     fn host_access(&self) -> Option<Arc<dyn virt::PartitionHostAccess>> {
