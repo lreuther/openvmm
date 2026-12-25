@@ -3,16 +3,16 @@
 
 //! Runs both nodes in one process, with a VM that only consists of memory.
 
-use crate::MigratedVm;
-use crate::protocol::Hello;
-use crate::protocol::Prepare;
-use crate::protocol::Reply;
-use crate::protocol::Request;
-use crate::run_destination;
-use crate::run_source;
-use crate::session::Session;
-use crate::session::Timeouts;
-use crate::source::request;
+use super::MigratedVm;
+use super::protocol::Hello;
+use super::protocol::Prepare;
+use super::protocol::Reply;
+use super::protocol::Request;
+use super::run_destination;
+use super::run_source;
+use super::session::Session;
+use super::session::Timeouts;
+use super::source::request;
 use futures::StreamExt;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;

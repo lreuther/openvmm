@@ -4,18 +4,24 @@
 //! What both nodes have in common: setup, control messages, and errors.
 
 use crate::protocol::CONTROL_CHANNEL;
+use crate::protocol::Comparison;
 use crate::protocol::ErrorDetails;
+use crate::protocol::MAX_CONTENT_HEADER;
 use crate::protocol::MAX_CONTROL;
+use crate::protocol::MAX_SETUP;
 use crate::protocol::MEMORY_CHANNEL;
 use crate::protocol::MEMORY_CHUNK;
-use crate::protocol::MEMORY_HEADER;
 use crate::protocol::MEMORY_WINDOW;
+use crate::protocol::SETUP_CHANNEL;
 use crate::protocol::SIGNAL_ERROR;
-use crate::protocol::STATE_CHANNEL;
 use crate::protocol::STATE_CHUNK;
+use crate::protocol::STATE_WINDOW;
+use crate::protocol::limit_items;
+use crate::protocol::missing_items;
+use crate::protocol::unit_channel;
 use guestmem::GuestMemory;
 use mesh::CancelContext;
-use mesh::payload::Protobuf;
+use mesh::rpc::RpcSend;
 use migration_transport::AbortReason;
 use migration_transport::Channel;
 use migration_transport::ChannelConfig;
@@ -28,6 +34,7 @@ use migration_transport::FatalError;
 use migration_transport::GuestMemoryMode;
 use migration_transport::InstanceConfig;
 use migration_transport::ReceiveConfig;
+use migration_transport::ReceivedMessage;
 use migration_transport::Role;
 use migration_transport::SendConfig;
 use migration_transport::SetupError;
@@ -45,8 +52,11 @@ use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::StartMigration;
-use openvmm_defs::migration::TransferResult;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -64,14 +74,16 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The names of the steps of the setup in errors.
 pub const CONNECTION_STEP: &str = "connection of the nodes";
+pub const NEGOTIATION_STEP: &str = "negotiation of the protocol";
 pub const COMPARISON_STEP: &str = "comparison of the VMs";
+pub const CHANNELS_STEP: &str = "opening of the channels";
 
 /// The time limits of an attempt.
 #[derive(Debug, Copy, Clone)]
 pub struct Timeouts {
     pub setup: Duration,
     peer: Duration,
-    step: Duration,
+    pub step: Duration,
 }
 
 impl Timeouts {
@@ -84,58 +96,130 @@ impl Timeouts {
     }
 }
 
-/// The transport and the events of one attempt.
+/// The transport and the events of one attempt. All operations share it.
 pub struct Session {
     role: Role,
     timeouts: Timeouts,
-    instance: Option<TransportInstance>,
-    /// `None` after the transfer has ended.
-    events: Option<mesh::Sender<MigrationEvent>>,
-    last_progress: Instant,
+    /// Not set until the nodes are connected.
+    instance: OnceLock<TransportInstance>,
+    reporter: Arc<Reporter>,
+    /// The transport delivers each signal once, but several operations can wait
+    /// for the reason of the other node.
+    peer_signals: futures::lock::Mutex<PeerSignals>,
 }
 
-/// The channel for the requests of the source.
-pub struct Control {
+/// Reports to the controller. The threads that send the memory share it.
+pub struct Reporter {
+    /// `None` after the attempt has ended.
+    reports: Mutex<Option<mesh::Sender<MigrationReport>>>,
+    last_progress: Mutex<Instant>,
+    /// When the last content was sent or received.
+    last_activity: Mutex<Instant>,
+}
+
+impl Reporter {
+    fn event(&self, kind: MigrationEventKind) {
+        if let Some(reports) = &*self.reports.lock() {
+            reports.send(MigrationReport::Event(MigrationEvent::now(kind)));
+        }
+    }
+
+    /// Records that content was sent or received. Reports this at most once per
+    /// second.
+    pub fn progress(&self) {
+        let now = Instant::now();
+        *self.last_activity.lock() = now;
+        let mut last_progress = self.last_progress.lock();
+        if now.duration_since(*last_progress) >= Duration::from_secs(1) {
+            *last_progress = now;
+            self.event(MigrationEventKind::Progress);
+        }
+    }
+}
+
+/// What the other node and the transport said about the end of the transfer.
+#[derive(Default)]
+struct PeerSignals {
+    details: Option<MigrationError>,
+    abort: Option<AbortReason>,
+    failure: Option<MigrationError>,
+    /// Nothing more follows.
+    complete: bool,
+}
+
+/// Both directions of a channel.
+pub struct Duplex {
     pub sender: ChannelSender,
     pub receiver: ChannelReceiver,
 }
 
-pub struct Channels {
-    pub control: Control,
+/// The channels for messages without raw content. They exist during the
+/// complete attempt.
+pub struct ControlChannels {
+    pub control: Duplex,
+    pub setup: Duplex,
+}
+
+/// The channels for the content of the VM.
+pub struct DataChannels {
     pub memory: Channel,
-    pub state: Channel,
+    /// In the order of the units of the source.
+    pub units: Vec<Channel>,
+}
+
+/// Returns the channels that both nodes open after the comparison.
+pub fn data_channels(units: usize) -> Vec<String> {
+    std::iter::once(MEMORY_CHANNEL.into())
+        .chain((0..units).map(unit_channel))
+        .collect()
 }
 
 impl Session {
-    pub fn new(role: Role, timeouts: Timeouts, events: mesh::Sender<MigrationEvent>) -> Self {
+    pub fn new(role: Role, timeouts: Timeouts, reports: mesh::Sender<MigrationReport>) -> Self {
         Self {
             role,
             timeouts,
-            instance: None,
-            events: Some(events),
-            last_progress: Instant::now(),
+            instance: OnceLock::new(),
+            reporter: Arc::new(Reporter {
+                reports: Mutex::new(Some(reports)),
+                last_progress: Mutex::new(Instant::now()),
+                last_activity: Mutex::new(Instant::now()),
+            }),
+            peer_signals: Default::default(),
         }
     }
 
     pub fn event(&self, kind: MigrationEventKind) {
-        if let Some(events) = &self.events {
-            events.send(MigrationEvent::now(kind));
-        }
+        self.reporter.event(kind);
     }
 
-    /// Reports the end of the transfer. This is the last event, so the channel
-    /// closes. A controller that stops the VM waits for this.
-    pub fn transfer_ended(&mut self, result: TransferResult) {
-        self.event(MigrationEventKind::TransferEnded(result));
-        self.events = None;
+    /// Reports the last event. A controller that stops the VM waits for the end
+    /// of the channel.
+    pub fn attempt_ended(&self, kind: MigrationEventKind) {
+        self.event(kind);
+        *self.reporter.reports.lock() = None;
     }
 
-    /// Reports progress at most once per second.
-    pub fn progress(&mut self) {
-        if self.last_progress.elapsed() >= Duration::from_secs(1) {
-            self.last_progress = Instant::now();
-            self.event(MigrationEventKind::Progress);
-        }
+    /// Completes when the controller knows that the processors can start.
+    pub async fn processors_can_start(&self) -> Result<(), MigrationError> {
+        let acknowledged = {
+            let reports = self.reporter.reports.lock();
+            let reports = reports.as_ref().expect("the attempt has not ended");
+            reports.call(MigrationReport::ProcessorsCanStart, ())
+        };
+        acknowledged.await.map_err(|error| {
+            self.local(Reason::Internal, "the main process does not answer")
+                .with(Item::from_error("controller", &error))
+        })
+    }
+
+    /// Records that content was sent or received.
+    pub fn progress(&self) {
+        self.reporter.progress();
+    }
+
+    pub fn last_activity(&self) -> Instant {
+        *self.reporter.last_activity.lock()
     }
 
     /// Returns an error that occurred on this node.
@@ -159,20 +243,63 @@ impl Session {
         match result {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => Err(self.failed_step(name, error).await),
-            Err(_) => Err(MigrationError::new(
-                Reason::PeerTimeout,
-                Some(self.role.peer()),
-                "the other node did not continue in time",
-            )
-            .with(Item::new(
-                name,
-                format_args!("not complete after {:?}", self.timeouts.step),
-            ))),
+            Err(_) => Err(self.step_timed_out(name)),
         }
     }
 
+    /// Receives content. The caller limits the time, because the source can be
+    /// busy with another part of the VM.
+    pub async fn receive(
+        &self,
+        name: &str,
+        receiver: &mut ChannelReceiver,
+    ) -> Result<Option<ReceivedMessage>, MigrationError> {
+        match receiver.recv().await {
+            Ok(message) => Ok(message),
+            Err(error) => Err(self.failed_step(name, error).await),
+        }
+    }
+
+    pub fn step_timed_out(&self, step: &str) -> MigrationError {
+        MigrationError::new(
+            Reason::PeerTimeout,
+            Some(self.role.peer()),
+            "the other node did not continue in time",
+        )
+        .with(Item::new(
+            step,
+            format_args!("not complete after {:?}", self.timeouts.step),
+        ))
+    }
+
+    /// Returns an error for data that the other node must not send.
+    pub fn invalid_data(
+        &self,
+        channel: &str,
+        error: &(dyn std::error::Error + 'static),
+    ) -> MigrationError {
+        self.violation(Item::from_error(channel, error))
+    }
+
+    fn violation(&self, item: Item) -> MigrationError {
+        MigrationError::new(
+            Reason::ProtocolViolation,
+            Some(self.role.peer()),
+            "the other node sent invalid data",
+        )
+        .with(item)
+    }
+
+    pub fn transport(&self) -> Option<&TransportInstance> {
+        self.instance.get()
+    }
+
+    pub fn timeouts(&self) -> &Timeouts {
+        &self.timeouts
+    }
+
     /// Finds the cause of a transport error.
-    async fn failed_step(&self, name: &str, error: TransportError) -> MigrationError {
+    pub async fn failed_step(&self, name: &str, error: TransportError) -> MigrationError {
         match &error {
             TransportError::Failed(error) => return self.fatal(error),
             TransportError::Aborted { by_peer: true, .. }
@@ -193,41 +320,44 @@ impl Session {
 
     /// Waits until the other node aborts the transfer, or the instance fails.
     async fn peer_error(&self) -> Option<MigrationError> {
-        let mut signals = self.instance.as_ref()?.signals();
-        let mut details = None::<MigrationError>;
-        let mut abort = None;
-        let mut failure = None;
+        let mut signals = self.instance.get()?.signals();
+        let mut known = self.peer_signals.lock().await;
         // The limit does not start again with each signal.
-        let mut limit = CancelContext::new().with_timeout(self.timeouts.peer);
+        let mut limit = CancelContext::new().with_timeout(match known.abort {
+            None => self.timeouts.peer,
+            Some(_) => DETAILS_TIMEOUT,
+        });
         // An abort is urgent, so it can overtake the signal with its details.
-        while details.is_none() || abort.is_none() {
+        while !known.complete && (known.details.is_none() || known.abort.is_none()) {
             match limit.until_cancelled(signals.recv()).await {
                 Ok(Some(Signal::Peer { code, payload })) if code == SIGNAL_ERROR => {
-                    details = decode::<ErrorDetails>(&payload)
+                    known.details = mesh::payload::decode::<ErrorDetails>(&payload)
                         .ok()
                         .map(ErrorDetails::into_error);
                 }
-                Ok(Some(Signal::PeerAbort { reason })) if abort.is_none() => {
-                    abort = Some(reason);
+                Ok(Some(Signal::PeerAbort { reason })) if known.abort.is_none() => {
+                    known.abort = Some(reason);
                     limit = CancelContext::new().with_timeout(DETAILS_TIMEOUT);
                 }
                 Ok(Some(Signal::Failed { error })) => {
-                    failure = Some(self.fatal(&error));
-                    break;
+                    known.failure = Some(self.fatal(&error));
+                    known.complete = true;
                 }
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+                Ok(None) | Err(_) => known.complete = true,
             }
         }
         // The reason of the other node is more exact than the failure that
         // follows when it closes its connections.
-        details
+        known
+            .details
+            .clone()
             .or_else(|| {
-                let reason = abort?;
+                let AbortReason { code, text } = known.abort.clone()?;
                 let peer = Some(self.role.peer());
-                Some(MigrationError::new(reason.code.into(), peer, reason.text))
+                Some(MigrationError::new(code.into(), peer, text))
             })
-            .or(failure)
+            .or_else(|| known.failure.clone())
     }
 
     fn fatal(&self, error: &FatalError) -> MigrationError {
@@ -260,13 +390,13 @@ impl Session {
         MigrationError::new(reason, node, message).with(Item::from_error(name, error))
     }
 
-    /// Connects the nodes, and opens the channels.
+    /// Connects the nodes, and opens the control channels.
     pub async fn establish(
-        &mut self,
+        &self,
         id: &str,
         backend: BackendHandle,
         guest_memory: GuestMemory,
-    ) -> Result<Channels, MigrationError> {
+    ) -> Result<ControlChannels, MigrationError> {
         let provider = backend.provider.clone();
         let policy = ProviderPolicy::allow([&backend.provider]);
         let backend = BackendRegistry::global()
@@ -285,36 +415,47 @@ impl Session {
         let instance = TransportInstance::establish(backend, config)
             .await
             .map_err(|error| self.setup_error(&error))?;
-        let instance = self.instance.insert(instance);
-        let open = async |key: &'static str, config| {
-            let result = async {
-                let key = ChannelKey::new(key)?;
-                instance.open_channel(&key, config).await
-            };
-            result.await.map_err(|error: ChannelOpenError| (key, error))
-        };
-        let source = self.role == Role::Source;
-        let result = futures::future::try_join3(
-            open(CONTROL_CHANNEL, control_config(source)),
-            open(MEMORY_CHANNEL, memory_config(source)),
-            open(STATE_CHANNEL, state_config(source)),
+        self.instance.get_or_init(|| instance);
+        let (control, setup) = futures::future::try_join(
+            self.open(CONTROL_CHANNEL, control_config()),
+            self.open(SETUP_CHANNEL, setup_config()),
         )
-        .await;
-        let (control, memory, state) = match result {
-            Ok(channels) => channels,
-            Err((key, ChannelOpenError::Transport(error))) => {
-                return Err(self.failed_step(key, error).await);
-            }
-            Err((key, error)) => {
-                return Err(incompatible(None).with(Item::from_error(key, &error)));
-            }
+        .await?;
+        let duplex = |channel: Channel| {
+            let (sender, receiver) = channel.split();
+            Duplex { sender, receiver }
         };
-        let (sender, receiver) = control.split();
-        Ok(Channels {
-            control: Control { sender, receiver },
-            memory,
-            state,
+        Ok(ControlChannels {
+            control: duplex(control),
+            setup: duplex(setup),
         })
+    }
+
+    /// Opens the channels for the content of the VM. Completes when both nodes
+    /// have opened them.
+    pub async fn open_data(&self, units: usize) -> Result<DataChannels, MigrationError> {
+        let source = self.role == Role::Source;
+        let keys = (0..units).map(unit_channel).collect::<Vec<_>>();
+        let units = keys.iter().map(|key| self.open(key, unit_config(source)));
+        let (memory, units) = futures::future::try_join(
+            self.open(MEMORY_CHANNEL, memory_config(source)),
+            futures::future::try_join_all(units),
+        )
+        .await?;
+        Ok(DataChannels { memory, units })
+    }
+
+    async fn open(&self, key: &str, config: ChannelConfig) -> Result<Channel, MigrationError> {
+        let instance = self.instance.get().expect("the nodes are connected");
+        let result = async {
+            let key = ChannelKey::new(key)?;
+            instance.open_channel(&key, config).await
+        };
+        match result.await {
+            Ok(channel) => Ok(channel),
+            Err(ChannelOpenError::Transport(error)) => Err(self.failed_step(key, error).await),
+            Err(error) => Err(incompatible(None).with(Item::from_error(key, &error))),
+        }
     }
 
     fn setup_error(&self, error: &SetupError) -> MigrationError {
@@ -354,7 +495,7 @@ impl Session {
 
     /// Tells the other node why this one ends the transfer. Does not wait.
     pub fn abort(&self, error: &MigrationError) {
-        if let Some(instance) = &self.instance {
+        if let Some(instance) = self.instance.get() {
             let details = ErrorDetails::encode(error);
             if let Err(error) = instance.send_signal(SIGNAL_ERROR, &details) {
                 tracing::warn!(
@@ -373,7 +514,7 @@ impl Session {
     /// Ends the transport after the other node has everything. This includes the
     /// reason of an abort.
     pub async fn close(self) {
-        if let Some(instance) = self.instance {
+        if let Some(instance) = self.instance.into_inner() {
             let result = CancelContext::new()
                 .with_timeout(CLOSE_TIMEOUT)
                 .until_cancelled(instance.shutdown())
@@ -385,8 +526,45 @@ impl Session {
     }
 }
 
+/// Returns an error for data that the other node must not send.
+pub fn violation(
+    session: &Session,
+    channel: &str,
+    error: impl std::fmt::Display,
+) -> MigrationError {
+    session.violation(Item::new(channel, error))
+}
+
 pub fn incompatible(node: Option<Role>) -> MigrationError {
     MigrationError::new(Reason::Incompatible, node, "the nodes are not compatible")
+}
+
+/// Returns the error of an attempt whose nodes have different protocols. Both
+/// nodes report the same one.
+pub fn missing_message_types(types: &[u32]) -> MigrationError {
+    limit_items(MigrationError {
+        items: missing_items(types),
+        ..incompatible(None)
+    })
+}
+
+/// Returns the error of an attempt whose nodes have different VMs. Both nodes
+/// report the same one.
+pub fn different_vms(comparison: Comparison) -> MigrationError {
+    limit_items(MigrationError {
+        items: comparison.differences,
+        omitted_items: comparison.omitted_differences,
+        ..incompatible(Some(Role::Destination))
+    })
+}
+
+/// Returns the error of a request to run a VM that does not wait for it.
+pub fn not_waiting(role: Role) -> MigrationError {
+    MigrationError::new(
+        Reason::ActionNotAccepted,
+        Some(role),
+        "the VM does not wait for the client",
+    )
 }
 
 pub fn cancelled(role: Role) -> MigrationError {
@@ -410,10 +588,9 @@ fn failure_detection(timeout: Duration) -> FailureDetection {
     }
 }
 
-fn control_config(source: bool) -> ChannelConfig {
-    let mut receive = ReceiveConfig::window(if source { 0 } else { 2 }, MAX_CONTROL);
+fn control_config() -> ChannelConfig {
+    let mut receive = ReceiveConfig::window(2, MAX_CONTROL);
     receive.in_order = true;
-    receive.response_buffers = Some(if source { 1 } else { 0 });
     ChannelConfig {
         receive,
         send: SendConfig::buffers(2),
@@ -422,13 +599,23 @@ fn control_config(source: bool) -> ChannelConfig {
     }
 }
 
+fn setup_config() -> ChannelConfig {
+    let mut receive = ReceiveConfig::window(1, MAX_SETUP);
+    receive.in_order = true;
+    ChannelConfig {
+        receive,
+        send: SendConfig::buffers(1),
+        ..Default::default()
+    }
+}
+
 fn memory_config(source: bool) -> ChannelConfig {
     let (receive, send) = if source {
         let mut send = SendConfig::buffers(MEMORY_WINDOW * 2);
-        send.buffer_size = Some(MEMORY_HEADER as u32);
+        send.buffer_size = Some(MAX_CONTENT_HEADER as u32);
         (ReceiveConfig::none(), send)
     } else {
-        let size = MEMORY_CHUNK as u32 + MEMORY_HEADER as u32;
+        let size = MEMORY_CHUNK as u32 + MAX_CONTENT_HEADER as u32;
         (
             ReceiveConfig::window(MEMORY_WINDOW, size),
             SendConfig::buffers(0),
@@ -442,26 +629,18 @@ fn memory_config(source: bool) -> ChannelConfig {
     }
 }
 
-fn state_config(source: bool) -> ChannelConfig {
+fn unit_config(source: bool) -> ChannelConfig {
     let mut receive = if source {
         ReceiveConfig::none()
     } else {
-        ReceiveConfig::window(8, STATE_CHUNK)
+        ReceiveConfig::window(STATE_WINDOW, (STATE_CHUNK + MAX_CONTENT_HEADER) as u32)
     };
     receive.in_order = true;
     ChannelConfig {
         receive,
-        send: SendConfig::buffers(if source { 8 } else { 0 }),
+        send: SendConfig::buffers(if source { STATE_WINDOW } else { 0 }),
         ..Default::default()
     }
-}
-
-pub fn encode<T: Protobuf>(value: T) -> Vec<u8> {
-    mesh::payload::encode(value)
-}
-
-pub fn decode<T: Protobuf>(data: &[u8]) -> Result<T, mesh::payload::Error> {
-    mesh::payload::decode(data)
 }
 
 #[cfg(test)]
@@ -485,9 +664,9 @@ mod tests {
             peer: Duration::from_secs(5),
             step: STEP_TIMEOUT,
         };
-        let mut nodes = [Role::Source, Role::Destination]
+        let nodes = [Role::Source, Role::Destination]
             .map(|role| Session::new(role, timeouts, mesh::channel().0));
-        let [source_node, destination_node] = &mut nodes;
+        let [source_node, destination_node] = &nodes;
         let memory = || GuestMemory::allocate(4096);
         let (channels, _peer) = futures::future::try_join(
             source_node.establish("test", source.into_handle(), memory()),
@@ -496,14 +675,10 @@ mod tests {
         .await
         .unwrap();
         let mut control = channels.control;
-        destination_node
-            .instance
-            .as_ref()
-            .unwrap()
-            .abort(AbortReason {
-                code: Reason::Cancelled as u32,
-                text: "a client cancelled".into(),
-            });
+        destination_node.instance.get().unwrap().abort(AbortReason {
+            code: Reason::Cancelled as u32,
+            text: "a client cancelled".into(),
+        });
         PolledTimer::new(&driver)
             .sleep(Duration::from_millis(100))
             .await;

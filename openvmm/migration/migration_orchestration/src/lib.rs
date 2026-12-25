@@ -9,19 +9,22 @@
 //! transfer.
 
 #![forbid(unsafe_code)]
+#![expect(dead_code, reason = "the driver that uses the new modules is missing")]
 
-#[expect(dead_code, reason = "the orchestration does not use the decisions yet")]
+mod clock;
 mod decision;
-mod destination;
+mod gate;
+#[expect(
+    unused_imports,
+    reason = "the driver that uses the messages is missing"
+)]
 mod protocol;
 mod session;
-mod source;
-#[cfg(test)]
-mod tests;
-#[cfg_attr(not(test), expect(dead_code, reason = "only the decisions use it yet"))]
+mod stop_and_copy;
+mod timeline;
 mod transfer;
 mod vm;
 
-pub use destination::MigratedVm;
-pub use destination::run_destination;
-pub use source::run_source;
+pub use stop_and_copy::MigratedVm;
+pub use stop_and_copy::run_destination;
+pub use stop_and_copy::run_source;

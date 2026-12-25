@@ -61,6 +61,7 @@ impl StateUnits {
     ) -> Result<(), StateTransitionError> {
         let changes = {
             let inner = self.inner.lock();
+            inner.assert_no_session();
             inner
                 .units
                 .values()

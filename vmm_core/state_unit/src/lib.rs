@@ -30,7 +30,14 @@
 
 #![forbid(unsafe_code)]
 
+mod migration;
 mod quiesce;
+
+pub use migration::DifferentStates;
+pub use migration::MigrationSession;
+pub use migration::UnitControl;
+pub use migration::UnitError;
+pub use migration::UnitInfo;
 
 use futures::FutureExt;
 use futures::StreamExt;
@@ -49,6 +56,7 @@ use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
 use parking_lot::Mutex;
+use parking_lot::MutexGuard;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -248,10 +256,6 @@ impl StateRequest {
 #[inspect(transparent)]
 pub struct StateUnits {
     inner: Arc<Mutex<Inner>>,
-    #[inspect(skip)]
-    running: bool,
-    #[inspect(skip)]
-    restore_allowed: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Inspect)]
@@ -267,6 +271,11 @@ enum State {
 
 #[derive(Debug)]
 struct Inner {
+    running: bool,
+    restore_allowed: bool,
+    /// The [`MigrationSession`] that controls the units.
+    session: Option<u64>,
+    next_session: u64,
     next_id: u64,
     units: BTreeMap<u64, Unit>,
     names: HashMap<Arc<str>, u64>,
@@ -279,6 +288,8 @@ struct Unit {
     dependencies: BTreeSet<u64>,
     dependents: BTreeSet<u64>,
     state: State,
+    /// Only used by a [`MigrationSession`].
+    restore_allowed: bool,
     inspect_sensitivity: inspect::SensitivityLevel,
 }
 
@@ -493,12 +504,14 @@ impl StateUnits {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
+                running: false,
+                restore_allowed: true,
+                session: None,
+                next_session: 0,
                 next_id: 0,
                 units: BTreeMap::new(),
                 names: HashMap::new(),
             })),
-            running: false,
-            restore_allowed: true,
         }
     }
 
@@ -527,8 +540,11 @@ impl StateUnits {
     }
 
     /// Check if state units are currently running.
+    ///
+    /// During a [`MigrationSession`], returns whether they were running when it
+    /// started.
     pub fn is_running(&self) -> bool {
-        self.running
+        self.inner.lock().running
     }
 
     /// Starts any units that are individually stopped, because they were added
@@ -542,8 +558,10 @@ impl StateUnits {
     }
 
     /// Starts all the state units.
+    ///
+    /// Panics during a [`MigrationSession`].
     pub async fn start(&mut self) {
-        self.restore_allowed = false;
+        self.begin(None).restore_allowed = false;
         self.run_op(
             "start",
             None,
@@ -555,12 +573,14 @@ impl StateUnits {
             |unit| Some(&unit.dependencies),
         )
         .await;
-        self.running = true;
+        self.inner.lock().running = true;
     }
 
     /// Stops all the state units.
+    ///
+    /// Panics if stopped, or during a [`MigrationSession`].
     pub async fn stop(&mut self) {
-        assert!(self.running);
+        drop(self.begin(Some(true)));
         // Stop units in reverse dependency order so that a dependency is not
         // stopped before its dependant.
         self.run_op(
@@ -574,15 +594,14 @@ impl StateUnits {
             |unit| Some(&unit.dependents),
         )
         .await;
-        self.running = false;
+        self.inner.lock().running = false;
     }
 
     /// Resets all the state units.
     ///
-    /// Panics if running.
+    /// Panics if running, or during a [`MigrationSession`].
     pub async fn reset(&mut self) -> Result<(), StateTransitionError> {
-        assert!(!self.running);
-        self.restore_allowed = false;
+        self.begin(Some(false)).restore_allowed = false;
         // Reset in dependency order so that dependants observe their
         // dependencies' reset state.
         let r = self
@@ -599,15 +618,15 @@ impl StateUnits {
             .await;
 
         check("reset", r)?;
-        self.restore_allowed = true;
+        self.inner.lock().restore_allowed = true;
         Ok(())
     }
 
     /// Saves all the state units.
     ///
-    /// Panics if running.
+    /// Panics if running, or during a [`MigrationSession`].
     pub async fn save(&mut self) -> Result<Vec<SavedStateUnit>, StateTransitionError> {
-        assert!(!self.running);
+        drop(self.begin(Some(false)));
         // Save can occur in any order since it will not observably mutate
         // state.
         let r = self
@@ -640,13 +659,13 @@ impl StateUnits {
     /// unit-name validation errors leave eligibility unchanged. Saving does not
     /// consume eligibility, and saving restored state before start is supported.
     ///
-    /// Panics if running.
+    /// Panics if running, or during a [`MigrationSession`].
     pub async fn restore(
         &mut self,
         states: Vec<SavedStateUnit>,
     ) -> Result<(), StateTransitionError> {
-        assert!(!self.running);
-        if !self.restore_allowed {
+        let restore_allowed = self.begin(Some(false)).restore_allowed;
+        if !restore_allowed {
             return Err(StateTransitionError {
                 op: "restore",
                 error: StateTransitionErrorKind::RestoreRequiresReset,
@@ -684,7 +703,7 @@ impl StateUnits {
 
         check("restore", r)?;
 
-        self.restore_allowed = false;
+        self.inner.lock().restore_allowed = false;
         let r = self
             .run_op(
                 "restore",
@@ -710,6 +729,17 @@ impl StateUnits {
         check("restore", r)?;
 
         Ok(())
+    }
+
+    /// Checks that an operation on all units can start. Panics if this is not
+    /// the case, or if the units do not have the expected state.
+    fn begin(&mut self, running: Option<bool>) -> MutexGuard<'_, Inner> {
+        let inner = self.inner.lock();
+        inner.assert_no_session();
+        if let Some(running) = running {
+            assert_eq!(inner.running, running, "unexpected state of the units");
+        }
+        inner
     }
 
     /// Runs a state change operation on a set of units.
@@ -833,6 +863,13 @@ impl StateUnits {
 }
 
 impl Inner {
+    fn assert_no_session(&self) {
+        assert!(
+            self.session.is_none(),
+            "a migration controls the units on their own"
+        );
+    }
+
     fn ready_set(&self, unit_ids: Option<&[u64]>) -> ReadySet {
         let map = |id, unit: &Unit| {
             (
@@ -964,9 +1001,12 @@ impl UnitBuilder<'_> {
     }
 
     /// Adds a new state unit sending requests to `send`.
+    ///
+    /// Panics during a [`MigrationSession`].
     pub fn build(self, send: Sender<StateRequest>) -> Result<UnitHandle, NameInUse> {
         let id = {
             let mut inner = self.units.inner.lock();
+            inner.assert_no_session();
             let id = inner.next_id;
             let entry = match inner.names.entry(self.name.clone()) {
                 hash_map::Entry::Occupied(_) => return Err(NameInUse(self.name)),
@@ -989,6 +1029,7 @@ impl UnitBuilder<'_> {
                     dependencies: self.dependencies,
                     dependents: self.dependents,
                     state: State::Stopped,
+                    restore_allowed: false,
                     inspect_sensitivity: self.inspect_sensitivity,
                 },
             );
@@ -1083,6 +1124,7 @@ impl Ready {
 
 #[cfg(test)]
 mod tests {
+    mod migration;
     mod quiesce;
 
     use super::StateTransitionErrorKind;

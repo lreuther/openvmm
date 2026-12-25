@@ -103,6 +103,17 @@ pub type StartMigrationRpc = Rpc<Box<StartMigrationParams>, Result<(), Migration
 /// Runs the VM on this node after the transfer.
 pub type ResumeMigratedVmRpc = Rpc<(), Result<(), MigrationError>>;
 
+/// What the VM worker reports about an attempt, in the order in which it
+/// happens.
+#[derive(Debug, MeshPayload)]
+pub enum MigrationReport {
+    Event(MigrationEvent),
+    /// The virtual processors of the destination can start. The worker starts
+    /// them only after the controller has acknowledged this: if the worker
+    /// terminates later, the controller must assume that the VM ran on this node.
+    ProcessorsCanStart(Rpc<(), ()>),
+}
+
 /// An event of the VM worker.
 #[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
 pub struct MigrationEvent {
@@ -134,6 +145,18 @@ pub enum MigrationEventKind {
     BlackoutEnded {
         running: bool,
     },
+}
+
+/// The time from the stop of the first virtual processor on the source to the
+/// start of the first one on the node that continues the VM.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct BlackoutTime {
+    #[mesh(1)]
+    pub duration_us: u64,
+    /// The largest possible error of the comparison of both clocks.
+    #[mesh(2)]
+    pub uncertainty_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
