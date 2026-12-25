@@ -276,6 +276,7 @@ itself records what its devices write.
 | Hypervisor | Requirement | What to expect |
 | --- | --- | --- |
 | KVM | Linux 5.7 or later, but see the warning below | The search for changes hardly depends on the memory size |
+| MSHV | An x86-64 host whose kernel has the ioctl `MSHV_GET_GPAP_RANGE_ACCESS` | The search depends on the memory that the VM accesses. **Not validated yet:** OpenVMM logs a warning for each migration. Compare the checksums, or do not use passes |
 | WHP | A version of Windows with the dirty page tracking | Each search reads the state of all memory. The last one is a part of the blackout: about 100 ms for 32 GiB with four threads. Use it for VMs with up to 64 GiB |
 
 ```admonish warning title="Linux 6.12 to 7.1 on Intel processors"

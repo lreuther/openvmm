@@ -10,6 +10,7 @@ use crate::Query;
 use crate::QueryMode;
 use crate::QueryResult;
 use crate::RangeSize;
+use crate::SingleUser;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -44,6 +45,7 @@ pub struct SimulatedMemory {
     pub flush: AtomicBool,
     failure: Mutex<Option<Failure>>,
     queries: Mutex<Vec<Query>>,
+    user: SingleUser,
 }
 
 /// A query that fails.
@@ -72,6 +74,7 @@ impl SimulatedMemory {
             flush: AtomicBool::new(true),
             failure: Mutex::new(None),
             queries: Mutex::new(Vec::new()),
+            user: SingleUser::default(),
         })
     }
 
@@ -83,7 +86,7 @@ impl SimulatedMemory {
             parallel_queries: true,
             final_query: FinalQuery::Ranges,
         };
-        HierarchicalTracking::new(self.clone(), capabilities)
+        HierarchicalTracking::new(self.clone(), capabilities, self.user.clone())
     }
 
     /// Whether somebody tracks the changes.

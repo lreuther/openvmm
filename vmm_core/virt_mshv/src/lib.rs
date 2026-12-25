@@ -18,6 +18,10 @@ cfg_select! {
     }
 }
 
+// TODO: support aarch64. The guest memory must not be read before the flush of the
+// translations is visible to this processor.
+#[cfg(guest_arch = "x86_64")]
+mod dirty_tracking;
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
 pub mod irqfd;
@@ -302,6 +306,14 @@ pub fn is_snp_available() -> bool {
     }
 }
 
+/// Returns whether MSHV can find the memory that a VM changes on this machine.
+pub fn is_dirty_tracking_available() -> bool {
+    cfg_select! {
+        guest_arch = "x86_64" => dirty_tracking::is_available(),
+        _ => false,
+    }
+}
+
 /// Prototype partition.
 pub struct MshvProtoPartition<'a> {
     config: ProtoPartitionConfig<'a>,
@@ -412,6 +424,9 @@ struct MshvPartitionInner {
     /// Whether the current partition reset scrubbed hypervisor-managed state.
     /// Published before per-VP reset requests are dispatched.
     reset_with_scrub: AtomicBool,
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    dirty_tracking_user: virt_support_dirty_tracking::SingleUser,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -522,6 +537,8 @@ impl virt::ResetPartition for MshvPartition {
             isolation: _,
             time_frozen,
             reset_with_scrub,
+            #[cfg(guest_arch = "x86_64")]
+                dirty_tracking_user: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
@@ -1172,6 +1189,11 @@ impl virt::PartitionMemoryMapper for MshvPartition {
             return Some(self.inner.clone());
         }
         None
+    }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn dirty_tracking(&self) -> Option<Arc<dyn virt::dirty_tracking::DirtyTracking>> {
+        dirty_tracking::new(&self.inner)
     }
 }
 

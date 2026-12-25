@@ -115,12 +115,13 @@ pub struct HierarchicalTracking<S> {
 }
 
 impl<S: 'static + AccessStateSource> HierarchicalTracking<S> {
-    /// `capabilities` are the ones of the source.
-    pub fn new(source: Arc<S>, capabilities: DirtyTrackingCapabilities) -> Self {
+    /// `capabilities` are the ones of the source. All objects for the same partition
+    /// must get the same `user`.
+    pub fn new(source: Arc<S>, capabilities: DirtyTrackingCapabilities, user: SingleUser) -> Self {
         Self {
             source,
             capabilities,
-            user: SingleUser::default(),
+            user,
         }
     }
 }
