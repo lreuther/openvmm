@@ -28,7 +28,7 @@ use migration::Step;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
-use openvmm_defs::migration::MigrationEvent;
+use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::rpc::VmRpc;
@@ -202,6 +202,22 @@ impl Default for GuestPowerActions {
     }
 }
 
+/// Forwards a report of the worker to the RPC server.
+fn forward(report: MigrationReport, event_send: &mesh::Sender<VmControllerEvent>) {
+    match report {
+        MigrationReport::Event(event) => {
+            event_send.send(VmControllerEvent::Migration(MigrationUpdate::Event(event)));
+        }
+        MigrationReport::ProcessorsCanStart(rpc) => {
+            // The status must contain this before a processor can run. If the
+            // worker terminates later, it is unknown whether the VM ran.
+            let update = MigrationUpdate::ProcessorsCanStart;
+            event_send.send(VmControllerEvent::Migration(update));
+            rpc.complete(());
+        }
+    }
+}
+
 /// Decide what to do for a guest halt, given the per-event actions.
 fn action_for(reason: &HaltReason, actions: &GuestPowerActions) -> GuestPowerAction {
     match reason {
@@ -229,7 +245,7 @@ impl VmController {
             Worker(WorkerEvent),
             VncWorker(WorkerEvent),
             Halt(HaltReason),
-            Migration(MigrationEvent),
+            Migration(MigrationReport),
             Resumed(Result<Result<(), MigrationError>, RpcError>),
         }
 
@@ -257,7 +273,7 @@ impl VmController {
                     .map(Event::VncWorker);
                 let halt = (&mut notify_recv).map(Event::Halt);
                 let (events, resume) = match &mut self.migration {
-                    Some(migration) => (Some(&mut migration.events), migration.resume.as_mut()),
+                    Some(migration) => (Some(&mut migration.reports), migration.resume.as_mut()),
                     None => (None, None),
                 };
                 let events = futures::stream::iter(events)
@@ -300,8 +316,8 @@ impl VmController {
                     quit = true;
                     rpc_closed = true;
                 }
-                Event::Migration(event) => {
-                    deferred_halt = self.handle_migration_event(event, &event_send);
+                Event::Migration(report) => {
+                    deferred_halt = self.handle_migration_report(report, &event_send);
                 }
                 Event::Resumed(result) => {
                     if let Some(migration) = &mut self.migration {
@@ -378,7 +394,7 @@ impl VmController {
                         tracing::info!("vnc worker restarted");
                     }
                 },
-                Event::Halt(reason) if self.migration.is_some() => {
+                Event::Halt(reason) if self.migration.as_ref().is_some_and(|m| m.controls_vm()) => {
                     // The worker ends the attempt. The action follows then.
                     tracing::info!(?reason, "guest halted during a migration");
                     if let Some(migration) = &mut self.migration {
@@ -523,7 +539,7 @@ impl VmController {
 
     async fn start_migration(&mut self, request: StartMigration) -> Result<(), MigrationError> {
         let (cancel_context, cancel) = CancelContext::new().with_cancel();
-        let (send, events) = mesh::channel();
+        let (send, reports) = mesh::channel();
         let role = request.role;
         self.vm_rpc
             .call(
@@ -531,7 +547,7 @@ impl VmController {
                 Box::new(StartMigrationParams {
                     request,
                     cancel: cancel_context,
-                    events: send,
+                    reports: send,
                 }),
             )
             .await
@@ -543,25 +559,28 @@ impl VmController {
                 )
                 .with(MigrationErrorItem::from_error("VM worker", &error))
             })??;
-        self.migration = Some(ActiveMigration::new(role, cancel, events));
+        self.migration = Some(ActiveMigration::new(role, cancel, reports));
         self.stop_limits.get_or_insert_default();
         Ok(())
     }
 
-    /// Forwards an event. Returns the guest power event that waited for the end
-    /// of the attempt.
-    fn handle_migration_event(
+    /// Forwards a report. Returns the guest power event that waited until the
+    /// attempt does not control the VM any more.
+    fn handle_migration_report(
         &mut self,
-        event: MigrationEvent,
+        report: MigrationReport,
         event_send: &mesh::Sender<VmControllerEvent>,
     ) -> Option<HaltReason> {
-        let step = self.migration.as_mut()?.event(&event.kind);
-        event_send.send(VmControllerEvent::Migration(MigrationUpdate::Event(event)));
-        if step == Step::End {
-            return self.migration.take()?.deferred_halt;
+        let step = match &report {
+            MigrationReport::Event(event) => self.migration.as_mut()?.event(&event.kind),
+            MigrationReport::ProcessorsCanStart(_) => Step::None,
+        };
+        forward(report, event_send);
+        match step {
+            Step::End => self.migration.take()?.deferred_halt,
+            Step::Returned => self.migration.as_mut()?.deferred_halt.take(),
+            Step::Resume | Step::None => None,
         }
-        self.perform(step, event_send);
-        None
     }
 
     fn perform(&mut self, step: Step, event_send: &mesh::Sender<VmControllerEvent>) {
@@ -578,8 +597,8 @@ impl VmController {
         error: Option<MigrationErrorItem>,
     ) {
         if let Some(mut migration) = self.migration.take() {
-            while let Some(event) = migration.events.next().await {
-                event_send.send(VmControllerEvent::Migration(MigrationUpdate::Event(event)));
+            while let Some(report) = migration.reports.next().await {
+                forward(report, event_send);
             }
             // The worker ends directly after it failed to run the VM. Its reply
             // is the only proof that the VM did not run.

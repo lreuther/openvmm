@@ -72,9 +72,8 @@ use mesh::payload::message::ProtobufMessage;
 use mesh_worker::Worker;
 use mesh_worker::WorkerId;
 use mesh_worker::WorkerRpc;
-use migration::DestinationVm;
-use migration::SourceMigration;
-use migration::WorkerVm;
+use migration::Migration;
+use migration_transport_defs::Role;
 use missing_dev::MissingDevManifest;
 use openvmm_defs::config::Aarch64TopologyConfig;
 use openvmm_defs::config::ArchTopologyConfig;
@@ -328,9 +327,23 @@ pub struct RestartState {
 // Do not use during program execution
 static LOADED_VM: DebugPtr<LoadedVm> = DebugPtr::new();
 
+/// The state unit that contains the virtual processors.
+const PARTITION_UNIT: &str = "partition";
+
+/// The state that the devices get after their construction.
+enum InitialState {
+    /// Assign the resources of the PCI devices, and load the firmware.
+    Boot,
+    /// Restore all units.
+    Restore(SavedState),
+    /// Leave the units without a state, because a migration restores them.
+    Migration,
+}
+
 /// The VM worker, used to create and run a VM partition.
 pub struct VmWorker {
-    vm: WorkerVm,
+    vm: LoadedVm,
+    migration: Migration,
     rpc: mesh::Receiver<VmRpc>,
     device_thread: JoinHandle<()>,
 }
@@ -345,6 +358,7 @@ impl Worker for VmWorker {
 
         let manifest = Manifest::from_config(parameters.cfg);
 
+        let hypervisor_name = parameters.hypervisor.name();
         let hypervisor = block_on(ResourceResolver::new().resolve(parameters.hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
@@ -354,33 +368,24 @@ impl Worker for VmWorker {
             manifest,
             parameters.guest_ram,
         ))?;
-        let saved_state = match parameters.start {
-            VmStartMode::Boot => None,
+        let (initial_state, role) = match parameters.start {
+            VmStartMode::Boot => (InitialState::Boot, Role::Source),
             VmStartMode::Restore(restore) => {
                 tracing::info!(kind = ?restore.kind, "restoring VM from saved state");
-                Some(
-                    restore
-                        .saved_state
-                        .parse()
-                        .context("failed to decode saved state")?,
-                )
+                let saved_state = restore
+                    .saved_state
+                    .parse()
+                    .context("failed to decode saved state")?;
+                (InitialState::Restore(saved_state), Role::Source)
             }
-            VmStartMode::MigrationDestination => {
-                return Ok(Self {
-                    vm: WorkerVm::Destination(Box::new(DestinationVm {
-                        vm,
-                        notify: parameters.notify,
-                    })),
-                    rpc: parameters.rpc,
-                    device_thread,
-                });
-            }
+            VmStartMode::MigrationDestination => (InitialState::Migration, Role::Destination),
         };
 
-        let vm = block_with_io(|_| vm.load(saved_state, parameters.notify))?;
+        let vm = block_with_io(|_| vm.load(initial_state, parameters.notify))?;
 
         Ok(Self {
-            vm: WorkerVm::Loaded(Box::new(vm)),
+            vm,
+            migration: Migration::new(role, hypervisor_name),
             rpc: parameters.rpc,
             device_thread,
         })
@@ -398,6 +403,7 @@ impl Worker for VmWorker {
         } = state;
         let (device_thread, device_driver) = new_device_thread();
 
+        let hypervisor_name = hypervisor.name();
         let hypervisor = block_on(ResourceResolver::new().resolve(hypervisor, ()))
             .context("failed to resolve hypervisor backend")?;
 
@@ -408,35 +414,30 @@ impl Worker for VmWorker {
             shared_memory.map(|smb| GuestRamSource::MapShared(smb.into_mappable().into())),
         ))?;
         pal_async::local::block_on(async {
-            let mut vm = vm.load(Some(saved_state), notify).await?;
+            let mut vm = vm.load(InitialState::Restore(saved_state), notify).await?;
 
             if running {
                 vm.resume().await;
             }
             Ok(Self {
-                vm: WorkerVm::Loaded(Box::new(vm)),
+                vm,
+                migration: Migration::new(Role::Source, hypervisor_name),
                 rpc,
                 device_thread,
             })
         })
     }
 
-    fn run(mut self, mut worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
-        DefaultPool::run_with(async |driver| {
+    fn run(self, worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
+        let result = DefaultPool::run_with(async |driver| {
             let driver = driver;
-            let vm = match self.vm {
-                WorkerVm::Loaded(vm) => *vm,
-                WorkerVm::Destination(vm) => match vm.wait(&mut self.rpc, &mut worker_rpc).await? {
-                    Some(vm) => vm,
-                    None => return Ok(()),
-                },
-            };
-            LOADED_VM.store(&vm);
-            vm.run(&driver, self.rpc, worker_rpc).await;
-            anyhow::Ok(())
-        })?;
+            LOADED_VM.store(&self.vm);
+            self.vm
+                .run(&driver, self.migration, self.rpc, worker_rpc)
+                .await
+        });
         self.device_thread.join().unwrap();
-        Ok(())
+        result
     }
 }
 
@@ -1614,13 +1615,13 @@ impl InitializedVm {
         })
     }
 
-    /// Loads the state for an initialized VM.
+    /// Creates the devices of an initialized VM, and loads its initial state.
     ///
     // FUTURE: move more of this logic into new() so that more can be done
-    //         outside the VM-PHU/live migration blackout window.
+    //         outside the VM-PHU blackout window.
     async fn load(
         self,
-        saved_state: Option<SavedState>,
+        initial_state: InitialState,
         client_notify_send: mesh::Sender<HaltReason>,
     ) -> Result<LoadedVm, anyhow::Error> {
         use vmotherboard::options::dev;
@@ -2139,7 +2140,7 @@ impl InitializedVm {
             device_interfaces: base_chipset_device_interfaces,
         } = BaseChipsetBuilder::new(
             BaseChipsetFoundation {
-                is_restoring: saved_state.is_some(),
+                is_restoring: !matches!(initial_state, InitialState::Boot),
                 untrusted_dma_memory: gm.clone(),
                 // There is no access to encrypted memory on the host, so this
                 // may be misleading. Presumably in any confidential VM
@@ -3270,7 +3271,7 @@ impl InitializedVm {
         let (partition_unit, vp_runners) = PartitionUnit::new(
             driver_source.simple(),
             state_units
-                .add("partition")
+                .add(PARTITION_UNIT)
                 .depends_on(devices.chipset_unit())
                 .depends_on(vmtime.handle()),
             partition.clone().into_vm_partition(),
@@ -3384,17 +3385,20 @@ impl InitializedVm {
             },
         };
 
-        if let Some(saved_state) = saved_state {
-            this.restore(saved_state)
+        match initial_state {
+            InitialState::Boot => {
+                // Assign PCI bus numbers/BARs before building firmware so that the
+                // ACPI tables (specifically the SRAT generic-initiator entries) can
+                // read the assigned secondary bus numbers from the root ports'
+                // bridge registers.
+                this.assign_pci_resources().await?;
+                this.inner.load_firmware(false).await?;
+            }
+            InitialState::Restore(saved_state) => this
+                .restore(saved_state)
                 .await
-                .context("loadedvm restore failed")?;
-        } else {
-            // Assign PCI bus numbers/BARs before building firmware so that the
-            // ACPI tables (specifically the SRAT generic-initiator entries) can
-            // read the assigned secondary bus numbers from the root ports'
-            // bridge registers.
-            this.assign_pci_resources().await?;
-            this.inner.load_firmware(false).await?;
+                .context("loadedvm restore failed")?,
+            InitialState::Migration => {}
         }
 
         Ok(this)
@@ -3911,18 +3915,20 @@ impl LoadedVm {
         result
     }
 
-    pub async fn run(
+    /// Runs until the worker must stop. Returns an error if the VM is unusable.
+    async fn run(
         mut self,
         driver: &impl Spawn,
+        mut migration: Migration,
         mut rpc_recv: mesh::Receiver<VmRpc>,
         mut worker_rpc: mesh::Receiver<WorkerRpc<RestartState>>,
-    ) {
+    ) -> anyhow::Result<()> {
         enum Event {
             WorkerRpc(Result<WorkerRpc<RestartState>, mesh::RecvError>),
             VmRpc(Result<VmRpc, mesh::RecvError>),
             Halt(Result<HaltReason, mesh::RecvError>),
             DeviceRemoved,
-            Migration(openvmm_defs::migration::SourceRequest),
+            Migration(migration_orchestration::OwnerRequest),
             AcpiPcieEjected(acpi_pcie::EjectCompletion),
         }
 
@@ -3947,9 +3953,8 @@ impl LoadedVm {
         let mut worker_rpc = worker_rpc_recv;
         let mut device_removal = DeviceRemovalState::default();
         let mut deferred = VecDeque::new();
-        let mut migration = SourceMigration::default();
 
-        loop {
+        let result = loop {
             let queued = if !device_removal.is_pending() {
                 deferred.pop_front()
             } else {
@@ -3988,9 +3993,18 @@ impl LoadedVm {
                 continue;
             }
 
+            if matches!(event, Event::VmRpc(_) | Event::WorkerRpc(_))
+                && let Err(error) = migration.catch_up(&mut self)
+            {
+                break Err(error);
+            }
             match event {
                 Event::DeviceRemoved => {}
-                Event::Migration(request) => migration.handle(&mut self, request).await,
+                Event::Migration(request) => {
+                    if let Err(error) = migration.handle(&mut self, request) {
+                        break Err(error);
+                    }
+                }
                 Event::AcpiPcieEjected((index, response)) => {
                     let port = &self.inner.acpi_pcie_hotplug[index as usize].port;
                     if let Some(index) = self.inner.pcie_hotplug_devices.iter()
@@ -4008,9 +4022,9 @@ impl LoadedVm {
                         response.complete(Err(RemoteError::new(error)));
                     }
                 }
-                Event::WorkerRpc(Err(_)) => break,
+                Event::WorkerRpc(Err(_)) => break Ok(()),
                 Event::WorkerRpc(Ok(message)) => match message {
-                    WorkerRpc::Stop => break,
+                    WorkerRpc::Stop => break Ok(()),
                     WorkerRpc::Restart(rpc) if migration.is_active() => {
                         let error = anyhow::anyhow!("a migration is active");
                         rpc.complete(Err(RemoteError::new(error)));
@@ -4039,7 +4053,7 @@ impl LoadedVm {
                                     .serialize(rpc_recv, shared_memory, saved_state)
                                     .await));
 
-                                return;
+                                return Ok(());
                             }
                             Err(err) => {
                                 if stopped {
@@ -4058,17 +4072,18 @@ impl LoadedVm {
                         #[cfg(target_os = "linux")]
                         resp.field("vfio", &self.inner.vfio_inspect)
                             .field("vfio_cdev", &self.inner.vfio_cdev_inspect);
+                        migration.inspect(resp);
                     }),
                 },
-                Event::VmRpc(Err(_)) => break,
+                Event::VmRpc(Err(_)) => break Ok(()),
                 Event::VmRpc(Ok(message)) if migration.conflicts_with(&message) => {
                     tracing::warn!("rejected an operation on a migrating VM");
                 }
                 Event::VmRpc(Ok(message)) => match message {
                     VmRpc::StartMigration(rpc) => {
-                        rpc.handle_sync(|params| migration.start(&self, *params));
+                        rpc.handle_sync(|params| migration.start(&mut self, *params));
                     }
-                    VmRpc::ResumeMigratedVm(rpc) => migration.resume(&mut self, rpc).await,
+                    VmRpc::ResumeMigratedVm(rpc) => migration.resume(rpc),
                     VmRpc::Reset(rpc) => {
                         migration.guest_restarted();
                         rpc.handle_failable(async |()| self.reset(true).await).await
@@ -4513,22 +4528,25 @@ impl LoadedVm {
                             .await
                     }
                 },
-                Event::Halt(Err(_)) => break,
+                Event::Halt(Err(_)) => break Ok(()),
                 Event::Halt(Ok(reason)) => {
                     migration.guest_halted(&reason);
                     self.inner.client_notify_send.send(reason);
                 }
             }
-        }
+        };
 
-        migration.end().await;
+        let can_stop = migration.end(&mut self).await;
         device_removal.drain().await;
-        self.pause().await;
+        if can_stop {
+            self.pause().await;
+        }
         self.teardown_chipset_devices().await;
         self.inner.partition_unit.teardown().await;
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;
         }
+        result
     }
 
     async fn teardown_chipset_devices(&mut self) {

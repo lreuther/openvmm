@@ -30,6 +30,13 @@ unsupported setting. This includes disks, network adapters, PCIe and isolation.
 A VM whose devices or memory size changed after its creation cannot migrate
 either.
 
+Each node also checks the VM that exists, and not only its configuration. All
+components must be on a list, because the migration has to know who writes the
+guest memory. For example, the memory of a VM that `RestoreVM` created is in a
+file, so this VM cannot migrate. If you add a device to OpenVMM, a test fails
+until you add the device to the list of allowed or of rejected components in
+`migration_orchestration/src/allow_list.rs`.
+
 ```admonish warning
 The nodes do not compare the features of their processors. If they differ, the
 guest can crash after the migration.
@@ -50,15 +57,20 @@ sequenceDiagram
     C->>D: CreateVM(migration_destination)
     C->>D: StartMigration(destination, sockets)
     C->>S: StartMigration(source, sockets)
-    Note over S: Stops the VM
-    S->>D: Guest memory and state
-    S-->>C: OWNERSHIP_TRANSFER_READY
-    S->>D: Ready
-    D-->>C: OWNERSHIP_TRANSFER_READY
-    Note over C: Transfers the ownership<br/>of shared resources
-    C->>D: FinalizeMigration(RESUME)
-    Note over D: Runs the VM
-    S-->>C: TRANSFER_ENDED
+    Note over S: Stops the VM,<br/>and saves its state
+    par
+        S->>D: Guest memory and state
+    and
+        S-->>C: OWNERSHIP_TRANSFER_READY
+        S->>D: Ready
+        D-->>C: OWNERSHIP_TRANSFER_READY
+        Note over C: Transfers the ownership<br/>of shared resources
+        C->>D: FinalizeMigration(RESUME)
+    end
+    Note over D: Restores and runs the VM
+    D->>S: The VM runs
+    S-->>C: PEER_BLACKOUT_ENDED
+    D-->>C: The VM runs
     C->>S: FinalizeMigration(STOP)
 ```
 
@@ -66,8 +78,56 @@ This version stops the VM first, and then transfers everything once. The time
 during which the VM does not run therefore grows with the memory size. The clock
 of the guest stands still during that time, so the guest should use NTP.
 
+The source gives up the VM as soon as its state is saved and its devices do not
+use any external resource. The transfer of the memory can still be in progress
+then. The client can therefore transfer the ownership of shared resources, such
+as storage, while the memory moves. It can also send `RESUME` earlier. The
+destination runs the VM when it has received everything, and the source has given
+up the VM.
+
 The nodes do not need the client during the transfer. A client that lost its
 connection connects again, and continues with the migration ID.
+
+### State units
+
+Each state unit of the VM, such as a device or the partition, moves
+independently. The orchestration has a task and a channel for each unit. The
+source stops a unit after all units that depend on it, and saves the state of all
+units in parallel after the last one has stopped. The destination restores and
+starts a unit after the units that it depends on. A unit that needs a long time
+therefore delays only the units that depend on it.
+
+If the migration fails before the source has given up the VM, each unit undoes
+its own steps, and the VM continues on the source.
+
+## Blackout time
+
+The *blackout time* is how long no virtual processor could run: from the stop on
+the source to the start on the destination. The status of both nodes contains it
+in `blackout_time`.
+
+The clocks of two hosts are different. The destination compares them during the
+setup, and reports the largest possible error of this comparison as
+`uncertainty_us`. The clocks can drift apart afterwards, which is not included. No
+decision depends on the time.
+
+If the blackout takes longer than you expect:
+
+1. Search the log of each node for `the source has released the VM` and `the VM
+   runs on this node`. These messages contain the operations that define the
+   blackout, with their duration.
+2. Inspect the node `vm/migration` of OpenVMM during the migration. It shows what
+   each state unit does or waits for, and when each operation started and ended.
+
+## Checks of the memory
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `verify_received_pages` of the destination | On | Fails if a page of the guest memory never arrived |
+| `verify_memory_checksums` of the source | Off | Fails if the memory of both nodes is different before the VM runs. Reads the complete memory during the blackout |
+
+Use the checksums to test a new device: if it writes guest memory after it has
+stopped, the migration fails, and the error contains the range.
 
 ## Rules for clients
 

@@ -31,6 +31,7 @@ use std::time::Duration;
 use vmservice::MigrationEventKind;
 use vmservice::MigrationFinalizeAction as Action;
 use vmservice::MigrationPhase;
+use vmservice::start_migration_request::Role;
 
 /// How long the connections for the migration can take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,10 +120,9 @@ impl<'a, N: Node> Attempt<'a, N> {
         Ok(())
     }
 
-    /// Returns the time of an event, if it happened.
-    fn time_of(&self, kind: MigrationEventKind) -> Option<u64> {
-        let event = self.events.iter().find(|event| event.kind() == kind)?;
-        Some(event.time_unix_ms)
+    /// Whether an event happened.
+    fn has(&self, kind: MigrationEventKind) -> bool {
+        self.events.iter().any(|event| event.kind() == kind)
     }
 
     /// Runs the VM on this node. Tries again if the request did not arrive.
@@ -148,6 +148,9 @@ impl<'a, N: Node> Attempt<'a, N> {
     async fn wait_for_end(&mut self) -> Result<(), CallError> {
         while !self.has_ended() {
             self.wait().await?;
+        }
+        if let Some(time) = &self.status.blackout_time {
+            (self.print)(&describe_blackout(time));
         }
         Ok(())
     }
@@ -177,11 +180,22 @@ impl<'a, N: Node> Attempt<'a, N> {
     }
 }
 
+/// Describes the blackout time of an attempt.
+pub(crate) fn describe_blackout(time: &vmservice::MigrationBlackoutTime) -> String {
+    let ms = |us| us as f64 / 1000.0;
+    let mut text = format!("blackout: {:.0} ms", ms(time.duration_us));
+    if time.uncertainty_us != 0 {
+        text += &format!(" (± {:.1} ms)", ms(time.uncertainty_us));
+    }
+    text
+}
+
 /// The options of the source.
 pub(crate) struct SourceOptions {
     pub migration_id: String,
     pub connections: u32,
     pub timeouts: Timeouts,
+    pub options: vmservice::MigrationSourceOptions,
     /// How long to wait for the outcome on the destination after the transfer.
     pub outcome_timeout: Duration,
 }
@@ -239,22 +253,12 @@ pub(crate) async fn run_source(
     }
     // Shows the events that the action caused.
     attempt.wait_for_end().await?;
-    let moved = matches!(outcome, Some(Outcome::Moved { .. }));
+    let moved = matches!(outcome, Some(Outcome::Moved));
     if attempt.vm_is_lost() && !moved {
         print("the source lost the VM, and it does not run on the destination");
         return Ok(Verdict::Undecided);
     }
     if moved {
-        let started = attempt.time_of(MigrationEventKind::BlackoutStarted);
-        if let Some(Outcome::Moved {
-            blackout_ended_unix_ms: Some(ended),
-        }) = outcome
-            && let Some(blackout) = started.and_then(|started| ended.checked_sub(started))
-        {
-            print(&format!(
-                "blackout: {blackout} ms, if the clocks of both nodes are equal"
-            ));
-        }
         print("the VM moved to the destination");
         return Ok(Verdict::Done);
     }
@@ -287,6 +291,7 @@ async fn start_source(
         migration_id: options.migration_id.clone(),
         connections,
         timeouts: options.timeouts,
+        role: Role::Source(options.options.clone()),
     });
     start
         .await
@@ -324,7 +329,7 @@ async fn receive_outcome(link: &mut Link, timeout: Duration, print: Print<'_>) -
     match message {
         Ok(Message::Finished(outcome)) => {
             match &outcome {
-                Outcome::Moved { .. } => {}
+                Outcome::Moved => {}
                 Outcome::NeverRan { error } | Outcome::Unknown { error } => {
                     print(&format!("destination: {error}"));
                 }
@@ -351,11 +356,13 @@ pub(crate) async fn run_destination(
     listener: &MigrationListener,
     config: vmservice::VmConfig,
     timeouts: Timeouts,
+    options: vmservice::MigrationDestinationOptions,
     print: Print<'_>,
 ) -> anyhow::Result<Verdict> {
     node.check_support().await?;
     let mut link = Link::accept(driver, listener).await?;
-    let id = match start_destination(node, listener, config, timeouts, &mut link).await {
+    let started = start_destination(node, listener, config, timeouts, options, &mut link);
+    let id = match started.await {
         Ok(id) => id,
         Err(error) => {
             let error_text = format!("{error:#}");
@@ -372,7 +379,7 @@ pub(crate) async fn run_destination(
         print(&format!("{error:#}"));
     }
     Ok(match outcome {
-        Outcome::Moved { .. } => {
+        Outcome::Moved => {
             print("the VM runs on the destination, unless it was paused before");
             Verdict::Done
         }
@@ -395,6 +402,7 @@ async fn start_destination(
     listener: &MigrationListener,
     config: vmservice::VmConfig,
     timeouts: Timeouts,
+    options: vmservice::MigrationDestinationOptions,
     link: &mut Link,
 ) -> anyhow::Result<String> {
     let (migration_id, token, connections) = match link.receive().await? {
@@ -427,6 +435,7 @@ async fn start_destination(
             migration_id: migration_id.clone(),
             connections,
             timeouts,
+            role: Role::Destination(options),
         });
         start
             .await
@@ -449,10 +458,7 @@ async fn start_destination(
 /// Runs the VM as soon as this is allowed. Returns what happened to it.
 async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Link) -> Outcome {
     let mut link_works = true;
-    while attempt
-        .time_of(MigrationEventKind::OwnershipTransferReady)
-        .is_none()
-    {
+    while !attempt.has(MigrationEventKind::OwnershipTransferReady) {
         if attempt.has_ended() {
             return Outcome::NeverRan {
                 error: attempt.describe_failure(),
@@ -492,9 +498,7 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
         Ok(()) => {
             // Shows the last events. The result is certain without them.
             let _ = attempt.wait_for_end().await;
-            return Outcome::Moved {
-                blackout_ended_unix_ms: attempt.time_of(MigrationEventKind::BlackoutEnded),
-            };
+            return Outcome::Moved;
         }
         Err(error) => error,
     };
@@ -513,12 +517,12 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
         };
     }
     let error = error.to_string();
-    match attempt.time_of(MigrationEventKind::BlackoutEnded) {
-        time @ Some(_) => Outcome::Moved {
-            blackout_ended_unix_ms: time,
-        },
-        None if attempt.status.vm_has_run => Outcome::Unknown { error },
-        None => Outcome::NeverRan { error },
+    if attempt.has(MigrationEventKind::BlackoutEnded) {
+        Outcome::Moved
+    } else if attempt.status.vm_has_run {
+        Outcome::Unknown { error }
+    } else {
+        Outcome::NeverRan { error }
     }
 }
 
@@ -732,6 +736,7 @@ mod tests {
             migration_id: "m".into(),
             connections: 3,
             timeouts: Timeouts::default(),
+            options: Default::default(),
             outcome_timeout: Duration::from_secs(5),
         }
     }
@@ -750,7 +755,16 @@ mod tests {
         let config = vmservice::VmConfig::default();
         let timeouts = Timeouts::default();
         let source = run_source(driver, source, listener.local_addr(), options(), &print);
-        let destination = run_destination(driver, destination, &listener, config, timeouts, &print);
+        let options = Default::default();
+        let destination = run_destination(
+            driver,
+            destination,
+            &listener,
+            config,
+            timeouts,
+            options,
+            &print,
+        );
         futures::future::join(source, destination).await.into()
     }
 

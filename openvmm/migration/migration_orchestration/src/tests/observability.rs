@@ -1,0 +1,159 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Tests what the nodes report about an attempt.
+
+use super::*;
+use crate::clock::CLOCK_REQUESTS;
+use crate::protocol::ClockRequest;
+use test_with_tracing::test;
+
+const DELAY: Duration = Duration::from_millis(50);
+
+/// A VM whose blackout has a minimum duration.
+fn slow_vm() -> VmBuilder {
+    VmBuilder::default().with(1, Operation::Save, Behavior::Delay(DELAY))
+}
+
+/// Both nodes of these tests have the same clock.
+fn check_blackout(time: BlackoutTime, elapsed: Duration) {
+    let BlackoutTime {
+        duration_us,
+        uncertainty_us,
+    } = time;
+    assert!(duration_us + uncertainty_us >= DELAY.as_micros() as u64);
+    assert!(duration_us <= elapsed.as_micros() as u64 + uncertainty_us);
+}
+
+#[async_test]
+async fn both_nodes_know_the_blackout_time() {
+    let start = Instant::now();
+    let mut nodes = Nodes::start(&slow_vm());
+    nodes.destination.resume().await.unwrap();
+    let elapsed = start.elapsed();
+    nodes.destination.events().await;
+    nodes.source.transfer().await;
+    let next = nodes.source.events.next().await;
+    assert_eq!(next, Some(PeerBlackoutEnded { time: None }));
+    let time = nodes.destination.blackout.lock().unwrap();
+    assert_eq!(*nodes.source.blackout.lock(), Some(time));
+    check_blackout(time, elapsed);
+}
+
+/// The source does not need the clock of the destination.
+#[async_test]
+async fn source_knows_its_own_blackout_time() {
+    let start = Instant::now();
+    let mut nodes = Nodes::start(&slow_vm());
+    nodes.source.transfer().await;
+    nodes.destination.transfer().await;
+    drop(nodes.destination.owner.take());
+    nodes.source.resume().await.unwrap();
+    let elapsed = start.elapsed();
+    nodes.source.events().await;
+    let time = nodes.source.blackout.lock().unwrap();
+    assert_eq!(time.uncertainty_us, 0);
+    check_blackout(time, elapsed);
+}
+
+/// The other node cannot keep this one busy with questions.
+#[async_test]
+async fn source_answers_a_limited_number_of_clock_requests() {
+    // The source sends no other message while a unit stops.
+    let vm = VmBuilder::default().with(0, Operation::Stop, Behavior::Block(Default::default()));
+    let (_thread, driver) = DefaultPool::spawn_on_thread("nodes");
+    let (_source, peer) = start_one(&driver, Role::Source, &vm, |_| {});
+    let mut peer = Peer::connect(peer.start, vm.memory().guest_memory().clone()).await;
+    let _data = set_up_as_destination(&peer.session, &mut peer.channels).await;
+    for number in 0..CLOCK_REQUESTS + 1 {
+        let request = ControlMessage::ClockRequest(ClockRequest { number });
+        let _ = send(&peer.session, &peer.channels, request).await;
+        let reply = receive(
+            &peer.session,
+            &mut peer.channels,
+            MessageType::CLOCK_COMPARISON_REPLY,
+        )
+        .await;
+        match (number < CLOCK_REQUESTS, reply) {
+            (true, Ok(ControlMessage::ClockReply(reply))) => assert_eq!(reply.number, number),
+            (false, Err(error)) => {
+                assert_eq!(error.reason, MigrationErrorReason::ProtocolViolation);
+                let item = Item::new("vm/control", "unexpected message: CLOCK_COMPARISON_REQUEST");
+                assert_eq!(error.items, [item]);
+            }
+            (_, reply) => panic!("unexpected result for request {number}: {reply:?}"),
+        }
+    }
+}
+
+/// A unit must not change the memory after it was sent. Only the checksums can
+/// find this.
+#[async_test]
+async fn checksums_find_a_late_change() {
+    for (verify, changes) in [(true, false), (false, true), (true, true)] {
+        let healthy = large_vm();
+        // The second range starts in the middle of a large page.
+        let start = RAM / 2 + GAP;
+        let gate = Arc::new(Gate::default());
+        let mut source = healthy
+            .clone()
+            .with(1, Operation::Save, Behavior::Block(gate.clone()));
+        if changes {
+            source = source.with(1, Operation::Save, Behavior::Write(start + 4096));
+        }
+        let mut nodes = Nodes::start_with(&source, &healthy, |source, _| {
+            source.verify_memory_checksums = verify;
+        });
+        while nodes.source.events.next().await.unwrap() != FirstMemoryPassDone {}
+        gate.open();
+        let result = nodes.destination.transfer().await;
+        let Some(TransferEnded(TransferResult::Ended(error))) = result.last() else {
+            assert!(!(verify && changes), "the change was not found");
+            continue;
+        };
+        assert!(verify && changes, "{error}");
+        assert_eq!(error.message, "the guest memory of the nodes is different");
+        let range = MemoryRange::new(start..start + GAP);
+        assert_eq!(error.items.len(), 1);
+        assert_eq!(error.items[0].name, range.to_string());
+        assert_eq!(nodes.source.error().await, *error);
+    }
+}
+
+/// Waits until the inspection of a node contains all texts.
+async fn wait_for_inspection(driver: &DefaultDriver, node: &Node, texts: &[&str]) {
+    let start = Instant::now();
+    loop {
+        let result = node.inspect().await;
+        let missing = texts.iter().find(|&&text| !result.contains(text));
+        let Some(missing) = missing else { break };
+        let elapsed = start.elapsed();
+        assert!(elapsed < DELAY * 100, "{missing} is missing: {result}");
+        PolledTimer::new(driver)
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
+}
+
+/// The client can see what an attempt waits for.
+#[async_test]
+async fn attempt_can_be_inspected(driver: DefaultDriver) {
+    let gate = Arc::new(Gate::default());
+    let vm = VmBuilder::default().with(1, Operation::Save, Behavior::Block(gate.clone()));
+    let nodes = Nodes::start(&vm);
+    let source = [
+        "state: Blackout",
+        "unit 0: \"waits until all units are saved\"",
+        "unit 1: \"save\"",
+        "\"stop unit 2\"",
+    ];
+    wait_for_inspection(&driver, &nodes.source, &source).await;
+    let destination = [
+        "state: Transfer",
+        "unit 0: \"waits for the source\"",
+        "unit 1: \"receives its state\"",
+    ];
+    wait_for_inspection(&driver, &nodes.destination, &destination).await;
+    gate.open();
+    nodes.destination.resume().await.unwrap();
+}

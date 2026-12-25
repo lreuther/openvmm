@@ -54,6 +54,7 @@ pub enum SourceEvent {
     LimitReached,
     /// All units have done what is possible before the blackout.
     // PHASE 3: units that need a preparation.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no unit needs a preparation"))]
     Prepared,
     /// The task of a unit did a step.
     Unit(UnitStep),

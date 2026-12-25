@@ -5118,6 +5118,7 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
+ "unicycle",
  "virt",
  "vm_resource",
 ]

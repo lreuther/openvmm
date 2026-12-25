@@ -62,6 +62,7 @@ use vmservice::MigrationFinalizeAction as Action;
 use vmservice::MigrationNode;
 use vmservice::MigrationPhase as Phase;
 use vmservice::MigrationResult as Outcome;
+use vmservice::start_migration_request::Role;
 
 /// The first process of the guest.
 const INIT: &str = r#"#!/bin/busybox sh
@@ -91,6 +92,9 @@ const PROCESSORS: u32 = 2;
 /// After this number of bytes, a stalled transfer has sent a part of the guest
 /// memory.
 const STALL_AFTER: u64 = MEMORY_MB * 1024 * 1024 / 4;
+/// After this number of bytes, a stalled transfer has started, but the source is
+/// not ready for the ownership transfer.
+const STALL_EARLY_AFTER: u64 = 8 * 1024;
 /// No step of a test takes that long.
 const STEP_TIMEOUT: Duration = Duration::from_mins(1);
 const TEST_TIMEOUT: Duration = Duration::from_mins(4);
@@ -607,10 +611,15 @@ impl Lab {
         connections: TcpConnectionSet,
         timeouts: Timeouts,
     ) -> anyhow::Result<()> {
+        let role = match connections.role {
+            migration_transport_defs::Role::Source => Role::Source(Default::default()),
+            migration_transport_defs::Role::Destination => Role::Destination(Default::default()),
+        };
         let parameters = StartParameters {
             migration_id: ID.into(),
             connections,
             timeouts,
+            role,
         };
         node.vmm.start_migration(parameters).await
     }
@@ -625,8 +634,22 @@ impl Lab {
         self.start(&self.source, connections.source, timeouts).await
     }
 
+    /// Runs the guest on the source after a failed transfer. The source has
+    /// already given up the VM, so only the client can decide this.
+    async fn return_to_source(&self) -> anyhow::Result<()> {
+        let source = &self.source.vmm;
+        source.events_until(ID, Event::TransferEnded).await?;
+        let status = source.status(ID).await?;
+        anyhow::ensure!(status.phase() == Phase::AwaitingFinalize, "{status:?}");
+        anyhow::ensure!(status.ownership_transfer_ready, "{status:?}");
+        let destination = self.destination.vmm.status(ID).await?;
+        anyhow::ensure!(!destination.vm_has_run, "{destination:?}");
+        source.finalize(ID, Action::Resume).await?;
+        Ok(())
+    }
+
     /// Creates the destination, and starts an attempt that stalls while it
-    /// transfers the memory. The source has stopped the VM.
+    /// transfers the memory. The source has stopped the VM, and given it up.
     async fn start_stalled(&self, timeouts: Timeouts) -> anyhow::Result<Relay> {
         self.create_destination().await?;
         let connections = self.connect(true).await?;
@@ -636,7 +659,11 @@ impl Lab {
             .await?;
         let relay = connections.relay.context("no relay")?;
         self.wait_until_stalled(&relay).await?;
-        let status = self.source.vmm.status(ID).await?;
+        let source = &self.source.vmm;
+        source
+            .events_until(ID, Event::OwnershipTransferReady)
+            .await?;
+        let status = source.status(ID).await?;
         anyhow::ensure!(status.phase() == Phase::Blackout, "{status:?}");
         Ok(relay)
     }
@@ -729,8 +756,8 @@ struct Connections {
     relay: Option<Relay>,
 }
 
-/// Forwards TCP connections. After [`STALL_AFTER`] bytes, nothing arrives any
-/// more until the test continues, not even the end of a connection.
+/// Forwards TCP connections. After a number of bytes, nothing arrives any more
+/// until the test continues, not even the end of a connection.
 struct Relay {
     address: SocketAddr,
     gate: Arc<Gate>,
@@ -761,10 +788,14 @@ impl Gate {
 
 impl Relay {
     fn new(target: SocketAddr) -> anyhow::Result<Self> {
+        Self::with_budget(target, STALL_AFTER)
+    }
+
+    fn with_budget(target: SocketAddr, bytes: u64) -> anyhow::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let gate = Arc::new(Gate {
-            budget: Mutex::new(Some(STALL_AFTER)),
+            budget: Mutex::new(Some(bytes)),
             changed: Condvar::new(),
             slow: AtomicBool::new(false),
         });
@@ -900,8 +931,9 @@ lab_test!(
     Protocol::Grpc,
     MULTI_PROCESS
 );
-/// The client of the destination ends during the transfer. The source client
-/// does not know what happened then, so an operator completes the migration.
+/// The client of the destination ends during the transfer, before it can ask for
+/// the VM. The source client does not know what happened then, so an operator
+/// completes the migration.
 async fn migration_client_asks_operator(lab: Lab) -> anyhow::Result<()> {
     let (address_send, address) = mesh::oneshot::<SocketAddr>();
     let address_send = Mutex::new(Some(address_send));
@@ -926,7 +958,7 @@ async fn migration_client_asks_operator(lab: Lab) -> anyhow::Result<()> {
         Ok(relay)
     };
     let source = async {
-        let relay = Relay::new(address.await?)?;
+        let relay = Relay::with_budget(address.await?, STALL_EARLY_AFTER)?;
         let arguments = vec!["--connect".into(), relay.address.to_string()];
         relay_send.send(relay);
         lab.command(&lab.source, "source", arguments).await
@@ -988,6 +1020,47 @@ async fn migration_early_resume(lab: Lab) -> anyhow::Result<()> {
         &[],
     )?;
     lab.source.vmm.finalize(ID, Action::Stop).await?;
+    lab.quit().await
+}
+
+lab_test!(migration_compares_memory, Protocol::Ttrpc, MULTI_PROCESS);
+/// The nodes compare the complete memory before the guest runs again. Both know
+/// how long it did not run.
+async fn migration_compares_memory(lab: Lab) -> anyhow::Result<()> {
+    lab.create_destination().await?;
+    let connections = lab.connect(false).await?;
+    let timeouts = Timeouts::default();
+    lab.start(&lab.destination, connections.destination, timeouts)
+        .await?;
+    let (source, destination) = (&lab.source.vmm, &lab.destination.vmm);
+    let parameters = StartParameters {
+        migration_id: ID.into(),
+        connections: connections.source,
+        timeouts,
+        role: Role::Source(vmservice::MigrationSourceOptions {
+            verify_memory_checksums: true,
+        }),
+    };
+    source.start_migration(parameters).await?;
+    destination.finalize(ID, Action::Resume).await?;
+    source.events_until(ID, Event::PeerBlackoutEnded).await?;
+    let time = source.status(ID).await?.blackout_time;
+    assert_eq!(destination.status(ID).await?.blackout_time, time);
+    let time = time.context("no blackout time")?;
+    anyhow::ensure!(time.uncertainty_us < time.duration_us, "{time:?}");
+    lab.check_moved().await?;
+    // The attempt exists on the source until the client decides.
+    let request = inspect_proto::InspectRequest {
+        path: "vm/migration/units".into(),
+        depth: 1,
+    };
+    let units = source.client().call();
+    let units = units.start(inspect_proto::InspectService::Inspect, request);
+    let units = units.await.map_err(migration_client::CallError::from)?;
+    let units = units.result.to_string();
+    let activity = "partition: \"waits for the end of the attempt\"";
+    anyhow::ensure!(units.contains(activity), "{units}");
+    source.finalize(ID, Action::Stop).await?;
     lab.quit().await
 }
 
@@ -1056,6 +1129,7 @@ async fn cancel(lab: Lab, on: On) -> anyhow::Result<()> {
         false => &[],
     };
     check_rejected(resumed, Reason::Cancelled, items(On::Destination))?;
+    lab.return_to_source().await?;
     let cancelled_by = match on {
         On::Source => MigrationNode::Source,
         On::Destination => MigrationNode::Destination,
@@ -1108,6 +1182,9 @@ async fn terminate_during_transfer(lab: Lab, on: On) -> anyhow::Result<()> {
             &["VM worker"],
         )
         .await?;
+    if on == On::Destination {
+        lab.return_to_source().await?;
+    }
     // The name of the item depends on the connection that failed first.
     other.vmm.events_until(ID, Event::Ended).await?;
     let error = other.vmm.status(ID).await?.error.context("no error")?;
@@ -1198,6 +1275,7 @@ async fn migration_connection_is_silent(lab: Lab) -> anyhow::Result<()> {
         ..Default::default()
     };
     let _relay = lab.start_stalled(timeouts).await?;
+    lab.return_to_source().await?;
     for node in [&lab.source, &lab.destination] {
         node.vmm.events_until(ID, Event::Ended).await?;
         let error = node.vmm.status(ID).await?.error.context("no error")?;
@@ -1310,6 +1388,7 @@ async fn migration_guest_shuts_down(lab: Lab) -> anyhow::Result<()> {
         migration_id: "next".into(),
         connections: lab.connect(false).await?.source,
         timeouts: Timeouts::default(),
+        role: Role::Source(Default::default()),
     };
     check_start_rejected(
         lab.source.vmm.start_migration(parameters).await,
@@ -1319,12 +1398,103 @@ async fn migration_guest_shuts_down(lab: Lab) -> anyhow::Result<()> {
     lab.quit().await
 }
 
+lab_test!(
+    migration_destination_terminates_before_start,
+    Protocol::Grpc,
+    MULTI_PROCESS
+);
+/// The VM worker terminates while the client waits for RESUME. The client knows
+/// that the guest did not run, and continues it on the source.
+async fn migration_destination_terminates_before_start(lab: Lab) -> anyhow::Result<()> {
+    let relay = lab.start_stalled(Timeouts::default()).await?;
+    let destination = &lab.destination.vmm;
+    let resume = async { Ok(destination.finalize(ID, Action::Resume).await) };
+    let terminate = async {
+        lab.destination.wait_for_pending_resume(&lab, ID).await?;
+        lab.destination.terminate_worker()?;
+        relay.proceed();
+        anyhow::Ok(())
+    };
+    let (resumed, ()) = futures::future::try_join(resume, terminate).await?;
+    check_rejected(resumed, Reason::WorkerTerminated, &["VM worker"])?;
+    destination.events_until(ID, Event::Ended).await?;
+    lab.return_to_source().await?;
+    lab.check_stayed().await?;
+    lab.quit().await
+}
+
+lab_test!(
+    migration_destination_terminates_after_start,
+    Protocol::Grpc,
+    MULTI_PROCESS
+);
+/// The guest is lost if the VM worker terminates after it started the guest. The
+/// client must not continue it on the source.
+async fn migration_destination_terminates_after_start(lab: Lab) -> anyhow::Result<()> {
+    lab.start_both().await?;
+    let destination = &lab.destination.vmm;
+    destination.finalize(ID, Action::Resume).await?;
+    lab.destination.terminate_worker()?;
+    lab.source
+        .vmm
+        .events_until(ID, Event::TransferEnded)
+        .await?;
+    let status = destination.status(ID).await?;
+    anyhow::ensure!(status.vm_has_run, "{status:?}");
+    lab.source.vmm.finalize(ID, Action::Stop).await?;
+    lab.quit().await
+}
+
+lab_test!(
+    migration_failure_keeps_vm_paused,
+    Protocol::Grpc,
+    MULTI_PROCESS
+);
+/// A paused VM stays paused if the migration fails before or after the ownership
+/// transfer.
+async fn migration_failure_keeps_vm_paused(lab: Lab) -> anyhow::Result<()> {
+    let source = &lab.source.vmm;
+    let pause = source.client().call().start(vmservice::Vm::PauseVm, ());
+    pause.await.map_err(migration_client::CallError::from)?;
+    // The destination never starts.
+    let connections = lab.connect(false).await?;
+    let parameters = StartParameters {
+        migration_id: "early".into(),
+        connections: connections.source,
+        timeouts: Timeouts::default(),
+        role: Role::Source(Default::default()),
+    };
+    source.start_migration(parameters).await?;
+    source.cancel("early").await?;
+    source.events_until("early", Event::Ended).await?;
+    assert_eq!(lab.source.vm_state().await?, vmservice::VmState::Paused);
+
+    let relay = lab.start_stalled(Timeouts::default()).await?;
+    source.cancel(ID).await?;
+    relay.proceed();
+    lab.return_to_source().await?;
+    source.events_until(ID, Event::Ended).await?;
+    assert!(!source.status(ID).await?.vm_has_run);
+    let text = lab.source.console.text();
+    PolledTimer::new(&lab.driver)
+        .sleep(Duration::from_millis(300))
+        .await;
+    assert_eq!(lab.source.console.text(), text);
+    assert_eq!(lab.source.vm_state().await?, vmservice::VmState::Paused);
+    source.resume_vm().await?;
+    lab.check_stayed().await?;
+    lab.quit().await
+}
+
 /// The VM is removed while the migration uses its memory all the time. This must
 /// not look like a failure to access the memory.
 async fn remove_during_transfer(lab: Lab, on: On) -> anyhow::Result<()> {
     let relay = lab.start_stalled(Timeouts::default()).await?;
     relay.slow_down();
     lab.node(on).vmm.teardown_vm().await?;
+    if on == On::Destination {
+        lab.return_to_source().await?;
+    }
     let role = match on {
         On::Source => MigrationNode::Source,
         On::Destination => MigrationNode::Destination,
@@ -1369,6 +1539,7 @@ async fn migration_vm_is_removed(lab: Lab) -> anyhow::Result<()> {
     let relay = lab.start_stalled(Timeouts::default()).await?;
     lab.destination.vmm.teardown_vm().await?;
     relay.proceed();
+    lab.return_to_source().await?;
     for (node, items) in [(&lab.destination, &["TeardownVM"][..]), (&lab.source, &[])] {
         node.check_failed(
             Outcome::Cancelled,
@@ -1389,6 +1560,7 @@ async fn migration_vm_is_removed(lab: Lab) -> anyhow::Result<()> {
         migration_id: "next".into(),
         connections: connections.destination,
         timeouts: Timeouts::default(),
+        role: Role::Destination(Default::default()),
     };
     let destination = &lab.destination.vmm;
     destination.start_migration(parameters).await?;
@@ -1457,6 +1629,56 @@ async fn migration_requests_are_rejected(lab: Lab) -> anyhow::Result<()> {
         )
         .await?;
     lab.check_stayed().await?;
+    lab.quit().await
+}
+
+lab_test!(migration_of_restored_vm, Protocol::Grpc, MULTI_PROCESS);
+/// The memory of a restored VM is in a file. The configuration does not show
+/// this, so the VM worker rejects the request.
+async fn migration_of_restored_vm(lab: Lab) -> anyhow::Result<()> {
+    // This node has no VM yet.
+    let node = &lab.destination;
+    let call = || node.vmm.client().call();
+    let error = migration_client::CallError::from;
+    let dir = tempfile::tempdir()?;
+    let path = |name| dir.path().join(name).to_str().unwrap().to_owned();
+    let snapshot = path("snapshot");
+    let config = lab.vm_config(node);
+    let mut with_file = config.clone();
+    with_file.memory_config.as_mut().unwrap().backing_file_path = Some(path("memory"));
+    node.vmm.create_vm(with_file).await?;
+    node.vmm.resume_vm().await?;
+    let save = vmservice::SaveVmRequest {
+        destination_dir: snapshot.clone(),
+    };
+    let saved = call().start(vmservice::Vm::SaveVm, save).await;
+    saved.map_err(error)?;
+    node.vmm.teardown_vm().await?;
+    let restore = vmservice::RestoreVmRequest {
+        source_dir: snapshot,
+        config: Some(config),
+        resume: true,
+        kind: vmservice::RestoreKind::SameVm as i32,
+        ..Default::default()
+    };
+    let restored = call().start(vmservice::Vm::RestoreVm, restore).await;
+    restored.map_err(error)?;
+
+    let connections = lab.connect(false).await?;
+    let parameters = StartParameters {
+        migration_id: ID.into(),
+        connections: connections.source,
+        timeouts: Timeouts::default(),
+        role: Role::Source(Default::default()),
+    };
+    let started = node.vmm.start_migration(parameters).await;
+    check_start_rejected(started, Reason::UnsupportedVm, &["RAM"])?;
+    // The VM is not affected.
+    assert_eq!(
+        lab.destination.vm_state().await?,
+        vmservice::VmState::Running
+    );
+    node.vmm.teardown_vm().await?;
     lab.quit().await
 }
 

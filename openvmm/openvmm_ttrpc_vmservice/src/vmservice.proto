@@ -1458,9 +1458,16 @@ message StartMigrationRequest {
 }
 
 message MigrationSourceOptions {
+    // Compare checksums of the guest memory before the VM runs on the
+    // destination. This finds changes that were not transferred, and extends the
+    // blackout.
+    bool verify_memory_checksums = 1;
 }
 
 message MigrationDestinationOptions {
+    // Check that each page of the guest memory arrived at least once. The
+    // default is true. Without the check, the destination relies on the source.
+    optional bool verify_received_pages = 1;
 }
 
 message MigrationTransport {
@@ -1488,7 +1495,8 @@ message MigrationTimeouts {
     optional uint32 setup_ms = 1;
     // How long the other node can be silent before the attempt fails.
     optional uint32 peer_ms = 2;
-    // How long the other node can take for one step, e.g. to save the state.
+    // How long one step can take, e.g. the start of the blackout on the other
+    // node, or an operation of a device on this node.
     optional uint32 step_ms = 3;
 }
 
@@ -1545,7 +1553,8 @@ enum MigrationResult {
 message MigrationStatus {
     string migration_id = 1;
     MigrationPhase phase = 2;
-    // The result of the transfer on this node.
+    // The result of the transfer on this node. The other node can have another
+    // result, e.g. if the connection is lost at the end of the transfer.
     MigrationResult result = 3;
     // The actions that FinalizeMigration accepts now.
     repeated MigrationFinalizeAction allowed_actions = 4;
@@ -1566,6 +1575,20 @@ message MigrationStatus {
     uint64 last_progress_unix_ms = 9;
     // The sequence number of the latest event.
     uint64 last_sequence = 10;
+    // Set on both nodes when the VM runs again. Not set if the VM was paused
+    // before the migration, or if the nodes lost their connection.
+    optional MigrationBlackoutTime blackout_time = 11;
+}
+
+// How long no virtual processor could run. This is only information. The nodes
+// compare their clocks once, so a drift afterwards is not included.
+message MigrationBlackoutTime {
+    // From the stop of the first virtual processor on the source to the start of
+    // the virtual processors on the node that continues the VM.
+    uint64 duration_us = 1;
+    // The largest possible error of the comparison of both clocks. 0 if the VM
+    // continues on the source.
+    uint64 uncertainty_us = 2;
 }
 
 // Why a call was rejected, or why an attempt or an action failed. Each value has
@@ -1727,6 +1750,8 @@ enum MigrationEventKind {
     MIGRATION_EVENT_KIND_BLACKOUT_ENDED = 7;
     // The attempt ended on this node. This is the last event.
     MIGRATION_EVENT_KIND_ENDED = 8;
+    // The VM continues on the destination. Only reported on the source.
+    MIGRATION_EVENT_KIND_PEER_BLACKOUT_ENDED = 9;
 }
 
 message MigrationEvent {

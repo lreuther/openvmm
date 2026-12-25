@@ -431,18 +431,6 @@ pub struct StateTransitionError {
     error: StateTransitionErrorKind,
 }
 
-impl StateTransitionError {
-    /// Returns the name and the error of each unit that failed. Returns nothing
-    /// if the operation failed before a unit was involved.
-    pub fn unit_errors(&self) -> impl Iterator<Item = (&str, &anyhow::Error)> {
-        let errors = match &self.error {
-            StateTransitionErrorKind::Units(UnitErrorSet(errors)) => errors.as_slice(),
-            StateTransitionErrorKind::RestoreRequiresReset => &[],
-        };
-        errors.iter().map(|(name, error)| (name.as_ref(), error))
-    }
-}
-
 #[derive(Debug, Error)]
 enum StateTransitionErrorKind {
     #[error(transparent)]
@@ -1348,45 +1336,6 @@ mod tests {
         let state = units.save().await.unwrap();
         units.restore(state).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[async_test]
-    async fn unit_errors_name_each_failed_unit(driver: DefaultDriver) {
-        let mut units = StateUnits::new();
-        let _units = [("a", true), ("b", false), ("c", true)].map(|(name, fails)| {
-            units
-                .add(name)
-                .spawn(&driver, |recv| {
-                    run_unit(
-                        FailingUnit {
-                            fail_restore: Arc::new(AtomicBool::new(fails)),
-                            fail_reset: Default::default(),
-                            restore_calls: Default::default(),
-                        },
-                        recv,
-                    )
-                })
-                .unwrap()
-        });
-        let state = units.save().await.unwrap();
-        let err = units.restore(state).await.unwrap_err();
-        let mut failed = err
-            .unit_errors()
-            .map(|(name, error)| (name, format!("{error:#}")))
-            .collect::<Vec<_>>();
-        failed.sort();
-        assert_eq!(
-            failed,
-            [
-                ("a", "injected restore failure".into()),
-                ("c", "injected restore failure".into())
-            ]
-        );
-
-        // No unit is involved in this failure.
-        let state = units.save().await.unwrap();
-        let err = units.restore(state).await.unwrap_err();
-        assert_eq!(err.unit_errors().count(), 0);
     }
 
     #[async_test]

@@ -12,6 +12,7 @@ use mesh::payload::Timestamp;
 use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
 use migration_transport_defs::tcp;
+use openvmm_defs::migration::BlackoutTime;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
@@ -320,6 +321,22 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
     })
 }
 
+/// Returns the options of the source and of the destination. The ones of the
+/// other node do not matter.
+fn options(
+    request: &vmservice::StartMigrationRequest,
+) -> (
+    vmservice::MigrationSourceOptions,
+    vmservice::MigrationDestinationOptions,
+) {
+    use vmservice::start_migration_request::Role;
+    match &request.role {
+        Some(Role::Source(source)) => (source.clone(), Default::default()),
+        Some(Role::Destination(destination)) => (Default::default(), destination.clone()),
+        None => Default::default(),
+    }
+}
+
 /// The role that a request asks for.
 pub(super) fn role(request: &vmservice::StartMigrationRequest) -> Result<Role, CallError> {
     match &request.role {
@@ -336,6 +353,7 @@ pub(super) fn parse_start(
     registry: &ResourceRegistry,
 ) -> Result<StartMigration, CallError> {
     let role = role(&request)?;
+    let (source, destination) = options(&request);
     let Some(vmservice::MigrationTransport {
         backend: Some(vmservice::migration_transport::Backend::Tcp(connections)),
     }) = request.transport
@@ -389,6 +407,8 @@ pub(super) fn parse_start(
         peer_timeout,
         step_timeout,
         settings,
+        verify_memory_checksums: source.verify_memory_checksums,
+        verify_received_pages: destination.verify_received_pages.unwrap_or(true),
     })
 }
 
@@ -686,6 +706,19 @@ impl Attempt {
         self.status.error = Some(to_proto(error, self.phase()));
     }
 
+    fn set_blackout_time(&mut self, time: Option<BlackoutTime>) {
+        self.status.blackout_time = time.map(|time| {
+            let BlackoutTime {
+                duration_us,
+                uncertainty_us,
+            } = time;
+            vmservice::MigrationBlackoutTime {
+                duration_us,
+                uncertainty_us,
+            }
+        });
+    }
+
     fn push(&mut self, kind: Kind, time: Timestamp) {
         self.set_actions();
         self.status.last_sequence += 1;
@@ -727,9 +760,12 @@ impl Attempt {
             MigrationUpdate::Resuming => {
                 self.resuming = true;
                 self.resume_failed = false;
-                self.status.phase = Phase::Finalizing as i32;
+                if self.transfer_ended() {
+                    self.status.phase = Phase::Finalizing as i32;
+                }
                 self.set_actions();
             }
+            MigrationUpdate::ProcessorsCanStart => self.status.vm_has_run = true,
             MigrationUpdate::ResumeFailed(error) => {
                 self.resuming = false;
                 self.resume_failed = true;
@@ -752,7 +788,7 @@ impl Attempt {
             return;
         }
         let time = SystemTime::now().into();
-        self.status.vm_has_run |= self.resuming;
+        self.status.vm_has_run |= self.can_run_on_source();
         for response in std::mem::take(&mut self.cancels) {
             response.send(Err(self.call_error(error.clone()).into()));
         }
@@ -791,18 +827,37 @@ impl Attempt {
                 self.transfer_ended_with(result, time);
                 return None;
             }
-            MigrationEventKind::BlackoutEnded { running } => {
+            MigrationEventKind::BlackoutEnded {
+                running,
+                time: blackout,
+            } => {
                 self.status.vm_has_run |= running;
+                self.set_blackout_time(blackout);
                 self.push(Kind::BlackoutEnded, time);
-                if self.resuming {
-                    self.resuming = false;
-                    let response = self.resume.take();
-                    self.end(time);
-                    if let Some(response) = response {
-                        response.send(Ok(()));
-                    }
+                // The client of a destination waits until the source knows this.
+                if self.role == Role::Source {
+                    self.complete_resume();
                 }
                 return Some(VmChange::Continues { running });
+            }
+            MigrationEventKind::PeerBlackoutEnded { time: blackout } => {
+                self.set_blackout_time(blackout);
+                Kind::PeerBlackoutEnded
+            }
+            MigrationEventKind::AttemptEnded => {
+                let response = self.resume.take();
+                self.resuming = false;
+                self.end(time);
+                if let Some(response) = response {
+                    response.send(Ok(()));
+                }
+                return None;
+            }
+            // The worker knows more than this process. It can have failed after
+            // it reported that the processors can start.
+            MigrationEventKind::WorkerEnds { processors_ran } => {
+                self.status.vm_has_run = processors_ran;
+                return None;
             }
         };
         self.push(kind, time);
@@ -834,15 +889,29 @@ impl Attempt {
         let waits =
             error.is_none() || self.role == Role::Source && self.status.ownership_transfer_ready;
         if waits {
-            self.status.phase = Phase::AwaitingFinalize as i32;
+            self.status.phase = match self.resuming {
+                true => Phase::Finalizing,
+                false => Phase::AwaitingFinalize,
+            } as i32;
         } else if let Some(error) = &error {
+            self.resuming = false;
             self.fail_resume(error);
         }
         self.push(Kind::TransferEnded, time);
-        if !waits && self.role == Role::Source {
-            self.end(time);
-        }
         self.complete_cancels();
+    }
+
+    /// Whether the worker of a source was about to run the VM. Nobody knows
+    /// whether it did if it terminates.
+    fn can_run_on_source(&self) -> bool {
+        self.role == Role::Source && self.resuming
+    }
+
+    fn complete_resume(&mut self) {
+        self.resuming = false;
+        if let Some(response) = self.resume.take() {
+            response.send(Ok(()));
+        }
     }
 
     /// Returns the error of an attempt that ends because a client stops the VM.
@@ -854,8 +923,7 @@ impl Attempt {
     fn worker_ended(&mut self, item: Option<Item>) {
         let time = SystemTime::now().into();
         self.vm_is_gone = true;
-        // If the worker was about to run the VM, nobody knows whether it did.
-        self.status.vm_has_run |= self.resuming;
+        self.status.vm_has_run |= self.can_run_on_source();
         // A worker that failed did so before this process could stop it.
         if self.stopping && item.is_none() {
             if !self.transfer_ended() {
@@ -1218,11 +1286,15 @@ mod tests {
             (succeeded(), Phase::AwaitingFinalize, BOTH, None),
             (MigrationUpdate::Resuming, Phase::Finalizing, &[], None),
             (
-                update(Event::BlackoutEnded { running: true }),
-                Phase::Ended,
+                update(Event::BlackoutEnded {
+                    running: true,
+                    time: None,
+                }),
+                Phase::Finalizing,
                 &[],
                 Some(running),
             ),
+            (update(Event::AttemptEnded), Phase::Ended, &[], None),
         ];
         let destination: Steps = vec![
             (update(Event::SetupDone), Phase::Transfer, RESUME, None),
@@ -1235,11 +1307,15 @@ mod tests {
             (succeeded(), Phase::AwaitingFinalize, BOTH, None),
             (MigrationUpdate::Resuming, Phase::Finalizing, &[], None),
             (
-                update(Event::BlackoutEnded { running: true }),
-                Phase::Ended,
+                update(Event::BlackoutEnded {
+                    running: true,
+                    time: None,
+                }),
+                Phase::Finalizing,
                 &[],
                 Some(running),
             ),
+            (update(Event::AttemptEnded), Phase::Ended, &[], None),
         ];
         for (role, steps) in [(Role::Source, source), (Role::Destination, destination)] {
             let mut attempt = Attempt::new("m".into(), role);
@@ -1278,6 +1354,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn status_contains_the_blackout_time() {
+        let time = Some(BlackoutTime {
+            duration_us: 5,
+            uncertainty_us: 1,
+        });
+        let expected = Some(vmservice::MigrationBlackoutTime {
+            duration_us: 5,
+            uncertainty_us: 1,
+        });
+        // The VM runs on the destination.
+        let mut source = source_waits(succeeded());
+        assert_eq!(
+            source.apply(update(Event::PeerBlackoutEnded { time })),
+            None
+        );
+        assert_eq!(source.status.blackout_time, expected);
+        assert!(!source.status.vm_has_run);
+        assert_eq!(source.phase(), Phase::AwaitingFinalize);
+        assert_eq!(kinds(&source).last(), Some(&Kind::PeerBlackoutEnded));
+        // The VM runs on this node.
+        let running = true;
+        let ended = update(Event::BlackoutEnded { running, time });
+        let destination = attempt(Role::Destination, [succeeded(), ended]);
+        assert_eq!(destination.status.blackout_time, expected);
+    }
+
     /// Before the source is ready, it continues by itself. Afterwards, it waits.
     #[test]
     fn failure_of_the_source_depends_on_its_readiness() {
@@ -1286,8 +1389,12 @@ mod tests {
             [
                 update(Event::SetupDone),
                 update(Event::BlackoutStarted),
-                update(Event::BlackoutEnded { running: true }),
+                update(Event::BlackoutEnded {
+                    running: true,
+                    time: None,
+                }),
                 ended(Reason::ConnectionLost, None),
+                update(Event::AttemptEnded),
             ],
         );
         assert_eq!(before.phase(), Phase::Ended);
@@ -1401,22 +1508,77 @@ mod tests {
         assert_eq!(waiting.status.result(), Outcome::Succeeded);
         assert_eq!(reason(&waiting), Some(WorkerTerminated));
 
-        // While it starts the VM. Nobody knows whether the VM ran.
-        for (stopped, item, expected) in [
-            (false, gone(), Reason::WorkerTerminated),
-            (true, None, Reason::Cancelled),
-        ] {
-            let mut resuming = attempt(Role::Destination, [succeeded()]);
+        // While it runs the VM on the source. Nobody knows whether the VM ran.
+        let mut returning = source_waits(succeeded());
+        returning.apply(MigrationUpdate::Resuming);
+        returning.apply(MigrationUpdate::WorkerEnded(gone()));
+        assert!(returning.status.vm_has_run);
+    }
+
+    /// The client must know exactly whether it can continue the VM on the source.
+    /// It can ask for the VM before the end of the transfer.
+    #[test]
+    fn destination_knows_whether_the_vm_ran() {
+        let gone = || Some(Item::new("VM worker", "crashed"));
+        let ends = |processors_ran| update(Event::WorkerEnds { processors_ran });
+        let can_start = || MigrationUpdate::ProcessorsCanStart;
+        type Case = (Vec<MigrationUpdate>, Option<Item>, Reason, bool);
+        let cases: Vec<Case> = vec![
+            // The worker terminates before and after its report.
+            (vec![], gone(), Reason::WorkerTerminated, false),
+            (vec![succeeded()], gone(), Reason::WorkerTerminated, false),
+            (
+                vec![succeeded(), can_start()],
+                gone(),
+                Reason::WorkerTerminated,
+                true,
+            ),
+            // The worker ends by itself, and knows whether the VM ran.
+            (
+                vec![ended(Reason::SaveFailed, None), ends(false)],
+                gone(),
+                Reason::SaveFailed,
+                false,
+            ),
+            (
+                vec![
+                    succeeded(),
+                    can_start(),
+                    ends(false),
+                    MigrationUpdate::ResumeFailed(MigrationError::new(
+                        Reason::Internal,
+                        None,
+                        "a device does not start",
+                    )),
+                ],
+                gone(),
+                Reason::Internal,
+                false,
+            ),
+            (
+                vec![succeeded(), can_start(), ends(true)],
+                None,
+                Reason::Cancelled,
+                true,
+            ),
+        ];
+        for (index, (updates, item, expected, ran)) in cases.into_iter().enumerate() {
+            let mut resuming = attempt(Role::Destination, [update(Event::SetupDone)]);
             let (send, resume) = mesh::oneshot();
             resuming.resume(send);
             resuming.apply(MigrationUpdate::Resuming);
-            if stopped {
+            // The transfer is still in progress.
+            assert_eq!(resuming.phase(), Phase::Transfer);
+            for update in updates {
+                resuming.apply(update);
+            }
+            if item.is_none() {
                 resuming.stop("TeardownVM");
             }
             resuming.apply(MigrationUpdate::WorkerEnded(item));
             assert_eq!(resuming.phase(), Phase::Ended);
-            assert!(resuming.status.vm_has_run);
-            assert_eq!(call_error(resume).reason, expected);
+            assert_eq!(resuming.status.vm_has_run, ran, "case {index}");
+            assert_eq!(call_error(resume).reason, expected, "case {index}");
         }
     }
 
@@ -1480,7 +1642,10 @@ mod tests {
         // Also after the end of the attempt.
         let mut moved = source_waits(succeeded());
         moved.apply(MigrationUpdate::Resuming);
-        moved.apply(update(Event::BlackoutEnded { running: false }));
+        moved.apply(update(Event::BlackoutEnded {
+            running: false,
+            time: None,
+        }));
         moved.check_stopped().unwrap();
         // The VM was paused, and runs later.
         assert!(!moved.status.vm_has_run);
@@ -1607,9 +1772,20 @@ mod tests {
 
         /// Starts an attempt. Returns the other ends of its connections.
         async fn start_valid(&mut self, role: Role) -> std::net::TcpStream {
+            let request = self.request(role);
+            self.start_accepted(request, role).await.1
+        }
+
+        /// Starts an attempt that the VM accepts. Returns the internal request,
+        /// and the other ends of its connections.
+        async fn start_accepted(
+            &mut self,
+            request: vmservice::StartMigrationRequest,
+            role: Role,
+        ) -> (StartMigration, std::net::TcpStream) {
             let (socket, peer) = connection();
             self.registry.register("a".into(), socket.into()).unwrap();
-            let call = self.start(self.request(role));
+            let call = self.start(request);
             let Some(VmControllerRpc::StartMigration(rpc)) = self.requests.next().await else {
                 panic!("unexpected request");
             };
@@ -1618,7 +1794,7 @@ mod tests {
             assert_eq!(request.role, role);
             rpc.complete(Ok(()));
             call.await.unwrap();
-            peer
+            (request, peer)
         }
 
         fn finalize(&self, action: Action) -> mesh_rpc::client::Call<()> {
@@ -1821,7 +1997,11 @@ mod tests {
             Some(VmControllerRpc::ResumeMigratedVm)
         ) {}
         server.update(MigrationUpdate::Resuming);
-        server.update(update(Event::BlackoutEnded { running: true }));
+        server.update(update(Event::BlackoutEnded {
+            running: true,
+            time: None,
+        }));
+        server.update(update(Event::AttemptEnded));
         resume.await.unwrap();
 
         let teardown = server.client.call().start(vmservice::Vm::TeardownVm, ());
@@ -1926,7 +2106,11 @@ mod tests {
         let request = server.requests.next().await;
         assert!(matches!(request, Some(VmControllerRpc::ResumeMigratedVm)));
         server.update(MigrationUpdate::Resuming);
-        server.update(update(Event::BlackoutEnded { running: true }));
+        server.update(update(Event::BlackoutEnded {
+            running: true,
+            time: None,
+        }));
+        server.update(update(Event::AttemptEnded));
         resume.await.unwrap();
         assert_eq!(server.vm_state().await, vmservice::VmState::Running);
         let _ = modify(&server).await;
@@ -1939,6 +2123,41 @@ mod tests {
             Api::DevicesChanged,
             &["ModifyResource"],
         );
+    }
+
+    #[async_test]
+    async fn options_have_defaults(driver: DefaultDriver) {
+        use vmservice::MigrationDestinationOptions;
+        use vmservice::MigrationSourceOptions;
+        use vmservice::start_migration_request::Role as Options;
+        let source = |verify_memory_checksums| {
+            Options::Source(MigrationSourceOptions {
+                verify_memory_checksums,
+            })
+        };
+        let destination = |verify_received_pages| {
+            Options::Destination(MigrationDestinationOptions {
+                verify_received_pages,
+            })
+        };
+        for (options, checksums, pages) in [
+            (source(false), false, true),
+            (source(true), true, true),
+            (destination(None), false, true),
+            (destination(Some(false)), false, false),
+            (destination(Some(true)), false, true),
+        ] {
+            let role = match options {
+                Options::Source(_) => Role::Source,
+                Options::Destination(_) => Role::Destination,
+            };
+            let mut server = Server::new(&driver, role == Role::Destination);
+            let mut request = server.request(role);
+            request.role = Some(options);
+            let (request, _peer) = server.start_accepted(request, role).await;
+            assert_eq!(request.verify_memory_checksums, checksums);
+            assert_eq!(request.verify_received_pages, pages);
+        }
     }
 
     #[async_test]

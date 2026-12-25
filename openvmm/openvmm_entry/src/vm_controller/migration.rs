@@ -13,6 +13,7 @@ use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::TransferResult;
 use vmm_core_defs::HaltReason;
 
@@ -21,8 +22,10 @@ use vmm_core_defs::HaltReason;
 pub enum MigrationUpdate {
     /// An event of the VM worker.
     Event(MigrationEvent),
-    /// The worker was asked to run the VM.
+    /// The worker was asked to run the VM. The transfer can still be in progress.
     Resuming,
+    /// The virtual processors can run on this node from now on.
+    ProcessorsCanStart,
     /// The VM could not run on this node.
     ResumeFailed(MigrationError),
     /// The worker, and with it the VM, does not exist any more. Contains its
@@ -38,6 +41,9 @@ pub(super) enum Step {
     None,
     /// Ask the worker to run the VM.
     Resume,
+    /// The VM is under the control of its owner again, but the attempt has not
+    /// ended.
+    Returned,
     /// The attempt is over, and the VM stays.
     End,
 }
@@ -45,12 +51,13 @@ pub(super) enum Step {
 pub(crate) struct ActiveMigration {
     role: Role,
     pub(super) cancel: mesh::Cancel,
-    pub(super) events: mesh::Receiver<MigrationEvent>,
+    pub(super) reports: mesh::Receiver<MigrationReport>,
     /// The source is ready for the ownership transfer.
     ready: bool,
     /// Whether the transfer succeeded, after it ended.
     transferred: Option<bool>,
-    resume_requested: bool,
+    /// The attempt does not control the VM any more.
+    returned: bool,
     /// The worker was asked to run the VM.
     resuming: bool,
     /// Completes when the worker runs the VM, or cannot run it.
@@ -63,15 +70,15 @@ impl ActiveMigration {
     pub(super) fn new(
         role: Role,
         cancel: mesh::Cancel,
-        events: mesh::Receiver<MigrationEvent>,
+        reports: mesh::Receiver<MigrationReport>,
     ) -> Self {
         Self {
             role,
             cancel,
-            events,
+            reports,
             ready: false,
             transferred: None,
-            resume_requested: false,
+            returned: false,
             resuming: false,
             resume: None,
             deferred_halt: None,
@@ -80,6 +87,11 @@ impl ActiveMigration {
 
     pub(super) fn role(&self) -> Role {
         self.role
+    }
+
+    /// Whether a power event of the guest must wait for the attempt.
+    pub(super) fn controls_vm(&self) -> bool {
+        !self.returned
     }
 
     /// Records that the worker was asked to run the VM.
@@ -97,31 +109,28 @@ impl ActiveMigration {
         match event {
             MigrationEventKind::OwnershipTransferReady => self.ready = true,
             MigrationEventKind::TransferEnded(result) => {
-                let succeeded = *result == TransferResult::Succeeded;
-                self.transferred = Some(succeeded);
-                match self.role {
-                    Role::Source if !self.ready => return Step::End,
-                    Role::Destination if succeeded && self.resume_requested => {
-                        return Step::Resume;
-                    }
-                    _ => {}
-                }
+                self.transferred = Some(*result == TransferResult::Succeeded);
+                // The source continues the VM by itself.
+                self.returned = self.role == Role::Source && !self.ready;
             }
-            MigrationEventKind::BlackoutEnded { .. } if self.resuming => return Step::End,
+            MigrationEventKind::BlackoutEnded { .. } if self.resuming => {
+                self.returned = self.role == Role::Source;
+            }
+            MigrationEventKind::AttemptEnded => return Step::End,
             _ => {}
         }
-        Step::None
+        match self.returned {
+            true => Step::Returned,
+            false => Step::None,
+        }
     }
 
     /// The client wants to run the VM on this node.
     pub(super) fn request_resume(&mut self) -> Step {
         match (self.role, self.transferred) {
             _ if self.resuming => Step::None,
-            (Role::Source, Some(_)) | (Role::Destination, Some(true)) => Step::Resume,
-            (Role::Destination, None) => {
-                self.resume_requested = true;
-                Step::None
-            }
+            // The worker waits for the end of the transfer.
+            (Role::Source, Some(_)) | (Role::Destination, None | Some(true)) => Step::Resume,
             _ => Step::None,
         }
     }
@@ -279,6 +288,8 @@ mod tests {
                 setup_timeout: None,
                 peer_timeout: None,
                 step_timeout: None,
+                verify_memory_checksums: false,
+                verify_received_pages: true,
                 settings: VmSettings {
                     hypervisor: "test".into(),
                     hyperv_enlightenments: true,
@@ -307,7 +318,8 @@ mod tests {
 
         /// Sends an event of the worker, and waits until it was forwarded.
         async fn event(&mut self, params: &StartMigrationParams, kind: MigrationEventKind) {
-            params.events.send(MigrationEvent::now(kind.clone()));
+            let event = MigrationEvent::now(kind.clone());
+            params.reports.send(MigrationReport::Event(event));
             let update = self.update().await;
             assert!(
                 matches!(&update, MigrationUpdate::Event(event) if event.kind == kind),
@@ -339,22 +351,37 @@ mod tests {
     }
 
     #[async_test]
-    async fn early_resume_waits_for_the_transfer(driver: DefaultDriver) {
+    async fn early_resume_reaches_the_worker_at_once(driver: DefaultDriver) {
         let mut test = Fixture::new(&driver, false, None).await;
         let params = test.start(Role::Destination).await;
         test.controller.send(VmControllerRpc::ResumeMigratedVm);
-        test.settle().await;
+        let rpc = test.expect_resume().await;
         test.event(&params, MigrationEventKind::SetupDone).await;
         test.event(&params, MigrationEventKind::OwnershipTransferReady)
             .await;
-        assert!(test.vm.try_recv().is_err());
-
         let succeeded = MigrationEventKind::TransferEnded(TransferResult::Succeeded);
         test.event(&params, succeeded).await;
-        let rpc = test.expect_resume().await;
-        test.event(&params, MigrationEventKind::BlackoutEnded { running: true })
-            .await;
+        // The status contains this before the worker continues.
+        let acknowledged = params.reports.call(MigrationReport::ProcessorsCanStart, ());
+        let update = test.update().await;
+        assert!(matches!(update, MigrationUpdate::ProcessorsCanStart));
+        acknowledged.await.unwrap();
+        test.event(
+            &params,
+            MigrationEventKind::BlackoutEnded {
+                running: true,
+                time: None,
+            },
+        )
+        .await;
+        // The attempt still waits until the source knows the end.
+        test.halt.send(HaltReason::PowerOff);
+        test.settle().await;
+        assert!(test.updates.try_recv().is_err());
+        test.event(&params, MigrationEventKind::AttemptEnded).await;
         rpc.complete(Ok(()));
+        let update = test.updates.next().await;
+        assert!(matches!(update, Some(VmControllerEvent::GuestHalt(_))));
 
         // The attempt is over, so guest power events take effect immediately.
         test.halt.send(HaltReason::PowerOff);
@@ -368,19 +395,17 @@ mod tests {
     async fn failed_transfer_never_resumes_the_destination(driver: DefaultDriver) {
         let mut test = Fixture::new(&driver, false, None).await;
         let params = test.start(Role::Destination).await;
-        test.controller.send(VmControllerRpc::ResumeMigratedVm);
-        test.settle().await;
         let failed = MigrationEventKind::TransferEnded(failure(MigrationErrorReason::SaveFailed));
         test.event(&params, failed).await;
-        // Also not if the client asks again.
         test.controller.send(VmControllerRpc::ResumeMigratedVm);
         test.settle().await;
         assert!(test.vm.try_recv().is_err());
 
         // The worker reports its events before it ends.
-        params
-            .events
-            .send(MigrationEvent::now(MigrationEventKind::Progress));
+        let event = MigrationEvent::now(MigrationEventKind::WorkerEnds {
+            processors_ran: false,
+        });
+        params.reports.send(MigrationReport::Event(event));
         drop((params, test.alive));
         let mut updates = Vec::new();
         while let Some(update) = test.updates.next().await {
@@ -424,8 +449,15 @@ mod tests {
         // The reply can overtake the event.
         rpc.complete(Ok(()));
         test.settle().await;
-        test.event(&params, MigrationEventKind::BlackoutEnded { running: true })
-            .await;
+        test.event(
+            &params,
+            MigrationEventKind::BlackoutEnded {
+                running: true,
+                time: None,
+            },
+        )
+        .await;
+        test.event(&params, MigrationEventKind::AttemptEnded).await;
         // A new attempt is possible.
         test.start(Role::Source).await;
         test.controller.send(VmControllerRpc::Quit);
@@ -476,10 +508,12 @@ mod tests {
         error.guest_event = Some(GuestEvent::Reset);
         let ended = MigrationEventKind::TransferEnded(TransferResult::Ended(error));
         test.event(&params, ended).await;
+        // It does not wait for the end of the attempt, because the VM runs.
         let Some(VmRpc::Reset(rpc)) = test.vm.next().await else {
             panic!("unexpected request");
         };
         rpc.complete(Ok(()));
+        test.event(&params, MigrationEventKind::AttemptEnded).await;
         test.controller.send(VmControllerRpc::Quit);
         test.task.await;
     }

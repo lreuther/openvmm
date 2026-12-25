@@ -22,7 +22,7 @@ use serde::Serialize;
 use std::net::SocketAddr;
 
 /// The version of the messages. There is no compatibility between versions.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// Distinguishes the link from the connections of a migration, which have a
 /// random token.
@@ -150,9 +150,7 @@ mod tests {
             },
             Message::Ready,
             Message::Started,
-            Message::Finished(Outcome::Moved {
-                blackout_ended_unix_ms: Some(1),
-            }),
+            Message::Finished(Outcome::Moved),
             Message::Failed {
                 error: "x".repeat(10_000),
             },

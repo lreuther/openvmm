@@ -1,0 +1,540 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Runs the operations of the source.
+
+use super::FirstError;
+use super::Limits;
+use super::Operations;
+use super::UnitTasks;
+use super::link::Inbox;
+use super::link::link;
+use crate::clock::CLOCK_REQUESTS;
+use crate::clock::HostTime;
+use crate::decision::Outcome;
+use crate::decision::source::FromDestination;
+use crate::decision::source::Preparation;
+use crate::decision::source::Source;
+use crate::decision::source::SourceAction;
+use crate::decision::source::SourceEvent;
+use crate::decision::source::SourceWait;
+use crate::decision::source::ToDestination;
+use crate::protocol::CONTROL_CHANNEL;
+use crate::protocol::ClockReply;
+use crate::protocol::ClockRequest;
+use crate::protocol::ControlMessage;
+use crate::protocol::DestinationBlackoutEnded;
+use crate::protocol::MessageSet;
+use crate::protocol::OwnershipTransferReady;
+use crate::protocol::PROTOCOL;
+use crate::protocol::ReplyError;
+use crate::protocol::Selection;
+use crate::protocol::VmDescription;
+use crate::session::CHANNELS_STEP;
+use crate::session::COMPARISON_STEP;
+use crate::session::ControlChannels;
+use crate::session::DataChannels;
+use crate::session::NEGOTIATION_STEP;
+use crate::session::Session;
+use crate::session::Timeouts;
+use crate::session::cancelled;
+use crate::session::data_channels;
+use crate::session::different_vms;
+use crate::session::missing_message_types;
+use crate::session::not_waiting;
+use crate::session::violation;
+use crate::timeline::Timeline;
+use crate::transfer::sender::MemorySource;
+use crate::transfer::units::Report;
+use crate::transfer::units::Return;
+use crate::transfer::units::SourceTasks;
+use crate::vm::Owner;
+use crate::vm::OwnerEvent;
+use crate::vm::OwnerRequest;
+use crate::vm::Vm;
+use futures::FutureExt;
+use guestmem::GuestMemory;
+use memory_range::MemoryRange;
+use mesh::rpc::RpcSend;
+use migration_transport::Channel;
+use migration_transport::Role;
+use migration_transport_defs::BackendHandle;
+use openvmm_defs::migration::BlackoutTime;
+use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorReason;
+use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::StartMigrationParams;
+use openvmm_defs::migration::TransferResult;
+use parking_lot::Mutex;
+
+/// Runs the source until the attempt has ended.
+///
+/// This happens when the VM continues on this node, or when it ends. After the
+/// ownership transfer, only the client decides about this.
+pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
+    let StartMigrationParams {
+        request,
+        mut cancel,
+        reports,
+    } = params;
+    let description = VmDescription::new(&vm, request.settings.clone());
+    let Vm {
+        ram,
+        guest_memory,
+        units,
+        running,
+        ..
+    } = vm;
+    let Owner {
+        requests: owner,
+        events: mut owner_events,
+    } = owner;
+    let source = SourceIo {
+        session: Session::new(Role::Source, Timeouts::new(&request), reports),
+        owner,
+        timeline: Timeline::default(),
+        description,
+        ram,
+        guest_memory: guest_memory.clone(),
+        running,
+        stopped: Default::default(),
+        peer_blackout: Default::default(),
+        message_types: Default::default(),
+        units: Default::default(),
+        error: Default::default(),
+    };
+    let memory = MemorySource::new(
+        &source.session,
+        &source.timeline,
+        &source.ram,
+        &source.guest_memory,
+    );
+    // PHASE 3: units can need a preparation.
+    let mut core = Source::new(units.len(), false, Preparation::Done);
+    let (reports, mut unit_reports) = mesh::channel();
+    let names = units.iter().map(|unit| unit.name.clone()).collect();
+    let tasks = SourceTasks::new(&source.session, &source.timeline, reports, names, running);
+    let mut unit_tasks = UnitTasks::new();
+    for (index, unit) in units.into_iter().enumerate() {
+        unit_tasks.start(tasks.run(index, unit, {
+            let source = &source;
+            move || source.unit_channel(index)
+        }));
+    }
+    let mut limits = Limits::new(&source.session);
+    let mut operations = Operations::new();
+    operations.start(source.connect(request.migration_id, request.backend, guest_memory));
+    let mut outbox = None;
+    let mut transferred = false;
+    // The destination asks for the clock after the selection.
+    let mut clock_replies = 0;
+    let mut peer_blackout_ended = false;
+    let mut vm_is_gone = false;
+    let mut resume = None;
+    // Completes only once.
+    let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
+    loop {
+        let completed = futures::select_biased! {
+            // A message of the destination can be an answer to what the tasks did.
+            report = unit_reports.recv().fuse() => match report.expect("the tasks exist") {
+                Report::Step(step) => Completed::Event(SourceEvent::Unit(step)),
+                Report::TransferFailed(error)
+                | Report::UnitFailed(error)
+                | Report::UnitTimeout(error) => source.failed(error),
+            },
+            result = operations.next().fuse() => match result {
+                Ok(completed) => completed,
+                Err(error) => source.failed(error),
+            },
+            event = async {
+                match vm_is_gone {
+                    true => std::future::pending().await,
+                    false => owner_events.recv().await,
+                }
+            }.fuse() => match event {
+                Ok(OwnerEvent::Halted(error)) => {
+                    source.error.record(error);
+                    Completed::Event(SourceEvent::Halted)
+                }
+                Ok(OwnerEvent::Inspect(deferred)) => {
+                    deferred.respond(|resp| {
+                        resp.display_debug("state", &core)
+                            .field("timeline", &source.timeline)
+                            .field("transport", source.session.transport());
+                        tasks.inspect(resp);
+                    });
+                    continue;
+                }
+                Ok(OwnerEvent::Resume(rpc)) => {
+                    if !core.accepts_resume() {
+                        rpc.complete(Err(not_waiting(Role::Source)));
+                        continue;
+                    }
+                    resume = Some(rpc);
+                    Completed::Event(SourceEvent::Resume)
+                }
+                Err(_) => {
+                    // The VM ends while an attempt is active only if a client
+                    // wants this.
+                    vm_is_gone = true;
+                    source.error.record(cancelled(Role::Source));
+                    Completed::Event(SourceEvent::VmGone)
+                }
+            },
+            _ = cancelled_or_never => {
+                source.error.record(cancelled(Role::Source));
+                Completed::Event(SourceEvent::Cancelled)
+            }
+            error = limits.expired(&source.session).fuse() => source.failed(error),
+            never = unit_tasks.run().fuse() => match never {},
+        };
+        let event = match completed {
+            Completed::Nothing => continue,
+            Completed::Connected(channels) => {
+                let (inbox, sender, sending) = link(channels);
+                sender.send(ControlMessage::Offer(PROTOCOL.offer()));
+                outbox = Some(sender);
+                operations.start(source.receive(inbox));
+                operations.start(async {
+                    sending.run(&source.session).await?;
+                    Ok(Completed::Nothing)
+                });
+                limits.wait_for(core.waits_for().map(step_name));
+                continue;
+            }
+            Completed::Transferred => {
+                transferred = true;
+                // The destination needs this time to restore the units.
+                limits.wait_for(core.waits_for().map(step_name));
+                continue;
+            }
+            Completed::Message(ControlMessage::ClockRequest(ClockRequest { number }), inbox)
+                if clock_replies != 0 =>
+            {
+                clock_replies -= 1;
+                let time = HostTime::now();
+                let reply = ControlMessage::ClockReply(ClockReply { number, time });
+                outbox
+                    .as_ref()
+                    .expect("the nodes are connected")
+                    .send(reply);
+                operations.start(source.receive(inbox));
+                continue;
+            }
+            Completed::Message(message, inbox) => match source.interpret(message) {
+                Ok((message, error)) => {
+                    let possible = match message {
+                        // The destination cannot have the complete memory yet.
+                        FromDestination::RestoreComplete => memory.is_sent(),
+                        // Each of these messages becomes an event, so there is only one.
+                        FromDestination::BlackoutEnded => {
+                            !std::mem::replace(&mut peer_blackout_ended, true)
+                        }
+                        _ => true,
+                    };
+                    if possible && core.expects(message) {
+                        if let Some(error) = error {
+                            source.error.record(error);
+                        }
+                        operations.start(source.receive(inbox));
+                        SourceEvent::Peer(message)
+                    } else {
+                        let error = format!("unexpected message: {message:?}");
+                        let error = violation(&source.session, CONTROL_CHANNEL, error);
+                        source.error.record(error);
+                        SourceEvent::Failed
+                    }
+                }
+                Err(error) => {
+                    source.error.record(error);
+                    SourceEvent::Failed
+                }
+            },
+            Completed::Event(event) => event,
+        };
+        tracing::debug!(?event, "source");
+        for action in core.handle(event) {
+            tracing::debug!(?action, "source");
+            let session = &source.session;
+            match action {
+                SourceAction::Send(message) => {
+                    let outbox = outbox.as_ref().expect("the nodes are connected");
+                    outbox.send(source.message(message));
+                }
+                // The tasks of the units end their operations first.
+                SourceAction::Abort => {
+                    operations.clear();
+                    tasks.abort();
+                    limits.setup_done();
+                    session.abort(&source.error.get());
+                }
+                SourceAction::ReportSetupDone => {
+                    limits.setup_done();
+                    session.event(MigrationEventKind::SetupDone);
+                }
+                SourceAction::ReportBlackoutStarted => {
+                    session.event(MigrationEventKind::BlackoutStarted)
+                }
+                SourceAction::ReportOwnershipTransferReady => {
+                    source.describe_handover();
+                    session.event(MigrationEventKind::OwnershipTransferReady);
+                }
+                SourceAction::ReportPeerBlackoutEnded => {
+                    let time = *source.peer_blackout.lock();
+                    session.event(MigrationEventKind::PeerBlackoutEnded { time });
+                }
+                SourceAction::ReportBlackoutEnded => {
+                    let running = source.running && tasks.usable();
+                    let time = source.blackout(tasks.processors_started());
+                    session.event(MigrationEventKind::BlackoutEnded { running, time });
+                }
+                SourceAction::OpenChannels => {
+                    clock_replies = CLOCK_REQUESTS;
+                    operations.start(source.open_channels(&memory));
+                }
+                // All memory follows after the VM has stopped.
+                SourceAction::StartTracking { passes: false } => {}
+                SourceAction::StartTracking { passes: true }
+                | SourceAction::StartPass { .. }
+                | SourceAction::EndPass
+                | SourceAction::ReportNotConverged => {
+                    unreachable!("the core was created without passes")
+                }
+                SourceAction::Prepare => unreachable!("no unit needs a preparation"),
+                SourceAction::AllowStop => {
+                    *source.stopped.lock() = source.running.then(HostTime::now);
+                    tasks.stop_allowed.open();
+                }
+                SourceAction::CheckGuest => operations.start(source.check_guest()),
+                SourceAction::SendMemory => operations.start(async {
+                    let verify = request.verify_memory_checksums;
+                    memory.send(verify.then_some(&tasks.state_saved)).await?;
+                    tasks.all_sent().await;
+                    Ok(Completed::Transferred)
+                }),
+                SourceAction::AllowRelease => tasks.state_saved.open(),
+                SourceAction::Finish(outcome) => source.finish(outcome),
+                SourceAction::Undo => tasks.end(Return::Original),
+                SourceAction::StopUnits => tasks.end(Return::Stopped),
+                SourceAction::ReturnUnits => {
+                    unit_tasks = UnitTasks::new();
+                    source.owner.send(OwnerRequest::UnitsReturned);
+                }
+                SourceAction::AnswerResume => {
+                    let rpc = resume.take().expect("the client waits");
+                    rpc.complete(match tasks.usable() {
+                        true => Ok(()),
+                        false => Err(session.local(
+                            MigrationErrorReason::Internal,
+                            "the VM cannot continue on this node",
+                        )),
+                    });
+                }
+                SourceAction::CleanUp => {
+                    // After a success, the source can still wait for the last
+                    // acknowledgements.
+                    operations.clear();
+                    operations.start(async { Ok(Completed::Event(SourceEvent::CleanedUp)) });
+                }
+                SourceAction::End => {
+                    drop((operations, unit_tasks));
+                    drop((tasks, memory));
+                    source
+                        .session
+                        .attempt_ended(MigrationEventKind::AttemptEnded);
+                    source.session.close().await;
+                    return;
+                }
+            }
+        }
+        // While the content is on its way, each part of it has its own limit.
+        let wait = core.waits_for();
+        limits.wait_for(match wait {
+            Some(SourceWait::Restore) if !transferred => None,
+            wait => wait.map(step_name),
+        });
+    }
+}
+
+/// The name of a step in errors.
+fn step_name(wait: SourceWait) -> &'static str {
+    match wait {
+        SourceWait::Negotiation => NEGOTIATION_STEP,
+        SourceWait::Comparison => COMPARISON_STEP,
+        SourceWait::Channels => CHANNELS_STEP,
+        SourceWait::Restore => "restore of the VM",
+    }
+}
+
+/// The result of an operation.
+enum Completed {
+    Nothing,
+    Connected(ControlChannels),
+    /// The destination has received the memory and the state of all units.
+    Transferred,
+    Message(ControlMessage, Inbox),
+    Event(SourceEvent),
+}
+
+struct SourceIo {
+    session: Session,
+    timeline: Timeline,
+    owner: mesh::Sender<OwnerRequest>,
+    description: VmDescription,
+    ram: Vec<MemoryRange>,
+    guest_memory: GuestMemory,
+    /// Whether the VM ran before the migration.
+    running: bool,
+    /// The time directly before the first virtual processor stopped.
+    stopped: Mutex<Option<HostTime>>,
+    peer_blackout: Mutex<Option<BlackoutTime>>,
+    /// The message types that both nodes know, after the negotiation.
+    message_types: Mutex<Option<MessageSet>>,
+    /// The channels, until somebody uses them.
+    units: Mutex<Vec<Option<Channel>>>,
+    error: FirstError,
+}
+
+impl SourceIo {
+    fn failed(&self, error: MigrationError) -> Completed {
+        self.error.record(error);
+        Completed::Event(SourceEvent::Failed)
+    }
+
+    async fn connect(
+        &self,
+        id: String,
+        backend: BackendHandle,
+        guest_memory: GuestMemory,
+    ) -> Result<Completed, MigrationError> {
+        let channels = self.session.establish(&id, backend, guest_memory).await?;
+        Ok(Completed::Connected(channels))
+    }
+
+    async fn receive(&self, mut inbox: Inbox) -> Result<Completed, MigrationError> {
+        let message = inbox.next(&self.session).await?;
+        Ok(Completed::Message(message, inbox))
+    }
+
+    /// Checks the content of a message. Also returns the error that it means for
+    /// the attempt.
+    fn interpret(
+        &self,
+        message: ControlMessage,
+    ) -> Result<(FromDestination, Option<MigrationError>), MigrationError> {
+        let kind = message.message_type();
+        let message_types = self.message_types.lock().clone();
+        if message_types.is_some_and(|types| !types.contains(kind)) {
+            let error = format!("{kind:?} is not a part of the negotiated protocol");
+            return Err(violation(&self.session, message.channel(), error));
+        }
+        Ok(match message {
+            ControlMessage::Reply(reply) => match PROTOCOL.accept(&reply) {
+                Ok(message_types) => {
+                    *self.message_types.lock() = Some(message_types);
+                    (FromDestination::Reply { complete: true }, None)
+                }
+                Err(ReplyError::Missing(types)) => (
+                    FromDestination::Reply { complete: false },
+                    Some(missing_message_types(&types)),
+                ),
+                Err(error) => return Err(self.session.invalid_data(CONTROL_CHANNEL, &error)),
+            },
+            ControlMessage::Comparison(comparison) => {
+                let equal =
+                    comparison.differences.is_empty() && comparison.omitted_differences == 0;
+                let error = (!equal).then(|| different_vms(comparison));
+                (FromDestination::Comparison { equal }, error)
+            }
+            ControlMessage::RestoreComplete => (FromDestination::RestoreComplete, None),
+            ControlMessage::BlackoutEnded(DestinationBlackoutEnded { time }) => {
+                *self.peer_blackout.lock() = time;
+                (FromDestination::BlackoutEnded, None)
+            }
+            message => {
+                let error = format!("unexpected message: {kind:?}");
+                return Err(violation(&self.session, message.channel(), error));
+            }
+        })
+    }
+
+    fn message(&self, message: ToDestination) -> ControlMessage {
+        match message {
+            ToDestination::Description => ControlMessage::Description(self.description.clone()),
+            ToDestination::Selection => ControlMessage::Selection(Selection {
+                features: Vec::new(),
+                channels: data_channels(self.description.units.len()),
+            }),
+            ToDestination::OwnershipTransferReady => {
+                ControlMessage::OwnershipTransferReady(OwnershipTransferReady {
+                    running: self.running,
+                    stopped: *self.stopped.lock(),
+                })
+            }
+        }
+    }
+
+    async fn open_channels(&self, source: &MemorySource<'_>) -> Result<Completed, MigrationError> {
+        let units = self.description.units.len();
+        let DataChannels { memory, units } = self.session.open_data(units).await?;
+        source.open(memory);
+        *self.units.lock() = units.into_iter().map(Some).collect();
+        Ok(Completed::Event(SourceEvent::ChannelsOpen))
+    }
+
+    fn unit_channel(&self, index: usize) -> Channel {
+        let channel = self.units.lock()[index].take();
+        channel.expect("the channels are open")
+    }
+
+    async fn check_guest(&self) -> Result<Completed, MigrationError> {
+        match self.owner.call(OwnerRequest::CheckGuest, ()).await {
+            Ok(Ok(())) => Ok(Completed::Event(SourceEvent::NoGuestEvent)),
+            Ok(Err(error)) => {
+                self.error.record(error);
+                Ok(Completed::Event(SourceEvent::Halted))
+            }
+            // The VM ends. The end of the events of the owner reports this.
+            Err(_) => std::future::pending().await,
+        }
+    }
+
+    /// The part of the blackout until the source has given up the VM.
+    fn describe_handover(&self) {
+        if let Some(stopped) = *self.stopped.lock() {
+            let now = HostTime::now();
+            tracing::info!(
+                duration = ?now.since(stopped),
+                critical_path = self.timeline.critical_path(stopped, now),
+                "the source has released the VM"
+            );
+        }
+    }
+
+    /// Returns the blackout time if the VM continues on this node.
+    fn blackout(&self, started: Option<HostTime>) -> Option<BlackoutTime> {
+        let (stopped, started) = (*self.stopped.lock()).zip(started)?;
+        Some(BlackoutTime {
+            duration_us: started.since(stopped).as_micros() as u64,
+            uncertainty_us: 0,
+        })
+    }
+
+    /// Reports the result of the transfer.
+    fn finish(&self, outcome: Outcome) {
+        let result = match outcome {
+            Outcome::Succeeded => TransferResult::Succeeded,
+            Outcome::Failed => {
+                let error = self.error.get();
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    reason = ?error.reason,
+                    "migration ended without success on the source"
+                );
+                TransferResult::Ended(error)
+            }
+        };
+        self.session
+            .event(MigrationEventKind::TransferEnded(result));
+    }
+}
