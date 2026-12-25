@@ -210,6 +210,7 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             isolation: MshvIsolationState::None,
             time_frozen: true.into(),
             reset_with_scrub: false.into(),
+            ram_mapping_version: Default::default(),
             gic_msi: self.config.processor_topology.gic_msi(),
             gsi_states: parking_lot::Mutex::new(Box::new(
                 [crate::irqfd::GsiState::Unallocated; crate::irqfd::NUM_GSIS],

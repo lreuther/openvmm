@@ -23,6 +23,8 @@ use mshv_ioctls::VmFd;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use virt::dirty_tracking::DirtyTracking;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::DirtyTrackingError;
@@ -54,7 +56,7 @@ struct RangeAccessStates {
 
 const MSHV_GET_GPAP_RANGE_ACCESS: libc::Ioctl = libc::_IOWR::<RangeAccessStates>(0xb8, 0x0b);
 // The code contains the size of the arguments.
-const _: () = assert!(MSHV_GET_GPAP_RANGE_ACCESS == 0xc028b80b);
+const _: () = assert!(MSHV_GET_GPAP_RANGE_ACCESS as u32 == 0xc028b80b);
 
 const CLEAR_ACCESSED: u8 = 1 << 0;
 const CLEAR_DIRTY: u8 = 1 << 2;
@@ -106,6 +108,9 @@ trait Kernel: Send + Sync {
 
     /// Returns all memory that is mapped into the partition.
     fn mapped_memory(&self) -> Vec<MemoryRange>;
+
+    /// Returns a number that is different after each change of the mapped RAM.
+    fn mapping_version(&self) -> u64;
 }
 
 impl Kernel for MshvPartitionInner {
@@ -125,6 +130,10 @@ impl Kernel for MshvPartitionInner {
             MemoryRange::new(start..start + range.region.size)
         });
         regions.collect()
+    }
+
+    fn mapping_version(&self) -> u64 {
+        self.ram_mapping_version.load(Ordering::Acquire)
     }
 }
 
@@ -214,6 +223,7 @@ pub fn new(partition: &Arc<MshvPartitionInner>) -> Option<Arc<dyn DirtyTracking>
     let source = AccessBits {
         kernel: partition.clone(),
         support,
+        mapping_version: AtomicU64::new(0),
     };
     let user = partition.dirty_tracking_user.clone();
     let capabilities = source.capabilities();
@@ -225,6 +235,9 @@ pub fn new(partition: &Arc<MshvPartitionInner>) -> Option<Arc<dyn DirtyTracking>
 struct AccessBits<K> {
     kernel: Arc<K>,
     support: HostSupport,
+    /// The mapping of the RAM at the start. The bits of another mapping say nothing about
+    /// the changes before it.
+    mapping_version: AtomicU64,
 }
 
 impl<K: Kernel> AccessBits<K> {
@@ -276,6 +289,8 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
             host_support = ?self.support,
             "the search for changed memory is not validated on MSHV yet"
         );
+        let version = self.kernel.mapping_version();
+        self.mapping_version.store(version, Ordering::Relaxed);
         self.kernel
             .set_tracking(TRACKING_ON)
             .map_err(|error| DirtyTrackingError::hypervisor("enable the dirty bits", error))
@@ -303,11 +318,13 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
 
     fn query(&self, query: Query, result: &mut [u64]) -> QueryResult {
         // The kernel only resets both bits of a large range together. This keeps the
-        // dirty bits of its pages.
-        let (range_size, range_pages, reset, bit) = match query.size {
+        // dirty bits of its pages. Each of the bits shows that a page may have changed.
+        const CLEAR_BOTH: u8 = CLEAR_ACCESSED | CLEAR_DIRTY;
+        const BOTH: u8 = ACCESSED | DIRTY;
+        let (range_size, range_pages, reset, bits) = match query.size {
             RangeSize::Page4K => (RANGE_4K, 1, CLEAR_DIRTY, DIRTY),
-            RangeSize::Page2M => (RANGE_2M, 512, CLEAR_ACCESSED | CLEAR_DIRTY, ACCESSED),
-            RangeSize::Page1G => (RANGE_1G, 512 * 512, CLEAR_ACCESSED | CLEAR_DIRTY, ACCESSED),
+            RangeSize::Page2M => (RANGE_2M, 512, CLEAR_BOTH, BOTH),
+            RangeSize::Page1G => (RANGE_1G, 512 * 512, CLEAR_BOTH, BOTH),
         };
         let mut args = RangeAccessStates {
             flags: match query.mode {
@@ -320,7 +337,8 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
             hvcall_status: NO_STATUS,
             ..Default::default()
         };
-        let mut states = [0; MAX_CALL_RANGES];
+        // If the kernel does not return the state of a range, it counts as changed.
+        let mut states = [!0; MAX_CALL_RANGES];
         let states = &mut states[..query.count];
         let called = self.kernel.get_range_access(&mut args, states);
         let failed = |error| DirtyTrackingError::hypervisor("query the changed memory", error);
@@ -332,9 +350,15 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
                 error: Some(failed(error)),
             };
         }
+        if self.kernel.mapping_version() != self.mapping_version.load(Ordering::Relaxed) {
+            return QueryResult {
+                processed: None,
+                error: Some(failed(io::Error::other("the RAM was mapped again"))),
+            };
+        }
         let processed = HypercallOutput::from(args.hvcall_status).elements_processed();
         for (index, state) in states.iter().enumerate().take(processed) {
-            if state & bit != 0 {
+            if state & bits != 0 {
                 result[index / 64] |= 1 << (index % 64);
             }
         }
@@ -377,6 +401,7 @@ mod tests {
         property_failures: usize,
         /// The pages whose dirty bits were set.
         set_dirty: Vec<Range<u64>>,
+        mapping_version: u64,
     }
 
     impl SimulatedKernel {
@@ -391,6 +416,7 @@ mod tests {
             let source = AccessBits {
                 kernel: self.clone(),
                 support: HostSupport::Unknown,
+                mapping_version: AtomicU64::new(0),
             };
             let capabilities = source.capabilities();
             let user = SingleUser::default();
@@ -502,6 +528,10 @@ mod tests {
 
         fn mapped_memory(&self) -> Vec<MemoryRange> {
             ram()
+        }
+
+        fn mapping_version(&self) -> u64 {
+            self.state.lock().mapping_version
         }
     }
 
@@ -633,6 +663,20 @@ mod tests {
             .iter()
             .flat_map(|ram| ram.start_4k_gpn()..ram.end_4k_gpn());
         assert!(pages.eq(expected));
+    }
+
+    /// The bits of the old mapping are lost.
+    #[test]
+    fn attempt_ends_if_the_ram_is_mapped_again() {
+        let kernel = SimulatedKernel::new();
+        let tracking = kernel.tracking();
+        let tracker = tracking.start(&ram()).unwrap();
+        kernel.state.lock().mapping_version += 1;
+        assert!(tracker.refresh(RefreshDetail::Blocks).is_err());
+        assert!(tracker.begin_final().is_err());
+        drop(tracker);
+        let tracker = tracking.start(&ram()).unwrap();
+        tracker.refresh(RefreshDetail::Blocks).unwrap();
     }
 
     #[test]
