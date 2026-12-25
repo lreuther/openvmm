@@ -718,10 +718,11 @@ mod x86 {
                 // confirms the widened range holds no per-page exceptions (the
                 // monitor page, a VTL-protected page, or an unaccepted page)
                 // before it is mapped as one, since those are only tracked here.
-                let mut populate = whp::abi::WHV_MEMORY_RANGE_ENTRY {
+                let page = whp::abi::WHV_MEMORY_RANGE_ENTRY {
                     GuestAddress: access.Gpa,
                     SizeInBytes: 1,
                 };
+                let mut populate = page;
 
                 if self.state.active_vtl == Vtl::Vtl0 {
                     if let Some(resolver) = self.vp.partition.fault_resolver.as_ref() {
@@ -760,11 +761,20 @@ mod x86 {
                     }
                 }
 
-                match self.current_vtlp().whp.populate_ranges(
-                    &[populate],
-                    access.AccessInfo.AccessType(),
-                    Default::default(),
-                ) {
+                let populate_range = |range| {
+                    self.current_vtlp().whp.populate_ranges(
+                        &[range],
+                        access.AccessInfo.AccessType(),
+                        Default::default(),
+                    )
+                };
+                let mut populated = populate_range(populate);
+                if populated.is_err() && populate.SizeInBytes != page.SizeInBytes {
+                    // Another VP can have mapped an overlay page into the range
+                    // since the check.
+                    populated = populate_range(page);
+                }
+                match populated {
                     Ok(()) => {
                         // Fault resolved locally.
                         return Ok(());
