@@ -7,6 +7,8 @@
 #![expect(unsafe_code)]
 #![expect(missing_docs)]
 
+#[cfg(feature = "write_log")]
+use guestmem::AccessType;
 use guestmem::AlignedHeapMemory;
 use guestmem::GuestMemory;
 use guestmem::GuestMemoryAccess;
@@ -114,12 +116,23 @@ fn bench_access(c: &mut criterion::Criterion) {
     .bench_function("fill-at-4096", |b| fill_at_n::<4096>(b, &mem));
 }
 
-/// Measures the cost of the log for a write, and the search for changed pages.
+/// Ignores the memory.
+#[cfg(feature = "write_log")]
+struct Locked;
+
+// SAFETY: this does not keep a reference.
+#[cfg(feature = "write_log")]
+unsafe impl<'a> guestmem::LockedRange<'a> for Locked {
+    fn push_sub_range(&mut self, _: &'a [std::sync::atomic::AtomicU8]) {}
+}
+
+/// Measures the cost of the log for writes and locks, and the search for changed pages.
 fn bench_write_log(c: &mut criterion::Criterion) {
     #[cfg(feature = "write_log")]
     {
         use guestmem::page_bitmap::Block;
         use guestmem::page_bitmap::PageBitmap;
+        use guestmem::ranges::PagedRange;
         use memory_range::MemoryRange;
 
         const SIZE: usize = 16 * 1024 * 1024;
@@ -132,6 +145,10 @@ fn bench_write_log(c: &mut criterion::Criterion) {
             })
             .bench_function(&format!("write-at-8-log-{name}"), |b| {
                 write_at_n::<8>(b, &mem);
+            })
+            .bench_function(&format!("lock-range-4096-log-{name}"), |b| {
+                let range = PagedRange::new(0, 4096, &[1]).unwrap();
+                b.iter(|| mem.lock_range(AccessType::Write, range, Locked).unwrap());
             });
         };
         run("off");
