@@ -35,6 +35,10 @@ pub struct StartMigration {
     pub verify_memory_checksums: bool,
     /// Destination: check that each page arrived.
     pub verify_received_pages: bool,
+    /// Source: when the VM stops.
+    pub readiness: ReadinessPolicy,
+    /// Source: the number of threads that find and send changed memory.
+    pub memory_walkers: u32,
 }
 
 /// When the source stops the VM for the rest of the transfer.
@@ -64,6 +68,9 @@ impl Default for ReadinessPolicy {
         }
     }
 }
+
+/// The number of threads that send the memory, if the client does not set it.
+pub const DEFAULT_MEMORY_WALKERS: u32 = 4;
 
 /// What happens if a VM changes its memory so fast that the target is not reached.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
@@ -345,6 +352,7 @@ numbered_enum! {
         GuestMemoryAccess = 15,
         DeviceSetupFailed = 16,
         Internal = 17,
+        NotConverged = 18,
         NotSupported = 100,
         MissingField = 101,
         InvalidValue = 102,

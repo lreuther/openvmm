@@ -8,11 +8,16 @@
 
 use super::*;
 use futures::future::BoxFuture;
+use guestmem::page_bitmap::Block;
+use membacking::ChangeTrackingError;
+use memory_range::MemoryRange;
 use mesh::CancelContext;
 use migration_orchestration::Inventory;
 use migration_orchestration::Owner;
 use migration_orchestration::OwnerEvent;
 use migration_orchestration::OwnerRequest;
+use migration_orchestration::PassEstimate;
+use migration_orchestration::TrackingError;
 use migration_orchestration::Unit;
 use migration_orchestration::UnitError;
 use migration_orchestration::Vm;
@@ -27,6 +32,8 @@ use state_unit::MigrationSession;
 use state_unit::UnitControl;
 use std::time::Duration;
 use tracing::Instrument as _;
+use virt::dirty_tracking::DirtyTrackingCapabilities;
+use virt::dirty_tracking::RefreshDetail;
 use vm_resource::ResourceName;
 use vmcore::save_restore::SavedStateBlob;
 
@@ -37,7 +44,8 @@ const END_TIMEOUT: Duration = Duration::from_secs(5);
 /// An orchestration that runs on its own thread.
 struct Orchestration {
     /// The VM ends if this is dropped. It must therefore exist longer than the
-    /// attempt.
+    /// attempt: after the units have returned, the VM can run while the tracking of
+    /// its memory still ends.
     events: mesh::Sender<OwnerEvent>,
     /// Closes when the orchestration has ended.
     ended: mesh::OneshotReceiver<()>,
@@ -110,6 +118,96 @@ impl migration_orchestration::UnitControl for MigratedUnit {
 
     fn start(&mut self) -> BoxFuture<'_, Result<(), UnitError>> {
         Box::pin(async { self.0.start().await.map_err(failed) })
+    }
+}
+
+/// Finds the changes of the guest memory for the orchestration.
+struct MemoryTracking(membacking::ChangeTracking);
+
+struct MemoryChanges(membacking::ChangeTracker);
+
+struct CollectedPages<'a>(membacking::CollectedPages<'a>);
+
+/// The ranges in the log if somebody changes memory too late.
+const MAX_LATE_CHANGES: usize = 16;
+
+impl migration_orchestration::MemoryTracking for MemoryTracking {
+    fn capabilities(&self) -> Option<DirtyTrackingCapabilities> {
+        self.0.hypervisor()
+    }
+
+    fn start(
+        &self,
+        vm_runs: bool,
+    ) -> Result<Box<dyn migration_orchestration::MemoryChanges>, MigrationError> {
+        let started = match vm_runs {
+            true => self.0.start(),
+            false => self.0.start_without_vm(),
+        };
+        let tracker = started.map_err(|error| {
+            let reason = match &error {
+                ChangeTrackingError::Untracked(_) | ChangeTrackingError::NotSupported => {
+                    MigrationErrorReason::UnsupportedVm
+                }
+                _ => MigrationErrorReason::Internal,
+            };
+            let message = "the changes of the guest memory cannot be tracked";
+            rejected(reason, Role::Source, message)
+                .with(MigrationErrorItem::from_error("tracking", &error))
+        })?;
+        Ok(Box::new(MemoryChanges(tracker)))
+    }
+
+    fn vm_ends(&self) {
+        self.0.vm_ends();
+    }
+}
+
+impl migration_orchestration::MemoryChanges for MemoryChanges {
+    fn refresh(&self) -> Result<PassEstimate, TrackingError> {
+        let membacking::PassEstimate {
+            hypervisor,
+            marked_pages,
+            held_pages,
+        } = self.0.refresh(RefreshDetail::Ranges)?;
+        Ok(PassEstimate {
+            hypervisor,
+            marked_pages,
+            held_pages,
+        })
+    }
+
+    fn collect(
+        &self,
+        block: Block,
+    ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
+        Ok(Box::new(CollectedPages(self.0.collect(block)?)))
+    }
+
+    fn begin_final(&self) -> Result<(), TrackingError> {
+        self.0.begin_final()?;
+        Ok(())
+    }
+
+    fn collect_final(
+        &self,
+        block: Block,
+    ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
+        Ok(Box::new(CollectedPages(self.0.collect_final(block)?)))
+    }
+
+    fn late_changes(&self) -> Vec<MemoryRange> {
+        self.0.late_changes(MAX_LATE_CHANGES)
+    }
+}
+
+impl migration_orchestration::CollectedPages for CollectedPages<'_> {
+    fn next_group(&self) -> Option<Vec<MemoryRange>> {
+        self.0.next_group()
+    }
+
+    fn accepted(&mut self, group: &[MemoryRange]) {
+        self.0.accepted(group);
     }
 }
 
@@ -216,12 +314,19 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
         processors: *unit.info().name == *PARTITION_UNIT,
         control: Box::new(MigratedUnit(unit)),
     });
+    let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
+    let ram = ram.collect::<Vec<_>>();
+    let tracking = vm
+        .inner
+        .memory_manager
+        .change_tracking(ram.clone(), vm.inner.partition.dirty_tracking());
     let migrated = Vm {
-        ram: vm.inner.mem_layout.ram().iter().map(|r| r.range).collect(),
+        ram,
         guest_memory: vm.inner.gm.clone(),
         processors: vm.inner.processor_topology.vp_count(),
         units: units.collect(),
         running: vm.running,
+        memory_tracking: Arc::new(MemoryTracking(tracking)),
     };
     (session, migrated)
 }
@@ -285,8 +390,8 @@ pub(super) struct Migration {
     /// VM.
     role: Role,
     attempt: Option<Attempt>,
-    /// The orchestration of the latest attempt. It can still tell the other node
-    /// the result after the attempt.
+    /// The orchestration of the latest attempt. After the attempt, it can still end
+    /// the tracking of the memory, and tell the other node the result.
     orchestration: Option<Orchestration>,
     /// The guest has changed its power state, and waits for a reset.
     guest_halted: Option<MigrationError>,
@@ -391,6 +496,20 @@ impl Migration {
             )
             .with(MigrationErrorItem::new("PCIe slots", error))
         })?;
+        let passes = params.request.readiness.max_passes;
+        if role == Role::Source && passes != 0 && vm.inner.partition.dirty_tracking().is_none() {
+            let item = MigrationErrorItem::new(
+                "source.readiness.max_passes",
+                "the hypervisor of this host does not find the memory that a VM changes. \
+                 0 stops the VM before its memory is sent",
+            );
+            return Err(rejected(
+                MigrationErrorReason::UnsupportedVm,
+                role,
+                "the memory cannot be sent while the VM runs",
+            )
+            .with(item.values("0", passes)));
+        }
         let id = params.request.migration_id.clone();
         let (request_send, requests) = mesh::channel();
         let (events, event_recv) = mesh::channel();

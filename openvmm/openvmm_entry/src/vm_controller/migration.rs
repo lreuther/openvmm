@@ -290,6 +290,8 @@ mod tests {
                 step_timeout: None,
                 verify_memory_checksums: false,
                 verify_received_pages: true,
+                readiness: Default::default(),
+                memory_walkers: 4,
                 settings: VmSettings {
                     hypervisor: "test".into(),
                     hyperv_enlightenments: true,
@@ -299,7 +301,7 @@ mod tests {
             };
             let reply = self
                 .controller
-                .call(VmControllerRpc::StartMigration, request);
+                .call(VmControllerRpc::StartMigration, Box::new(request));
             let Some(VmRpc::StartMigration(rpc)) = self.vm.next().await else {
                 panic!("unexpected request");
             };

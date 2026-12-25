@@ -1418,7 +1418,7 @@ impl VmService {
         let request = migration::parse_start(request, settings, &self.registry)?;
         let attempt = migration::Attempt::new(request.migration_id.clone(), role);
         controller
-            .call(VmControllerRpc::StartMigration, request)
+            .call(VmControllerRpc::StartMigration, Box::new(request))
             .await
             .unwrap_or_else(|error| Err(migration::worker_gone(role, &error)))
             .map_err(migration::CallError::from)?;

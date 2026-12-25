@@ -3,8 +3,10 @@
 
 //! Orchestrates a live migration on both nodes.
 //!
-//! This version stops the VM first, and then transfers the memory and the state
-//! once.
+//! The source sends the memory while the VM runs, in several passes. Each one
+//! contains what changed since the last. When the rest is small enough, the VM
+//! stops, and the source sends the rest and the state. If a client wants this, or
+//! if the host cannot find the changes, the VM stops first.
 //!
 //! The source continues the VM after each failure until it has saved and released
 //! the complete state. Then it declares that it is ready for the ownership transfer,
@@ -26,7 +28,6 @@
 
 mod allow_list;
 mod clock;
-#[cfg_attr(not(test), expect(dead_code, reason = "the memory passes are missing"))]
 mod decision;
 mod driver;
 mod gate;
@@ -42,9 +43,14 @@ pub use allow_list::Inventory;
 pub use allow_list::is_classified;
 pub use driver::destination::run_destination;
 pub use driver::source::run_source;
+pub use vm::CollectedPages;
+pub use vm::MemoryChanges;
+pub use vm::MemoryTracking;
 pub use vm::Owner;
 pub use vm::OwnerEvent;
 pub use vm::OwnerRequest;
+pub use vm::PassEstimate;
+pub use vm::TrackingError;
 pub use vm::Unit;
 pub use vm::UnitControl;
 pub use vm::UnitError;

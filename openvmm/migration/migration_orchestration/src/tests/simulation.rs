@@ -164,6 +164,7 @@ impl VmBuilder {
             processors: 1,
             units,
             running,
+            memory_tracking: Arc::new(memory.clone()),
         };
         (vm, state)
     }

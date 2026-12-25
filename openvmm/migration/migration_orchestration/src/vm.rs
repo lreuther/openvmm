@@ -5,11 +5,14 @@
 
 use futures::future::BoxFuture;
 use guestmem::GuestMemory;
+use guestmem::page_bitmap::Block;
 use memory_range::MemoryRange;
 use mesh::rpc::Rpc;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
+use std::sync::Arc;
 use thiserror::Error;
+use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
 
 /// A VM that takes part in a migration.
@@ -24,7 +27,59 @@ pub struct Vm {
     pub units: Vec<Unit>,
     /// Whether the VM runs, and not only waits. Ignored on the destination.
     pub running: bool,
+    /// Finds the changes of the guest memory. Only used on the source.
+    pub memory_tracking: Arc<dyn MemoryTracking>,
 }
+
+/// Finds the changes of the guest memory on request.
+pub trait MemoryTracking: Send + Sync {
+    /// Describes how the host finds the changes by the running VM. Returns `None`
+    /// if it cannot do this.
+    fn capabilities(&self) -> Option<DirtyTrackingCapabilities>;
+    /// Starts to track the changes. All RAM counts as changed. After a failure,
+    /// everything is as before.
+    ///
+    /// Without `vm_runs`, the only possible pass is the final one.
+    ///
+    /// This blocks, and can take long.
+    fn start(&self, vm_runs: bool) -> Result<Box<dyn MemoryChanges>, MigrationError>;
+    /// The VM will be removed, and waits for the drop of the changes. This lets
+    /// functions that take long fail, and does not block.
+    fn vm_ends(&self);
+}
+
+/// The changes of the guest memory. Dropping this ends the tracking, while the VM
+/// can run.
+///
+/// All functions block, and also the drop. Different threads can process different
+/// blocks.
+pub trait MemoryChanges: Send + Sync {
+    /// Finds out what the next pass has to do.
+    fn refresh(&self) -> Result<PassEstimate, TrackingError>;
+    /// Returns the changed pages of a block, which do not count as changed any
+    /// more. The caller must read their content only after this.
+    fn collect(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError>;
+    /// Prepares the final pass. The VM has stopped, and no other pass is active.
+    fn begin_final(&self) -> Result<(), TrackingError>;
+    /// Returns the pages of a block that nobody has collected yet. Only for the
+    /// final pass.
+    fn collect_final(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError>;
+    /// Returns some of the memory that has changed since the final pass. This only
+    /// contains the changes by this process.
+    fn late_changes(&self) -> Vec<MemoryRange>;
+}
+
+/// Pages that somebody has to send. Dropping this puts the rest back.
+pub trait CollectedPages {
+    /// Returns the next pages for one message, which stay a part of this object.
+    fn next_group(&self) -> Option<Vec<MemoryRange>>;
+    /// Removes pages, because their content will certainly arrive, or the attempt
+    /// will end.
+    fn accepted(&mut self, group: &[MemoryRange]);
+}
+
+/// The changes of the guest memory are not known.
+pub type TrackingError = Box<dyn std::error::Error + Send + Sync>;
 
 /// What a pass has to do.
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]

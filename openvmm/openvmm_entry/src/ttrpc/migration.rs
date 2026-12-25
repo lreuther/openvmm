@@ -13,11 +13,13 @@ use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
 use migration_transport_defs::tcp;
 use openvmm_defs::migration::BlackoutTime;
+use openvmm_defs::migration::DEFAULT_MEMORY_WALKERS;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::ReadinessPolicy;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::TransferResult;
 use openvmm_defs::migration::VmSettings;
@@ -107,7 +109,8 @@ fn code(reason: Reason) -> Code {
         | Reason::StateInvalid
         | Reason::PeerTimeout
         | Reason::GuestInitiated
-        | Reason::GuestMemoryAccess => Code::Aborted,
+        | Reason::GuestMemoryAccess
+        | Reason::NotConverged => Code::Aborted,
         Reason::ResourceUnavailable
         | Reason::RestoreFailed
         | Reason::DeviceSetupFailed
@@ -409,6 +412,11 @@ pub(super) fn parse_start(
         settings,
         verify_memory_checksums: source.verify_memory_checksums,
         verify_received_pages: destination.verify_received_pages.unwrap_or(true),
+        readiness: ReadinessPolicy {
+            max_passes: 0,
+            ..Default::default()
+        },
+        memory_walkers: DEFAULT_MEMORY_WALKERS,
     })
 }
 
@@ -1794,7 +1802,7 @@ mod tests {
             assert_eq!(request.role, role);
             rpc.complete(Ok(()));
             call.await.unwrap();
-            (request, peer)
+            (*request, peer)
         }
 
         fn finalize(&self, action: Action) -> mesh_rpc::client::Call<()> {

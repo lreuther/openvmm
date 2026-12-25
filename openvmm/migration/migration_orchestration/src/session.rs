@@ -218,6 +218,10 @@ impl Session {
         self.reporter.progress();
     }
 
+    pub fn reporter(&self) -> &Arc<Reporter> {
+        &self.reporter
+    }
+
     pub fn last_activity(&self) -> Instant {
         *self.reporter.last_activity.lock()
     }

@@ -1639,6 +1639,10 @@ enum MigrationErrorReason {
     MIGRATION_ERROR_REASON_DEVICE_SETUP_FAILED = 16;
     // An error in OpenVMM.
     MIGRATION_ERROR_REASON_INTERNAL = 17;
+    // The VM changes its memory faster than the source can send it, and the caller
+    // chose to end the attempt instead of a long blackout. The items name the limit
+    // that was reached, the memory that is left, and the estimated time for it.
+    MIGRATION_ERROR_REASON_NOT_CONVERGED = 18;
 
     // ----- A call was rejected, and had no effect -----
 
