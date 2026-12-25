@@ -9,11 +9,17 @@
 //! transfer.
 
 #![forbid(unsafe_code)]
+#![expect(dead_code, reason = "the driver that uses the new modules is missing")]
 
-#[expect(dead_code, reason = "the orchestration does not use the decisions yet")]
+mod clock;
 mod decision;
+#[expect(
+    unused_imports,
+    reason = "the driver that uses the messages is missing"
+)]
+mod protocol;
+mod session;
 mod stop_and_copy;
-#[cfg_attr(not(test), expect(dead_code, reason = "only the decisions use it yet"))]
 mod transfer;
 mod vm;
 

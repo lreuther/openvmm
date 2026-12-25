@@ -16,8 +16,11 @@ memory_range = { workspace = true, features = ["mesh"] }
 virt.workspace = true
 
 mesh.workspace = true
+open_enum.workspace = true
 
 futures.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

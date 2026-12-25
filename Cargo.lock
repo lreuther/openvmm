@@ -5109,9 +5109,12 @@ dependencies = [
  "migration_transport",
  "migration_transport_defs",
  "migration_transport_loopback",
+ "open_enum",
  "openvmm_defs",
  "pal_async",
+ "parking_lot",
  "test_with_tracing",
+ "thiserror 2.0.16",
  "tracing",
  "virt",
 ]
