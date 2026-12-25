@@ -1,0 +1,506 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The decisions of the source.
+
+use super::Outcome;
+use crate::transfer::units::UnitStep;
+
+/// A message of the destination. The driver keeps its content.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum FromDestination {
+    /// Both nodes know all required message types, or not.
+    Reply { complete: bool },
+    /// Both nodes have the same VM, or not.
+    Comparison { equal: bool },
+    /// The destination has restored the VM.
+    RestoreComplete,
+    /// The VM runs on the destination.
+    BlackoutEnded,
+}
+
+/// How long the blackout would take if the VM stopped now.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Estimate {
+    /// The target is reached.
+    Fits,
+    /// Above the target.
+    Above,
+    /// So long that the policy wants to end the attempt if a limit is reached.
+    TooLong,
+}
+
+/// A message to the destination. The driver adds its content.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum ToDestination {
+    Description,
+    Selection,
+    OwnershipTransferReady,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum SourceEvent {
+    /// A valid message. The state must expect it, see [`Source::expects`].
+    Peer(FromDestination),
+    ChannelsOpen,
+    /// A pass has ended while the VM runs, and the destination has written the
+    /// memory.
+    PassDone {
+        estimate: Estimate,
+        /// More passes would not help, or there were too many.
+        limit: bool,
+    },
+    /// The VM must not wait longer for the blackout.
+    LimitReached,
+    /// All units have done what is possible before the blackout.
+    // PHASE 3: units that need a preparation.
+    Prepared,
+    /// The task of a unit did a step.
+    Unit(UnitStep),
+    /// The guest did not change its power state before the VM stopped.
+    NoGuestEvent,
+    /// The guest changed its power state.
+    Halted,
+    /// The client wants to run the VM on this node, see
+    /// [`Source::accepts_resume`].
+    Resume,
+    Cancelled,
+    /// Any operation failed, the other node aborted, or the connection is lost.
+    Failed,
+    /// The VM ends, because a client wants this.
+    VmGone,
+    /// The attempt left nothing behind.
+    CleanedUp,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum SourceAction {
+    Send(ToDestination),
+    OpenChannels,
+    /// Track all changes of the memory. If `passes` is set, start the first pass as
+    /// soon as this has started.
+    StartTracking {
+        passes: bool,
+    },
+    /// Send the memory that has changed, while the VM runs. Between two passes,
+    /// the destination must write everything.
+    StartPass {
+        /// The VM can only stop when the units are prepared, so do not hurry.
+        paced: bool,
+    },
+    /// End the running pass, if there is one.
+    EndPass,
+    /// Prepare the units for the blackout.
+    Prepare,
+    /// The policy ends the attempt, because the blackout would take too long.
+    ReportNotConverged,
+    /// The units may stop.
+    AllowStop,
+    /// Ask the owner of the VM whether the guest changed its power state.
+    CheckGuest,
+    /// Nothing changes the guest memory any more. Send what has changed.
+    SendMemory,
+    /// The state of all units is saved, so they may release their resources.
+    AllowRelease,
+    ReportSetupDone,
+    ReportBlackoutStarted,
+    ReportOwnershipTransferReady,
+    /// The VM runs on the other node.
+    ReportPeerBlackoutEnded,
+    /// The units have the state from before the migration.
+    ReportBlackoutEnded,
+    /// End the transfer, and tell the other node why.
+    Abort,
+    /// Report the result of the transfer.
+    Finish(Outcome),
+    /// Return the units to the state from before the migration.
+    Undo,
+    /// Stop all units, because the VM ends.
+    StopUnits,
+    /// Return the control of the units to the owner.
+    ReturnUnits,
+    AnswerResume,
+    /// End everything that the attempt started. The VM can already run.
+    CleanUp,
+    /// The attempt is over.
+    End,
+}
+
+/// What the source waits for from the destination.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum SourceWait {
+    Negotiation,
+    Comparison,
+    Channels,
+    /// Starts when everything is sent.
+    Restore,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum State {
+    /// The offer is sent.
+    Protocol,
+    /// The description is sent.
+    Compare,
+    /// The channels open.
+    Open,
+    /// The VM runs, while the passes send its memory.
+    Brownout,
+    /// The units stop, save their state, and release their resources. The memory
+    /// follows after the last unit has stopped.
+    Blackout,
+    /// The destination may run the VM. This node never continues it without the
+    /// client. The transfer can still be in progress.
+    Ready,
+    /// The transfer has ended. Only the client decides.
+    Waiting,
+    /// The client continues the VM on this node.
+    Returning,
+    /// The attempt failed, or the VM ends. The units return.
+    Recovering,
+    /// The owner controls the units. The rest of the attempt ends.
+    Cleanup,
+    Ended,
+}
+
+/// What the units need before they can stop.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum Preparation {
+    /// This only starts when the blackout would be short enough, because it can
+    /// slow down the VM.
+    Necessary,
+    InProgress,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Source {
+    state: State,
+    /// The memory is sent while the VM runs.
+    passes: bool,
+    preparation: Preparation,
+    /// Another pass must not only try to reach the target.
+    limit: bool,
+    /// The number of all units, and of the ones that did each step.
+    units: usize,
+    stopped: usize,
+    saved: usize,
+    released: usize,
+    returned: usize,
+    no_guest_event: bool,
+    /// The units were allowed to stop.
+    blackout: bool,
+    result: Option<Outcome>,
+    vm_is_gone: bool,
+}
+
+impl Source {
+    /// Returns the core of an attempt whose offer is sent as soon as the nodes
+    /// are connected. Without `passes`, the VM stops before its memory is sent.
+    pub fn new(units: usize, passes: bool, preparation: Preparation) -> Self {
+        assert_ne!(units, 0, "each VM has units");
+        Self {
+            state: State::Protocol,
+            passes,
+            preparation,
+            limit: false,
+            units,
+            stopped: 0,
+            saved: 0,
+            released: 0,
+            returned: 0,
+            no_guest_event: false,
+            blackout: false,
+            result: None,
+            vm_is_gone: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn waits_for(&self) -> Option<SourceWait> {
+        match self.state {
+            State::Protocol => Some(SourceWait::Negotiation),
+            State::Compare => Some(SourceWait::Comparison),
+            State::Open => Some(SourceWait::Channels),
+            State::Ready => Some(SourceWait::Restore),
+            State::Brownout
+            | State::Blackout
+            | State::Waiting
+            | State::Returning
+            | State::Recovering
+            | State::Cleanup
+            | State::Ended => None,
+        }
+    }
+
+    /// Whether the client may continue the VM on this node.
+    pub fn accepts_resume(&self) -> bool {
+        self.state == State::Waiting
+    }
+
+    /// Whether the destination may send `message` now. Everything else is a
+    /// violation of the protocol, and must become [`SourceEvent::Failed`].
+    pub fn expects(&self, message: FromDestination) -> bool {
+        match message {
+            FromDestination::Reply { .. } => self.state == State::Protocol,
+            FromDestination::Comparison { .. } => self.state == State::Compare,
+            FromDestination::RestoreComplete => self.state == State::Ready,
+            // Only if a client runs the VM on both nodes, the message can arrive
+            // after the state `Waiting`.
+            FromDestination::BlackoutEnded => matches!(
+                self.state,
+                State::Waiting | State::Returning | State::Recovering | State::Cleanup
+            ),
+        }
+    }
+
+    pub fn handle(&mut self, event: SourceEvent) -> Vec<SourceAction> {
+        use SourceAction as Action;
+        use SourceEvent as Event;
+        self.vm_is_gone |= event == Event::VmGone;
+        let recover = || (State::Recovering, vec![Action::Abort, Action::Undo]);
+        let (state, actions) = match (self.state, event) {
+            (State::Protocol, Event::Peer(FromDestination::Reply { complete: true })) => (
+                State::Compare,
+                vec![Action::Send(ToDestination::Description)],
+            ),
+            (State::Protocol, Event::Peer(FromDestination::Reply { complete: false })) => recover(),
+            (State::Compare, Event::Peer(FromDestination::Comparison { equal: true })) => (
+                State::Open,
+                vec![Action::Send(ToDestination::Selection), Action::OpenChannels],
+            ),
+            (State::Compare, Event::Peer(FromDestination::Comparison { equal: false })) => {
+                recover()
+            }
+            (State::Open, Event::ChannelsOpen) => {
+                let passes = self.passes;
+                let mut actions = vec![Action::ReportSetupDone, Action::StartTracking { passes }];
+                let state = if passes {
+                    State::Brownout
+                } else if self.preparation == Preparation::Done {
+                    self.stop(&mut actions)
+                } else {
+                    self.prepare(&mut actions);
+                    State::Brownout
+                };
+                (state, actions)
+            }
+            (State::Brownout, Event::PassDone { estimate, limit }) => {
+                self.limit |= limit;
+                return self.pass_done(estimate);
+            }
+            (State::Brownout, Event::LimitReached) => {
+                self.limit = true;
+                (State::Brownout, vec![Action::EndPass])
+            }
+            (State::Brownout, Event::Prepared) => {
+                self.preparation = Preparation::Done;
+                let mut actions = Vec::new();
+                // The end of the running pass decides with the current size.
+                let state = match self.passes {
+                    true => State::Brownout,
+                    false => self.stop(&mut actions),
+                };
+                (state, actions)
+            }
+            (
+                State::Blackout,
+                Event::Unit(UnitStep::Stopped | UnitStep::Saved | UnitStep::Released)
+                | Event::NoGuestEvent,
+            ) => self.blackout_event(event),
+            (
+                State::Protocol
+                | State::Compare
+                | State::Open
+                | State::Brownout
+                | State::Blackout,
+                Event::Halted | Event::Cancelled | Event::Failed,
+            ) => recover(),
+
+            // The handover. From here on, the destination could run the VM.
+            (State::Ready, Event::Peer(FromDestination::RestoreComplete)) => {
+                (State::Waiting, vec![self.finish(Outcome::Succeeded)])
+            }
+            (State::Ready, Event::Cancelled | Event::Failed) => (
+                State::Waiting,
+                vec![Action::Abort, self.finish(Outcome::Failed)],
+            ),
+            (State::Waiting, Event::Peer(FromDestination::BlackoutEnded)) => {
+                (State::Waiting, vec![Action::ReportPeerBlackoutEnded])
+            }
+            (State::Waiting, Event::Resume) => (State::Returning, vec![Action::Undo]),
+
+            (State::Returning, Event::Unit(UnitStep::Returned)) => {
+                self.returned += 1;
+                if self.returned != self.units {
+                    return Vec::new();
+                }
+                let actions = vec![
+                    Action::ReturnUnits,
+                    Action::ReportBlackoutEnded,
+                    Action::AnswerResume,
+                    Action::CleanUp,
+                ];
+                (State::Cleanup, actions)
+            }
+            (State::Recovering, Event::Unit(UnitStep::Returned)) => {
+                self.returned += 1;
+                if self.returned != self.units {
+                    return Vec::new();
+                }
+                let mut actions = vec![Action::ReturnUnits];
+                if self.blackout && !self.vm_is_gone {
+                    actions.push(Action::ReportBlackoutEnded);
+                }
+                if self.result.is_none() {
+                    actions.push(self.finish(Outcome::Failed));
+                }
+                actions.push(Action::CleanUp);
+                (State::Cleanup, actions)
+            }
+            (State::Cleanup, Event::CleanedUp) => (State::Ended, vec![Action::End]),
+
+            // The VM can end in each state.
+            (
+                State::Protocol
+                | State::Compare
+                | State::Open
+                | State::Brownout
+                | State::Blackout,
+                Event::VmGone,
+            ) => (
+                State::Recovering,
+                vec![Action::Abort, Action::StopUnits],
+            ),
+            (State::Ready, Event::VmGone) => (
+                State::Recovering,
+                vec![
+                    Action::Abort,
+                    self.finish(Outcome::Failed),
+                    Action::StopUnits,
+                ],
+            ),
+            (State::Waiting, Event::VmGone) => (State::Recovering, vec![Action::StopUnits]),
+            (State::Returning | State::Recovering | State::Cleanup, Event::VmGone) => {
+                return Vec::new();
+            }
+
+            // Late events have no effect. The attempt has already changed its
+            // direction, or its result is final.
+            (
+                State::Recovering | State::Returning | State::Cleanup | State::Waiting,
+                Event::Failed | Event::Cancelled,
+            )
+            // The owner of the VM handles this as soon as it controls the units.
+            | (State::Recovering | State::Returning | State::Cleanup, Event::Halted)
+            | (
+                State::Recovering | State::Cleanup,
+                Event::ChannelsOpen
+                | Event::PassDone { .. }
+                | Event::Prepared
+                | Event::NoGuestEvent,
+            )
+            | (
+                State::Blackout
+                | State::Ready
+                | State::Waiting
+                | State::Returning
+                | State::Recovering
+                | State::Cleanup,
+                Event::LimitReached,
+            )
+            | (
+                State::Recovering,
+                Event::Unit(UnitStep::Stopped | UnitStep::Saved | UnitStep::Released),
+            )
+            | (
+                State::Returning | State::Recovering | State::Cleanup,
+                Event::Peer(FromDestination::BlackoutEnded),
+            ) => return Vec::new(),
+            (state, event) => panic!("unexpected {event:?} in {state:?}"),
+        };
+        self.state = state;
+        actions
+    }
+
+    /// Decides what follows a pass.
+    fn pass_done(&mut self, estimate: Estimate) -> Vec<SourceAction> {
+        let mut actions = Vec::new();
+        self.state = if estimate != Estimate::Fits && !self.limit {
+            actions.push(SourceAction::StartPass { paced: false });
+            State::Brownout
+        } else if estimate == Estimate::TooLong {
+            actions.extend([
+                SourceAction::ReportNotConverged,
+                SourceAction::Abort,
+                SourceAction::Undo,
+            ]);
+            State::Recovering
+        } else if self.preparation == Preparation::Done {
+            self.stop(&mut actions)
+        } else {
+            self.prepare(&mut actions);
+            actions.push(SourceAction::StartPass { paced: true });
+            State::Brownout
+        };
+        actions
+    }
+
+    fn prepare(&mut self, actions: &mut Vec<SourceAction>) {
+        if self.preparation == Preparation::Necessary {
+            self.preparation = Preparation::InProgress;
+            actions.push(SourceAction::Prepare);
+        }
+    }
+
+    /// Starts the blackout.
+    fn stop(&mut self, actions: &mut Vec<SourceAction>) -> State {
+        self.blackout = true;
+        actions.extend([SourceAction::ReportBlackoutStarted, SourceAction::AllowStop]);
+        State::Blackout
+    }
+
+    fn finish(&mut self, outcome: Outcome) -> SourceAction {
+        assert_eq!(self.result, None, "the result is final");
+        self.result = Some(outcome);
+        SourceAction::Finish(outcome)
+    }
+
+    /// Whether the state of all units is saved, and the guest did not halt.
+    fn state_saved(&self) -> bool {
+        self.saved == self.units && self.no_guest_event
+    }
+
+    fn blackout_event(&mut self, event: SourceEvent) -> (State, Vec<SourceAction>) {
+        let mut actions = Vec::new();
+        let was_saved = self.state_saved();
+        match event {
+            SourceEvent::Unit(UnitStep::Stopped) => {
+                self.stopped += 1;
+                if self.stopped == self.units {
+                    actions.push(SourceAction::CheckGuest);
+                }
+            }
+            SourceEvent::Unit(UnitStep::Saved) => self.saved += 1,
+            SourceEvent::Unit(UnitStep::Released) => self.released += 1,
+            SourceEvent::NoGuestEvent => {
+                self.no_guest_event = true;
+                actions.push(SourceAction::SendMemory);
+            }
+            event => unreachable!("{event:?}"),
+        }
+        if self.state_saved() && !was_saved {
+            actions.push(SourceAction::AllowRelease);
+        }
+        if self.released == self.units {
+            actions.push(SourceAction::ReportOwnershipTransferReady);
+            actions.push(SourceAction::Send(ToDestination::OwnershipTransferReady));
+            return (State::Ready, actions);
+        }
+        (State::Blackout, actions)
+    }
+}
