@@ -9,6 +9,7 @@ pub(crate) mod dynamic_ram;
 pub use device_memory::DeviceMemoryMapper;
 
 use crate::RemoteProcess;
+use crate::change_tracker::ChangeTracking;
 use crate::mapping_manager::FileMappingMode;
 use crate::mapping_manager::Mappable;
 use crate::mapping_manager::MappingBacking;
@@ -23,6 +24,7 @@ use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
 use crate::region_manager::RegionManager;
 use guestmem::GuestMemory;
+use guestmem::GuestMemoryAccess;
 use guestmem::write_log::UntrackedAccess;
 use hvdef::Vtl;
 use inspect::Inspect;
@@ -34,6 +36,7 @@ use std::io;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use thiserror::Error;
+use virt::dirty_tracking::DirtyTracking;
 
 /// The OpenVMM memory manager.
 #[derive(Debug, Inspect)]
@@ -1015,6 +1018,18 @@ impl GuestMemoryManager {
         self.mapping_manager.untracked_access()
     }
 
+    /// Returns an object that can find all changes of `ram`, whose ranges are
+    /// sorted. `hypervisor` finds the ones by the VM, if the host supports this.
+    pub fn change_tracking(
+        &self,
+        ram: Vec<MemoryRange>,
+        hypervisor: Option<Arc<dyn DirtyTracking>>,
+    ) -> ChangeTracking {
+        let write_log = self.va_mapper.write_log();
+        let write_log = write_log.expect("this mapping has a write log");
+        ChangeTracking::new(ram, write_log, hypervisor)
+    }
+
     /// Describes the RAM of the VM.
     pub fn ram_properties(&self) -> RamProperties {
         let any = |property: fn(&RamBacking) -> bool| self.guest_ram.iter().any(property);
@@ -1226,7 +1241,6 @@ impl RamVisibilityControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guestmem::GuestMemoryAccess;
     use pal_async::async_test;
     use std::error::Error as _;
     use std::io::Read;

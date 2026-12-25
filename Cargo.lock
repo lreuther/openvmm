@@ -4829,6 +4829,7 @@ dependencies = [
  "thiserror 2.0.16",
  "tracing",
  "virt",
+ "virt_support_dirty_tracking",
  "vmcore",
  "windows-sys 0.61.0",
 ]
