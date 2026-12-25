@@ -8,17 +8,20 @@ rust-version.workspace = true
 
 [features]
 bitmap = []
+# Lets a backing record which pages this process writes.
+write_log = []
 
 [dependencies]
 guestmem_core.workspace = true
 inspect.workspace = true
+memory_range.workspace = true
 pal_event.workspace = true
 sparse_mmap.workspace = true
 minircu.workspace = true
 trycopy.workspace = true
 
 thiserror.workspace = true
-zerocopy.workspace = true
+zerocopy = { workspace = true, features = ["alloc"] }
 
 [[bench]]
 name = "perf"
@@ -28,6 +31,9 @@ harness = false
 criterion.workspace = true
 parking_lot.workspace = true
 test_with_tracing.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+loom.workspace = true
 
 [lints]
 workspace = true

@@ -32,6 +32,7 @@ use crate::GuestMemoryErrorKind;
 use crate::GuestMemoryOperation;
 use crate::OutOfRange;
 use crate::SendPtrU8;
+use crate::write_log::WriteLog;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -270,13 +271,15 @@ impl CachedRange {
         } else {
             0
         };
+        let region = self.backing.as_ref().map(|backing| backing.region);
         CachedAccess {
+            write_log: region.and_then(|index| self.memory.inner.regions[index].write_log()),
             memory: &self.memory,
             gpa: self.gpa,
             len: self.len,
             read_mapping: self.mapping.filter(|_| state & READ != 0).map(|ptr| ptr.0),
             write_mapping: self.mapping.filter(|_| state & WRITE != 0).map(|ptr| ptr.0),
-            _scope: PhantomData,
+            scope,
         }
     }
 
@@ -352,7 +355,8 @@ pub struct CachedAccess<'a> {
     len: usize,
     read_mapping: Option<NonNull<u8>>,
     write_mapping: Option<NonNull<u8>>,
-    _scope: PhantomData<&'a AccessScope>,
+    write_log: Option<&'a Arc<WriteLog>>,
+    scope: &'a AccessScope,
 }
 
 impl CachedAccess<'_> {
@@ -408,10 +412,13 @@ impl CachedAccess<'_> {
         let (gpa, offset) = self.range(offset, size_of::<T>(), GuestMemoryOperation::Write)?;
         if let Some(mapping) = self.write_mapping {
             // SAFETY: the range is checked and the scoped pointer was admitted.
-            unsafe { trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value) }
-                .map_err(|fault| {
-                    self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault)
-                })
+            let result = unsafe {
+                trycopy::try_write_volatile(mapping.as_ptr().add(offset).cast::<T>(), value)
+            };
+            self.wrote(mapping, offset, size_of::<T>());
+            result.map_err(|fault| {
+                self.fault(gpa, size_of::<T>(), GuestMemoryOperation::Write, fault)
+            })
         } else {
             self.memory.write_plain(gpa, value)
         }
@@ -444,10 +451,21 @@ impl CachedAccess<'_> {
             // this view, whose admitted write mapping stays accessible (and
             // never referenced by Rust references) until the borrowed RCU
             // scope ends. `src` is a borrowed buffer of `len` bytes.
-            unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) }
-                .map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault))
+            let result =
+                unsafe { trycopy::try_copy(src.as_ptr(), mapping.as_ptr().add(offset), len) };
+            self.wrote(mapping, offset, len);
+            result.map_err(|fault| self.fault(gpa, len, GuestMemoryOperation::Write, fault))
         } else {
             self.memory.write_at(gpa, src)
+        }
+    }
+
+    /// Records a direct write, also if it failed.
+    #[inline]
+    fn wrote(&self, mapping: NonNull<u8>, offset: usize, len: usize) {
+        if let Some(log) = self.write_log {
+            let address = mapping.as_ptr().wrapping_add(offset);
+            log.mark(self.scope, address, len);
         }
     }
 

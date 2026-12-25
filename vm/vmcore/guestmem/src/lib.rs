@@ -8,7 +8,9 @@
 #![expect(missing_docs)]
 
 pub mod cached;
+pub mod page_bitmap;
 pub mod ranges;
+pub mod write_log;
 
 use guestmem_core::ranges::PagedRange;
 use inspect::Inspect;
@@ -25,6 +27,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
+use write_log::WriteLog;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
 use zerocopy::IntoBytes;
@@ -220,6 +223,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for NonLockable<T> {
         self.0.max_address()
     }
 
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        self.0.write_log()
+    }
+
     #[cfg(feature = "bitmap")]
     fn access_bitmap(&self) -> Option<BitmapInfo> {
         self.0.access_bitmap()
@@ -412,6 +419,18 @@ pub unsafe trait GuestMemoryAccess: 'static + Send + Sync {
     /// The maximum address that can be passed to the `*_fallback` methods, as
     /// well as the maximum offset into the VA range described by `mapping`.
     fn max_address(&self) -> u64;
+
+    /// Returns the log that records the writes of this process, if the backing
+    /// has one. It must cover all addresses in [`mapping`](Self::mapping), and
+    /// all pointers of [`refresh_cache`](Self::refresh_cache).
+    ///
+    /// The log uses host addresses. An adapter that returns the mapping of
+    /// another backing must therefore also return its log, or writes are missed.
+    /// An adapter without a mapping forwards its accesses, so the inner object
+    /// records them.
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        None
+    }
 
     /// Establishes the backing's cache capability at GuestMemory construction.
     ///
@@ -864,6 +883,10 @@ unsafe impl<T: GuestMemoryAccess> GuestMemoryAccess for Arc<T> {
         self.as_ref().max_address()
     }
 
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        self.as_ref().write_log()
+    }
+
     fn cache_backing(&self) -> Option<cached::CacheBacking> {
         self.as_ref().cache_backing()
     }
@@ -1049,6 +1072,11 @@ unsafe impl GuestMemoryAccess for GuestMemoryAccessRange {
 
     fn max_address(&self) -> u64 {
         self.len
+    }
+
+    fn write_log(&self) -> Option<Arc<WriteLog>> {
+        // The log uses host addresses, so it also fits to a part of the memory.
+        self.base.regions[self.region].write_log().cloned()
     }
 
     #[cfg(feature = "bitmap")]
@@ -1396,6 +1424,27 @@ struct MemoryRegion {
     bitmap_page_offset: u16,
     len: u64,
     base_iova: Option<u64>,
+    #[cfg(feature = "write_log")]
+    write_log: Option<Arc<WriteLog>>,
+}
+
+/// Why this process accesses the mapping.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Purpose {
+    Read,
+    /// The content can change, also if the access fails.
+    Write,
+    /// Makes the page writable, but does not change it.
+    PrepareWrite,
+}
+
+impl Purpose {
+    fn access_type(self) -> AccessType {
+        match self {
+            Self::Read => AccessType::Read,
+            Self::Write | Self::PrepareWrite => AccessType::Write,
+        }
+    }
 }
 
 /// The type of access that guest memory will be used for.
@@ -1451,7 +1500,32 @@ impl MemoryRegion {
             bitmap_page_offset: 0,
             len: imp.max_address(),
             base_iova: imp.base_iova(),
+            #[cfg(feature = "write_log")]
+            write_log: imp.write_log(),
         }
+    }
+
+    /// Records a write that did not use the mapping. A fallback can block, so it
+    /// is not in the critical section. It has ended before the section starts.
+    ///
+    /// This must stay out of line. Otherwise, all accesses become slower.
+    #[cold]
+    #[inline(never)]
+    fn wrote_with_fallback(&self, log: &WriteLog, offset: u64, len: usize) {
+        if let Some(SendPtrU8(mapping)) = self.mapping {
+            let address = mapping.as_ptr().wrapping_add(offset as usize);
+            cached::with_access(|scope| log.mark(scope, address, len));
+        }
+    }
+
+    /// Always `None` without the feature `write_log`, so that the compiler can
+    /// remove the code for it.
+    #[inline]
+    fn write_log(&self) -> Option<&Arc<WriteLog>> {
+        #[cfg(feature = "write_log")]
+        return self.write_log.as_ref();
+        #[cfg(not(feature = "write_log"))]
+        None
     }
 
     /// # Safety
@@ -1874,21 +1948,21 @@ impl GuestMemory {
         self.inner.supports_user_lock
     }
 
-    /// Gets a pointer to the VA range for `gpa..gpa+len`.
+    /// Gets a pointer to the VA range for `gpa..gpa+len`, which is at `offset` in
+    /// `region`.
     ///
-    /// Returns `Ok(None)` if there is no mapping. Returns `Err(_)` if the
-    /// memory is out of range.
+    /// Returns `Ok(None)` if there is no mapping.
     fn mapping_range(
         &self,
         access_type: AccessType,
+        (region, offset): (&MemoryRegion, u64),
         gpa: u64,
         len: usize,
     ) -> Result<Option<*mut u8>, GuestMemoryBackingError> {
-        let (region, offset, _) = self.inner.region(gpa, len as u64)?;
         if let Some(SendPtrU8(ptr)) = region.mapping {
             loop {
-                // SAFETY: `region()` checked that `offset + len` is inside the
-                // region, and `self` keeps the backing (and its bitmaps) alive.
+                // SAFETY: the caller got `offset` from `region()`, which checked that
+                // `offset + len` is inside the region, and `self` keeps the backing (and its bitmaps) alive.
                 let fault_offset = unsafe {
                     match region.check_access(access_type, offset, len as u64) {
                         Ok(()) => return Ok(Some(ptr.as_ptr().add(offset as usize))),
@@ -1924,23 +1998,48 @@ impl GuestMemory {
     /// If there is no mapping for the memory, or if the fault handler requests
     /// it, call `fallback` instead. `fallback` will not be called unless `gpa`
     /// and `len` are in range.
+    ///
+    /// Records a write in the log of the backing, also if it fails.
     fn run_on_mapping<T, P>(
         &self,
-        access_type: AccessType,
+        purpose: Purpose,
         gpa: u64,
         len: usize,
         mut param: P,
         mut f: impl FnMut(&mut P, *mut u8) -> Result<T, trycopy::MemoryError>,
         fallback: impl FnOnce(&mut P) -> Result<T, GuestMemoryBackingError>,
     ) -> Result<T, GuestMemoryBackingError> {
+        let access_type = purpose.access_type();
         let op = || {
-            let Some(mapping) = self.mapping_range(access_type, gpa, len)? else {
+            let (region, offset, _) = self.inner.region(gpa, len as u64)?;
+            let log = region.write_log().filter(|_| purpose == Purpose::Write);
+            let fallback = |param: &mut P| {
+                let result = fallback(param);
+                if let Some(log) = log {
+                    region.wrote_with_fallback(log, offset, len);
+                }
+                result
+            };
+            let Some(mapping) = self.mapping_range(access_type, (region, offset), gpa, len)? else {
                 return fallback(&mut param);
             };
 
             // Try until the fault fails to resolve.
             loop {
-                match f(&mut param, mapping) {
+                // The critical section does not contain the handling of a fault,
+                // because this can wait for another task.
+                let result = if cfg!(feature = "write_log") && purpose == Purpose::Write {
+                    cached::with_access(|scope| {
+                        let result = f(&mut param, mapping);
+                        if let Some(log) = log {
+                            log.mark(scope, mapping, len);
+                        }
+                        result
+                    })
+                } else {
+                    f(&mut param, mapping)
+                };
+                match result {
                     Ok(t) => return Ok(t),
                     Err(fault) => match fault.kind() {
                         trycopy::MemoryErrorKind::UnalignedAtomicAccess
@@ -1991,7 +2090,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::Write,
             gpa,
             len,
             (),
@@ -2047,7 +2146,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::Write,
             gpa,
             len,
             (),
@@ -2073,7 +2172,7 @@ impl GuestMemory {
             return Ok(());
         }
         self.run_on_mapping(
-            AccessType::Read,
+            Purpose::Read,
             gpa,
             len,
             (),
@@ -2135,7 +2234,7 @@ impl GuestMemory {
         let len = size_of::<T>();
         self.with_op(Some((gpa, len as u64)), GuestMemoryOperation::Write, || {
             self.run_on_mapping(
-                AccessType::Write,
+                Purpose::Write,
                 gpa,
                 len,
                 (),
@@ -2181,7 +2280,7 @@ impl GuestMemory {
             || {
                 // Assume that if write is allowed, then read is allowed.
                 self.run_on_mapping(
-                    AccessType::Write,
+                    Purpose::Write,
                     gpa,
                     len,
                     (),
@@ -2234,7 +2333,7 @@ impl GuestMemory {
     ) -> Result<T, GuestMemoryBackingError> {
         let len = size_of::<T>();
         self.run_on_mapping(
-            AccessType::Read,
+            Purpose::Read,
             gpa,
             len,
             (),
@@ -2315,7 +2414,7 @@ impl GuestMemory {
     /// with a clear error rather than silently taking an unsupported path.
     fn probe_mapped_page_writable(&self, gpa: u64) -> Result<(), GuestMemoryBackingError> {
         self.run_on_mapping(
-            AccessType::Write,
+            Purpose::PrepareWrite,
             gpa,
             1,
             (),
@@ -2433,7 +2532,11 @@ impl GuestMemory {
         gpa: u64,
         len: usize,
     ) -> &[AtomicU8] {
-        let addr = self.mapping_range(access, gpa, len).unwrap().unwrap();
+        let (region, offset, _) = self.inner.region(gpa, len as u64).unwrap();
+        let addr = self
+            .mapping_range(access, (region, offset), gpa, len)
+            .unwrap()
+            .unwrap();
         // SAFETY: `mapping_range` checked that `addr..addr+len` is within the
         // backing's reserved VA range, which lives as long as `self`, and is
         // never referenced by non-atomic Rust references. The caller has

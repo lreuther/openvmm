@@ -3408,6 +3408,8 @@ dependencies = [
  "criterion",
  "guestmem_core",
  "inspect",
+ "loom",
+ "memory_range",
  "minircu",
  "pal_event",
  "parking_lot",
