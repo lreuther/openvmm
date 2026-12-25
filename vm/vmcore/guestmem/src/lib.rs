@@ -1507,15 +1507,19 @@ impl MemoryRegion {
         }
     }
 
-    /// Records a write that did not use the mapping. A fallback can block, so it
-    /// is not in the critical section. It has ended before the section starts.
-    ///
-    /// This must stay out of line. Otherwise, all accesses become slower.
+    /// Records a write to the mapping that has ended, also if it failed.
+    #[inline]
+    fn wrote(&self, address: *const u8, len: usize) {
+        if cfg!(feature = "write_log") && write_log::is_any_on() {
+            self.mark(address, len);
+        }
+    }
+
+    /// This must stay out of line. Otherwise, all writes become slower.
     #[cold]
     #[inline(never)]
-    fn wrote_with_fallback(&self, log: &WriteLog, offset: u64, len: usize) {
-        if let Some(SendPtrU8(mapping)) = self.mapping {
-            let address = mapping.as_ptr().wrapping_add(offset as usize);
+    fn mark(&self, address: *const u8, len: usize) {
+        if let Some(log) = self.write_log() {
             cached::with_access(|scope| log.mark(scope, address, len));
         }
     }
@@ -2033,11 +2037,10 @@ impl GuestMemory {
         let access_type = purpose.access_type();
         let op = || {
             let (region, offset, _) = self.inner.region(gpa, len as u64)?;
-            let log = region.write_log().filter(|_| purpose == Purpose::Write);
             let fallback = |param: &mut P| {
                 let result = fallback(param);
-                if let Some(log) = log {
-                    region.wrote_with_fallback(log, offset, len);
+                if let (Purpose::Write, Some(SendPtrU8(mapping))) = (purpose, region.mapping) {
+                    region.wrote(mapping.as_ptr().wrapping_add(offset as usize), len);
                 }
                 result
             };
@@ -2047,19 +2050,10 @@ impl GuestMemory {
 
             // Try until the fault fails to resolve.
             loop {
-                // The critical section does not contain the handling of a fault,
-                // because this can wait for another task.
-                let result = if cfg!(feature = "write_log") && purpose == Purpose::Write {
-                    cached::with_access(|scope| {
-                        let result = f(&mut param, mapping);
-                        if let Some(log) = log {
-                            log.mark(scope, mapping, len);
-                        }
-                        result
-                    })
-                } else {
-                    f(&mut param, mapping)
-                };
+                let result = f(&mut param, mapping);
+                if purpose == Purpose::Write {
+                    region.wrote(mapping, len);
+                }
                 match result {
                     Ok(t) => return Ok(t),
                     Err(fault) => match fault.kind() {

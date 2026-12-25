@@ -15,7 +15,7 @@ pub const RANGE_PAGES: usize = 512;
 const BLOCK_SIZE: u64 = BLOCK_PAGES as u64 * PAGE_SIZE64;
 const WORDS: usize = BLOCK_PAGES / 64;
 /// The words that describe 2 MiB.
-pub(crate) const RANGE_WORDS: usize = RANGE_PAGES / 64;
+pub const RANGE_WORDS: usize = RANGE_PAGES / 64;
 
 /// An aligned 1 GiB of the guest physical address space. This is the unit for
 /// the search for changed pages.
