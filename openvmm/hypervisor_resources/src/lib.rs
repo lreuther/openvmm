@@ -117,6 +117,14 @@ pub trait HypervisorProbe: Send + Sync + 'static {
     /// passed as `(key, "true")`. Backends should return an error for
     /// unrecognized keys.
     fn new_resource(&self, params: &[(&str, &str)]) -> anyhow::Result<Resource<HypervisorKind>>;
+
+    /// Returns whether this backend finds the memory that a running VM changes. A
+    /// live migration needs this to send the memory while the VM runs.
+    ///
+    /// Only meaningful if the backend is available.
+    fn finds_changed_memory(&self) -> bool {
+        false
+    }
 }
 
 /// Private module for linkme infrastructure.

@@ -94,7 +94,7 @@ pub enum VmControllerRpc {
     /// Service (update) the VTL2 firmware.
     ServiceVtl2(Rpc<ServiceVtl2Params, Result<u64, mesh::error::RemoteError>>),
     /// Starts a migration attempt. Completes when the worker accepted it.
-    StartMigration(Rpc<StartMigration, Result<(), MigrationError>>),
+    StartMigration(Rpc<Box<StartMigration>, Result<(), MigrationError>>),
     /// Cancels the transfer. The updates report the result.
     CancelMigration,
     /// Runs the VM on this node as soon as the transfer allows it. The updates
@@ -624,7 +624,7 @@ impl VmController {
         match rpc {
             VmControllerRpc::StartMigration(req) => {
                 let (request, req) = req.split();
-                let result = self.start_migration(request).await;
+                let result = self.start_migration(*request).await;
                 req.complete(result);
             }
             VmControllerRpc::CancelMigration => {

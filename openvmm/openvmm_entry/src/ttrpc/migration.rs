@@ -13,11 +13,14 @@ use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
 use migration_transport_defs::tcp;
 use openvmm_defs::migration::BlackoutTime;
+use openvmm_defs::migration::DEFAULT_MEMORY_WALKERS;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::NotReadyAction;
+use openvmm_defs::migration::ReadinessPolicy;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::TransferResult;
 use openvmm_defs::migration::VmSettings;
@@ -35,6 +38,7 @@ use vmservice::MigrationResult as Outcome;
 const MAX_ID_LEN: usize = 128;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_WAITERS: usize = 16;
+const MAX_MEMORY_WALKERS: u32 = 64;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// An error of a call. The details of the RPC status contain it completely.
@@ -107,7 +111,8 @@ fn code(reason: Reason) -> Code {
         | Reason::StateInvalid
         | Reason::PeerTimeout
         | Reason::GuestInitiated
-        | Reason::GuestMemoryAccess => Code::Aborted,
+        | Reason::GuestMemoryAccess
+        | Reason::NotConverged => Code::Aborted,
         Reason::ResourceUnavailable
         | Reason::RestoreFailed
         | Reason::DeviceSetupFailed
@@ -177,7 +182,7 @@ pub(super) fn worker_gone(role: Role, error: &mesh::rpc::RpcError) -> MigrationE
 
 /// Fails if this build does not support migration.
 fn check_supported() -> Result<(), MigrationError> {
-    if capabilities().is_some() {
+    if IS_SUPPORTED {
         return Ok(());
     }
     let platform = format!("{} on {}", std::env::consts::ARCH, std::env::consts::OS);
@@ -186,15 +191,18 @@ fn check_supported() -> Result<(), MigrationError> {
     Err(rejected(Reason::NotSupported, "migration is not supported").with(item))
 }
 
-/// Returns what this build supports.
+/// Whether this build supports migration. Saving and restoring a VM is not tested
+/// on other platforms.
+const IS_SUPPORTED: bool = cfg!(all(
+    guest_arch = "x86_64",
+    any(windows, target_os = "linux")
+));
+
+/// Returns what this build supports on this host.
 pub(super) fn capabilities() -> Option<vmservice::MigrationCapabilities> {
-    // Saving and restoring a VM is not tested on other platforms.
-    let supported = cfg!(all(
-        guest_arch = "x86_64",
-        any(windows, target_os = "linux")
-    ));
-    supported.then(|| vmservice::MigrationCapabilities {
+    IS_SUPPORTED.then(|| vmservice::MigrationCapabilities {
         transports: vec![tcp::PROVIDER_ID.into()],
+        memory_passes: openvmm_helpers::hypervisor::finds_changed_memory(),
     })
 }
 
@@ -396,6 +404,13 @@ pub(super) fn parse_start(
             actual,
         ));
     }
+    let policy = source.readiness.clone().unwrap_or_default();
+    let readiness = readiness(&policy, &mut error)?;
+    let memory_walkers = source.memory_walkers.unwrap_or(DEFAULT_MEMORY_WALKERS);
+    if !(1..=MAX_MEMORY_WALKERS).contains(&memory_walkers) {
+        let field = "source.memory_walkers";
+        error.items.push(invalid(field, "1 to 64", memory_walkers));
+    }
     if !error.items.is_empty() {
         return Err(error.into());
     }
@@ -409,6 +424,54 @@ pub(super) fn parse_start(
         settings,
         verify_memory_checksums: source.verify_memory_checksums,
         verify_received_pages: destination.verify_received_pages.unwrap_or(true),
+        readiness,
+        memory_walkers,
+    })
+}
+
+/// Returns the policy of a request. Adds the invalid values to `error`.
+fn readiness(
+    policy: &vmservice::MigrationReadinessPolicy,
+    error: &mut MigrationError,
+) -> Result<ReadinessPolicy, CallError> {
+    use vmservice::MigrationNotReadyAction as Action;
+    let default = ReadinessPolicy::default();
+    let mut duration = |field: &str, value: Option<u32>| {
+        if value == Some(0) {
+            let field = format!("source.readiness.{field}");
+            error.items.push(invalid(&field, "1 or more", 0));
+        }
+        value.map(|ms| Duration::from_millis(ms.into()))
+    };
+    let target_transfer = duration("target_transfer_ms", policy.target_transfer_ms)
+        .unwrap_or(default.target_transfer);
+    let max_brownout = duration("max_brownout_ms", policy.max_brownout_ms);
+    let max_transfer = policy
+        .max_transfer_ms
+        .map(|ms| Duration::from_millis(ms.into()));
+    if let Some(max_transfer) = max_transfer.filter(|&max| max < target_transfer) {
+        let expected = format!("at least the target, {}", target_transfer.as_millis());
+        let field = "source.readiness.max_transfer_ms";
+        let actual = max_transfer.as_millis();
+        error.items.push(invalid(field, &expected, actual));
+    }
+    let field = "source.readiness.not_ready_action";
+    let not_ready_action = match Action::from_i32(policy.not_ready_action) {
+        Some(Action::Unspecified) => default.not_ready_action,
+        Some(Action::StartBlackout) => NotReadyAction::StartBlackout,
+        Some(Action::Abort) => NotReadyAction::Abort,
+        None => {
+            let message = "the action is not supported";
+            let item = Item::new(field, "not known to this version");
+            return Err(rejected(Reason::NotSupported, message).with(item).into());
+        }
+    };
+    Ok(ReadinessPolicy {
+        target_transfer,
+        max_passes: policy.max_passes.unwrap_or(default.max_passes),
+        max_brownout,
+        not_ready_action,
+        max_transfer,
     })
 }
 
@@ -1794,7 +1857,7 @@ mod tests {
             assert_eq!(request.role, role);
             rpc.complete(Ok(()));
             call.await.unwrap();
-            (request, peer)
+            (*request, peer)
         }
 
         fn finalize(&self, action: Action) -> mesh_rpc::client::Call<()> {
@@ -2133,6 +2196,7 @@ mod tests {
         let source = |verify_memory_checksums| {
             Options::Source(MigrationSourceOptions {
                 verify_memory_checksums,
+                ..Default::default()
             })
         };
         let destination = |verify_received_pages| {
@@ -2160,6 +2224,57 @@ mod tests {
         }
     }
 
+    /// The policy of the source has a default for each field.
+    #[async_test]
+    async fn source_uses_the_policy_of_the_client(driver: DefaultDriver) {
+        use vmservice::MigrationNotReadyAction as Action;
+        use vmservice::MigrationReadinessPolicy;
+        use vmservice::start_migration_request::Role as Options;
+        let ms = Duration::from_millis;
+        let default = ReadinessPolicy {
+            target_transfer: ms(200),
+            max_passes: 10,
+            max_brownout: None,
+            not_ready_action: NotReadyAction::StartBlackout,
+            max_transfer: None,
+        };
+        let all = MigrationReadinessPolicy {
+            target_transfer_ms: Some(100),
+            max_passes: Some(0),
+            max_brownout_ms: Some(1),
+            not_ready_action: Action::Abort as i32,
+            max_transfer_ms: Some(100),
+        };
+        let expected = ReadinessPolicy {
+            target_transfer: ms(100),
+            max_passes: 0,
+            max_brownout: Some(ms(1)),
+            not_ready_action: NotReadyAction::Abort,
+            max_transfer: Some(ms(100)),
+        };
+        let explicit = MigrationReadinessPolicy {
+            not_ready_action: Action::StartBlackout as i32,
+            ..Default::default()
+        };
+        for (readiness, memory_walkers, policy, walkers) in [
+            (None, None, default, 4),
+            (Some(Default::default()), Some(1), default, 1),
+            (Some(explicit), Some(64), default, 64),
+            (Some(all), None, expected, 4),
+        ] {
+            let mut server = Server::new(&driver, false);
+            let mut request = server.request(Role::Source);
+            request.role = Some(Options::Source(vmservice::MigrationSourceOptions {
+                readiness,
+                memory_walkers,
+                ..Default::default()
+            }));
+            let (request, _peer) = server.start_accepted(request, Role::Source).await;
+            assert_eq!(request.readiness, policy);
+            assert_eq!(request.memory_walkers, walkers);
+        }
+    }
+
     #[async_test]
     async fn invalid_requests_change_nothing(driver: DefaultDriver) {
         use vmservice::MigrationErrorReason as Api;
@@ -2181,8 +2296,44 @@ mod tests {
             .registry
             .register("listener".into(), listener.into())
             .unwrap();
+        fn source(
+            request: &mut vmservice::StartMigrationRequest,
+        ) -> &mut vmservice::MigrationSourceOptions {
+            match request.role.as_mut() {
+                Some(vmservice::start_migration_request::Role::Source(source)) => source,
+                _ => unreachable!(),
+            }
+        }
         let cases: &[(Change, Api, &[&str])] = &[
             (|r| r.role = None, Api::MissingField, &["role"]),
+            (
+                |r| {
+                    source(r).memory_walkers = Some(0);
+                    source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
+                        target_transfer_ms: Some(0),
+                        max_brownout_ms: Some(0),
+                        ..Default::default()
+                    });
+                },
+                Api::InvalidValue,
+                &[
+                    "source.readiness.target_transfer_ms",
+                    "source.readiness.max_brownout_ms",
+                    "source.memory_walkers",
+                ],
+            ),
+            (
+                |r| {
+                    source(r).memory_walkers = Some(65);
+                    source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
+                        // The default target is larger.
+                        max_transfer_ms: Some(199),
+                        ..Default::default()
+                    });
+                },
+                Api::InvalidValue,
+                &["source.readiness.max_transfer_ms", "source.memory_walkers"],
+            ),
             (
                 |r| r.transport = None,
                 Api::MissingField,
@@ -2226,6 +2377,17 @@ mod tests {
             let result = server.start(request).await;
             check_failed(result, Code::InvalidArgument, *reason, items);
         }
+        let mut newer = server.request(Role::Source);
+        source(&mut newer).readiness = Some(vmservice::MigrationReadinessPolicy {
+            not_ready_action: 3,
+            ..Default::default()
+        });
+        check_failed(
+            server.start(newer).await,
+            Code::Unimplemented,
+            Api::NotSupported,
+            &["source.readiness.not_ready_action"],
+        );
         check_failed(
             server.start(server.request(Role::Destination)).await,
             Code::FailedPrecondition,

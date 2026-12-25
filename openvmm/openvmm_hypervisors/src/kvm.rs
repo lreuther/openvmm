@@ -35,6 +35,10 @@ impl hypervisor_resources::HypervisorProbe for KvmProbe {
         let kvm = open_kvm().context("KVM is not available")?;
         Ok(KvmHandle { kvm: kvm.into() }.into_resource())
     }
+
+    fn finds_changed_memory(&self) -> bool {
+        virt_kvm::is_dirty_tracking_available()
+    }
 }
 
 fn open_kvm() -> std::io::Result<fs_err::File> {

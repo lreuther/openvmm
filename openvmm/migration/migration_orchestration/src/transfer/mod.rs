@@ -8,6 +8,7 @@
 
 mod checksums;
 pub mod memory;
+pub mod passes;
 mod received_pages;
-pub mod sender;
 pub mod units;
+mod walkers;

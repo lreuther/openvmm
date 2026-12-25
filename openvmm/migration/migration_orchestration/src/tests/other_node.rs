@@ -23,10 +23,11 @@ async fn return_to_source(source: &mut Node) {
     source.resume().await.unwrap();
     assert_eq!(source.returned().await, Some(true));
     assert_eq!(source.events().await.last(), Some(&AttemptEnded));
+    assert!(source.memory.state().changed.is_none());
 }
 
 /// The destination says that it has restored the VM, but the source still sends the
-/// memory.
+/// memory. The threads still use it when the client continues the VM.
 #[async_test]
 async fn vm_cannot_be_restored_without_its_memory() {
     // More than the source sends without an acknowledgement.

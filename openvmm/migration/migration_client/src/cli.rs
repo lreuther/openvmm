@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use vmservice::MigrationFinalizeAction;
+use vmservice::MigrationNotReadyAction;
 
 /// Migrates a VM between two OpenVMM processes
 ///
@@ -92,6 +93,8 @@ enum Command {
         /// Compare checksums of the guest memory. This extends the blackout
         #[clap(long)]
         verify_checksums: bool,
+        #[clap(flatten)]
+        memory: MemoryOptions,
     },
     /// Show the state of the VM and of its latest migration
     Status {
@@ -119,6 +122,55 @@ enum Command {
         #[clap(long, value_enum)]
         action: Action,
     },
+}
+
+/// How the source sends the memory. The defaults are the ones of OpenVMM
+#[derive(Debug, Clone, clap::Args)]
+struct MemoryOptions {
+    /// Stop the VM when the rest of its memory needs at most this time
+    #[clap(long, value_name = "MS")]
+    target_ms: Option<u32>,
+    /// The largest number of passes over the memory while the VM runs. 0 stops the
+    /// VM first
+    #[clap(long, value_name = "COUNT")]
+    max_passes: Option<u32>,
+    /// How long the passes can take
+    #[clap(long, value_name = "MS")]
+    max_brownout_ms: Option<u32>,
+    /// What happens if a limit is reached before the target
+    #[clap(long, value_enum)]
+    not_ready: Option<NotReady>,
+    /// Do not stop the VM if the rest of its memory needs more than this time
+    #[clap(long, value_name = "MS")]
+    max_transfer_ms: Option<u32>,
+    /// The number of threads that send the memory
+    #[clap(long, value_name = "COUNT")]
+    memory_walkers: Option<u32>,
+}
+
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+enum NotReady {
+    /// Stop the VM anyway
+    StartBlackout,
+    /// Continue the VM on this node
+    Abort,
+}
+
+impl MemoryOptions {
+    fn policy(&self) -> vmservice::MigrationReadinessPolicy {
+        let action = match self.not_ready {
+            None => MigrationNotReadyAction::Unspecified,
+            Some(NotReady::StartBlackout) => MigrationNotReadyAction::StartBlackout,
+            Some(NotReady::Abort) => MigrationNotReadyAction::Abort,
+        };
+        vmservice::MigrationReadinessPolicy {
+            target_transfer_ms: self.target_ms,
+            max_passes: self.max_passes,
+            max_brownout_ms: self.max_brownout_ms,
+            not_ready_action: action as i32,
+            max_transfer_ms: self.max_transfer_ms,
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, clap::ValueEnum)]
@@ -256,6 +308,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             timeouts,
             outcome_timeout,
             verify_checksums,
+            memory,
         } => {
             let vmm = Vmm::new(driver, &endpoint);
             let options = SourceOptions {
@@ -267,6 +320,8 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
                 timeouts,
                 options: vmservice::MigrationSourceOptions {
                     verify_memory_checksums: verify_checksums,
+                    readiness: Some(memory.policy()),
+                    memory_walkers: memory.memory_walkers,
                 },
                 outcome_timeout: Duration::from_secs(outcome_timeout),
             };

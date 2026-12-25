@@ -6,6 +6,7 @@
 mod memory;
 mod observability;
 mod other_node;
+mod passes;
 mod simulation;
 
 use crate::gate::Gate;
@@ -52,6 +53,7 @@ use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MigrationEventKind::*;
 use openvmm_defs::migration::MigrationReport;
+use openvmm_defs::migration::ReadinessPolicy;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
@@ -142,6 +144,12 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
             },
             verify_memory_checksums: false,
             verify_received_pages: true,
+            // Other tests set this.
+            readiness: ReadinessPolicy {
+                max_passes: 0,
+                ..Default::default()
+            },
+            memory_walkers: 2,
         },
         cancel: cancel_context,
         reports: send,
@@ -269,6 +277,16 @@ impl Nodes {
         destination_vm: &VmBuilder,
         change: impl FnOnce(&mut StartMigration, &mut StartMigration),
     ) -> Self {
+        Self::start_prepared(source_vm, destination_vm, |_| {}, change)
+    }
+
+    /// `prepare` can change the memory of the source.
+    fn start_prepared(
+        source_vm: &VmBuilder,
+        destination_vm: &VmBuilder,
+        prepare: impl FnOnce(&TestMemory),
+        change: impl FnOnce(&mut StartMigration, &mut StartMigration),
+    ) -> Self {
         let (_thread, driver) = DefaultPool::spawn_on_thread("nodes");
         let (source, destination) = LoopbackBackend::pair(&LoopbackConfig {
             connections: 2,
@@ -284,6 +302,7 @@ impl Nodes {
                 memory.write(page, page ^ 0x5555);
             }
         }
+        prepare(&memory);
         let empty = destination_vm.memory();
         Self {
             source: Node::start(&driver, source, source_vm, memory),

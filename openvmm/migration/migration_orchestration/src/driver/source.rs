@@ -44,7 +44,7 @@ use crate::session::missing_message_types;
 use crate::session::not_waiting;
 use crate::session::violation;
 use crate::timeline::Timeline;
-use crate::transfer::sender::MemorySource;
+use crate::transfer::passes::MemorySource;
 use crate::transfer::units::Report;
 use crate::transfer::units::Return;
 use crate::transfer::units::SourceTasks;
@@ -55,6 +55,7 @@ use crate::vm::Vm;
 use futures::FutureExt;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
+use mesh::CancelContext;
 use mesh::rpc::RpcSend;
 use migration_transport::Channel;
 use migration_transport::Role;
@@ -66,6 +67,7 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
+use std::time::Instant;
 
 /// Runs the source until the attempt has ended.
 ///
@@ -83,8 +85,10 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         guest_memory,
         units,
         running,
+        memory_tracking,
         ..
     } = vm;
+    let policy = request.readiness;
     let Owner {
         requests: owner,
         events: mut owner_events,
@@ -108,9 +112,12 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         &source.timeline,
         &source.ram,
         &source.guest_memory,
+        memory_tracking,
+        policy,
+        request.memory_walkers,
     );
     // PHASE 3: units can need a preparation.
-    let mut core = Source::new(units.len(), false, Preparation::Done);
+    let mut core = Source::new(units.len(), policy.max_passes != 0, Preparation::Done);
     let (reports, mut unit_reports) = mesh::channel();
     let names = units.iter().map(|unit| unit.name.clone()).collect();
     let tasks = SourceTasks::new(&source.session, &source.timeline, reports, names, running);
@@ -131,6 +138,8 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
     let mut peer_blackout_ended = false;
     let mut vm_is_gone = false;
     let mut resume = None;
+    // When the VM must not wait longer for the end of the passes.
+    let mut end_of_passes = None;
     // Completes only once.
     let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
     loop {
@@ -160,7 +169,8 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     deferred.respond(|resp| {
                         resp.display_debug("state", &core)
                             .field("timeline", &source.timeline)
-                            .field("transport", source.session.transport());
+                            .field("transport", source.session.transport())
+                            .child("memory", |req| memory.inspect(&mut req.respond()));
                         tasks.inspect(resp);
                     });
                     continue;
@@ -177,6 +187,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     // The VM ends while an attempt is active only if a client
                     // wants this.
                     vm_is_gone = true;
+                    memory.vm_ends();
                     source.error.record(cancelled(Role::Source));
                     Completed::Event(SourceEvent::VmGone)
                 }
@@ -186,6 +197,10 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 Completed::Event(SourceEvent::Cancelled)
             }
             error = limits.expired(&source.session).fuse() => source.failed(error),
+            () = reached(end_of_passes).fuse() => {
+                end_of_passes = None;
+                Completed::Event(SourceEvent::LimitReached)
+            }
             never = unit_tasks.run().fuse() => match never {},
         };
         let event = match completed {
@@ -292,29 +307,44 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     clock_replies = CLOCK_REQUESTS;
                     operations.start(source.open_channels(&memory));
                 }
-                // All memory follows after the VM has stopped.
-                SourceAction::StartTracking { passes: false } => {}
-                SourceAction::StartTracking { passes: true }
-                | SourceAction::StartPass { .. }
-                | SourceAction::EndPass
-                | SourceAction::ReportNotConverged => {
-                    unreachable!("the core was created without passes")
+                SourceAction::StartTracking { passes: true } => {
+                    end_of_passes = policy.max_brownout.map(|limit| Instant::now() + limit);
+                    operations.start(async { Ok(Completed::Event(memory.first_pass().await?)) });
                 }
+                SourceAction::StartTracking { passes: false } => operations.start(async {
+                    memory.start(false).await?;
+                    Ok(Completed::Nothing)
+                }),
+                SourceAction::StartPass { paced } => {
+                    let memory = &memory;
+                    operations
+                        .start(async move { Ok(Completed::Event(memory.pass(paced).await?)) });
+                }
+                SourceAction::EndPass => memory.end_pass(),
                 SourceAction::Prepare => unreachable!("no unit needs a preparation"),
+                SourceAction::ReportNotConverged => source.error.record(memory.not_converged()),
                 SourceAction::AllowStop => {
+                    end_of_passes = None;
                     *source.stopped.lock() = source.running.then(HostTime::now);
                     tasks.stop_allowed.open();
                 }
                 SourceAction::CheckGuest => operations.start(source.check_guest()),
                 SourceAction::SendMemory => operations.start(async {
                     let verify = request.verify_memory_checksums;
-                    memory.send(verify.then_some(&tasks.state_saved)).await?;
+                    memory
+                        .final_pass(verify.then_some(&tasks.state_saved))
+                        .await?;
                     tasks.all_sent().await;
+                    // All units have saved their state.
+                    memory.check_late_changes().await;
                     Ok(Completed::Transferred)
                 }),
                 SourceAction::AllowRelease => tasks.state_saved.open(),
                 SourceAction::Finish(outcome) => source.finish(outcome),
-                SourceAction::Undo => tasks.end(Return::Original),
+                SourceAction::Undo => {
+                    memory.vm_returns();
+                    tasks.end(Return::Original);
+                }
                 SourceAction::StopUnits => tasks.end(Return::Stopped),
                 SourceAction::ReturnUnits => {
                     unit_tasks = UnitTasks::new();
@@ -331,10 +361,14 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     });
                 }
                 SourceAction::CleanUp => {
+                    end_of_passes = None;
                     // After a success, the source can still wait for the last
                     // acknowledgements.
                     operations.clear();
-                    operations.start(async { Ok(Completed::Event(SourceEvent::CleanedUp)) });
+                    operations.start(async {
+                        memory.clean_up().await;
+                        Ok(Completed::Event(SourceEvent::CleanedUp))
+                    });
                 }
                 SourceAction::End => {
                     drop((operations, unit_tasks));
@@ -354,6 +388,17 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             wait => wait.map(step_name),
         });
     }
+}
+
+/// Completes at a point in time, if there is one.
+async fn reached(time: Option<Instant>) {
+    let Some(time) = time else {
+        return std::future::pending().await;
+    };
+    CancelContext::new()
+        .with_timeout(time.saturating_duration_since(Instant::now()))
+        .cancelled()
+        .await;
 }
 
 /// The name of a step in errors.

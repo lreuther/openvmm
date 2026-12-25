@@ -20,6 +20,15 @@ pub fn choose_hypervisor() -> anyhow::Result<Resource<HypervisorKind>> {
     anyhow::bail!("no hypervisor available");
 }
 
+/// Returns whether the hypervisor of [`choose_hypervisor`] finds the memory that a
+/// running VM changes.
+pub fn finds_changed_memory() -> bool {
+    let hypervisor = choose_hypervisor().ok();
+    let probe =
+        hypervisor.and_then(|hypervisor| hypervisor_resources::probe_by_name(hypervisor.id()));
+    probe.is_some_and(|probe| probe.finds_changed_memory())
+}
+
 /// Parses a hypervisor specifier of the form `name` or `name:key=val,key,...`.
 ///
 /// Returns `(name, params)` where `params` is a list of `(key, value)` pairs.
