@@ -586,6 +586,10 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             }
         };
 
+        // The log does not contain changes of private memory.
+        let supports_dirty_log = matches!(memory_backing_mode, KvmMemoryBackingMode::Userspace)
+            && self.vm.enable_manual_dirty_log()?;
+
         let partition = Arc::new(KvmPartitionInner {
             kvm: self.vm,
             sev: self.sev,
@@ -593,6 +597,8 @@ impl ProtoPartition for KvmProtoPartition<'_> {
             snp_launch_state: Mutex::new(SnpLaunchState::NotStarted),
             memory: Default::default(),
             memory_backing_mode,
+            supports_dirty_log,
+            vm_ends: false.into(),
             ram_ranges,
             hv1_enabled: self.config.hv_config.is_some(),
             gm: config.guest_memory.clone(),

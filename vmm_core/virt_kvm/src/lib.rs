@@ -10,6 +10,7 @@
 #![expect(clippy::undocumented_unsafe_blocks)]
 
 mod arch;
+mod dirty_tracking;
 mod gsi;
 mod memory;
 
@@ -46,6 +47,21 @@ pub fn is_available() -> Result<bool, KvmError> {
     }
 }
 
+/// Returns whether KVM can find the memory that a VM changes on this machine.
+pub fn is_dirty_tracking_available() -> bool {
+    let probe = || kvm::Kvm::new()?.supports_manual_dirty_log();
+    match probe() {
+        Ok(supported) => supported,
+        Err(error) => {
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "failed to query the support of the dirty log"
+            );
+            false
+        }
+    }
+}
+
 /// Returns whether KVM supports the nested-state ioctls on this machine.
 #[cfg(guest_arch = "x86_64")]
 pub fn is_nested_state_available() -> bool {
@@ -66,6 +82,7 @@ pub fn is_nested_state_available() -> bool {
 }
 
 use arch::KvmVpInner;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use virt::VpIndex;
 use vmcore::vmtime::VmTimeAccess;
@@ -146,6 +163,10 @@ struct KvmPartitionInner {
     snp_launch_state: Mutex<SnpLaunchState>,
     memory: Mutex<KvmMemoryRangeState>,
     memory_backing_mode: KvmMemoryBackingMode,
+    /// KVM can log the changed pages.
+    supports_dirty_log: bool,
+    /// Nobody needs the memory slots any more.
+    vm_ends: AtomicBool,
     #[inspect(iter_by_index)]
     ram_ranges: Vec<MemoryRange>,
     hv1_enabled: bool,

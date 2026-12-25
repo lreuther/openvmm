@@ -10,6 +10,9 @@
 
 use crate::KvmPartition;
 use crate::KvmPartitionInner;
+use crate::dirty_tracking::DirtyLog;
+use crate::dirty_tracking::KvmDirtyTracking;
+use crate::dirty_tracking::TrackedRam;
 use inspect::Inspect;
 use memory_range::MemoryRange;
 #[cfg(guest_arch = "x86_64")]
@@ -42,10 +45,14 @@ pub enum MemoryError {
 #[derive(Debug, Inspect)]
 /// A registered KVM memory slot and its confidential-memory metadata.
 pub(crate) struct KvmMemoryRange {
-    host_addr: *mut u8,
-    range: MemoryRange,
+    pub(crate) host_addr: *mut u8,
+    pub(crate) range: MemoryRange,
     guest_memfd_offset: Option<u64>,
     private_attributes_set: bool,
+    pub(crate) readonly: bool,
+    /// A copy of the log of the changed pages, if KVM has one for this slot.
+    #[inspect(skip)]
+    pub(crate) log: Option<DirtyLog>,
 }
 
 unsafe impl Sync for KvmMemoryRange {}
@@ -56,6 +63,25 @@ unsafe impl Send for KvmMemoryRange {}
 pub(crate) struct KvmMemoryRangeState {
     #[inspect(flatten, iter_by_index)]
     pub(crate) ranges: Vec<Option<KvmMemoryRange>>,
+    /// Exists while somebody tracks the changed memory.
+    #[inspect(skip)]
+    pub(crate) tracked: Option<TrackedRam>,
+}
+
+impl KvmMemoryRangeState {
+    /// Whether KVM has to log the changes of a slot with this range.
+    fn is_tracked(&self, range: MemoryRange) -> bool {
+        let tracked = self.tracked.as_ref();
+        tracked.is_some_and(|tracked| tracked.is_ram(range))
+    }
+
+    /// Forgets a slot that KVM does not have any more, together with its log.
+    fn remove(&mut self, slot: usize) {
+        let removed = self.ranges[slot].take();
+        if let (Some(tracked), Some(removed)) = (&mut self.tracked, removed) {
+            tracked.add_changed(removed.range);
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -203,12 +229,21 @@ impl KvmPartitionInner {
                     0,
                 )?;
             }
-            if existing_range.guest_memfd_offset.is_some() {
+            // KVM would keep the log of a slot that moves, but its pages are not
+            // the same any more.
+            let moves_with_log = existing_range.log.is_some() && existing_range.range != range;
+            if existing_range.guest_memfd_offset.is_some() || moves_with_log {
+                let guest_memfd_backed = existing_range.guest_memfd_offset.is_some();
                 // SAFETY: clearing a slot removes the memory reference.
-                unsafe { self.clear_slot(slot_to_use, true)? };
-                state.ranges[slot_to_use] = None;
+                unsafe { self.clear_slot(slot_to_use, guest_memfd_backed)? };
+                state.remove(slot_to_use);
             }
         }
+        let log_dirty_pages = state.is_tracked(range);
+        let options = kvm::SlotOptions {
+            readonly,
+            log_dirty_pages,
+        };
         let (guest_memfd_offset, private_attributes_set) = match backing {
             KvmMemoryBacking::Userspace => {
                 // SAFETY: `map_region` requires its caller to keep
@@ -220,7 +255,7 @@ impl KvmPartitionInner {
                         data,
                         size,
                         addr,
-                        readonly,
+                        options,
                     )?
                 };
                 (None, false)
@@ -241,7 +276,7 @@ impl KvmPartitionInner {
                         data,
                         size,
                         addr,
-                        readonly,
+                        options,
                         Some((file, file_offset)),
                     )?;
                 };
@@ -260,11 +295,22 @@ impl KvmPartitionInner {
                 (Some(file_offset), initial_private)
             }
         };
+        // KVM keeps the log if the slot already existed.
+        let log = state.ranges[slot_to_use].take().and_then(|slot| slot.log);
+        let log = match &mut state.tracked {
+            Some(tracked) if log_dirty_pages => {
+                tracked.remove_changed(range);
+                Some(log.unwrap_or_else(|| DirtyLog::new(range)))
+            }
+            _ => None,
+        };
         state.ranges[slot_to_use] = Some(KvmMemoryRange {
             host_addr: data,
             range,
             guest_memfd_offset,
             private_attributes_set,
+            readonly,
+            log,
         });
         Ok(())
     }
@@ -309,15 +355,20 @@ impl KvmPartitionInner {
                     std::ptr::null_mut(),
                     0,
                     0,
-                    false,
+                    Default::default(),
                     None,
                 )
             }
         } else {
             // SAFETY: the caller ensures clearing this slot is valid.
             unsafe {
-                self.kvm
-                    .set_user_memory_region(slot as u32, std::ptr::null_mut(), 0, 0, false)
+                self.kvm.set_user_memory_region(
+                    slot as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    Default::default(),
+                )
             }
         }
     }
@@ -609,6 +660,11 @@ impl virt::PartitionMemoryMapper for KvmPartition {
         assert_eq!(vtl, hvdef::Vtl::Vtl0);
         self.inner.clone()
     }
+
+    fn dirty_tracking(&self) -> Option<Arc<dyn virt::dirty_tracking::DirtyTracking>> {
+        let tracking = KvmDirtyTracking::new(self.inner.clone())?;
+        Some(Arc::new(tracking))
+    }
 }
 
 // TODO: figure out a better abstraction that works for both KVM and WHP.
@@ -631,8 +687,10 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         let range = MemoryRange::new(addr..addr + size);
         let mut state = self.memory.lock();
-        for (slot, entry) in state.ranges.iter_mut().enumerate() {
-            let Some(kvm_range) = entry else { continue };
+        for slot in 0..state.ranges.len() {
+            let Some(kvm_range) = &state.ranges[slot] else {
+                continue;
+            };
             if range.contains(&kvm_range.range) {
                 let guest_memfd_backed = kvm_range.guest_memfd_offset.is_some();
                 if kvm_range.private_attributes_set {
@@ -645,7 +703,7 @@ impl virt::PartitionMemoryMap for KvmPartitionInner {
                 // SAFETY: clearing a slot should always be safe since it removes
                 // and does not add memory references.
                 unsafe { self.clear_slot(slot, guest_memfd_backed)? };
-                *entry = None;
+                state.remove(slot);
             } else {
                 assert!(
                     !range.overlaps(&kvm_range.range),
@@ -701,6 +759,8 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: Some(0),
             private_attributes_set: true,
+            readonly: false,
+            log: None,
         })];
 
         let resolved = private_memory_range_from_slots(range(0x3000, 0x5000), &slots).unwrap();
@@ -718,6 +778,8 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: None,
             private_attributes_set: true,
+            readonly: false,
+            log: None,
         })];
         assert!(matches!(
             private_memory_range_from_slots(range(0x1000, 0x2000), &userspace_slots),
@@ -729,6 +791,8 @@ mod tests {
             range: range(0x1000, 0x5000),
             guest_memfd_offset: Some(0),
             private_attributes_set: false,
+            readonly: false,
+            log: None,
         })];
         assert!(matches!(
             private_memory_range_from_slots(range(0x1000, 0x2000), &shared_slots),
@@ -821,12 +885,16 @@ mod tests {
                     range: range(0x3000, 0x5000),
                     guest_memfd_offset: Some(0x8000),
                     private_attributes_set: false,
+                    readonly: false,
+                    log: None,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: first_host_addr,
                     range: range(0x1000, 0x3000),
                     guest_memfd_offset: Some(0x4000),
                     private_attributes_set: true,
+                    readonly: false,
+                    log: None,
                 }),
             ];
 
@@ -859,12 +927,16 @@ mod tests {
                     range: range(0x1000, 0x2000),
                     guest_memfd_offset: Some(0),
                     private_attributes_set: true,
+                    readonly: false,
+                    log: None,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: host_addr.wrapping_add(0x2000),
                     range: range(0x3000, 0x4000),
                     guest_memfd_offset: Some(0x2000),
                     private_attributes_set: true,
+                    readonly: false,
+                    log: None,
                 }),
             ];
             assert!(matches!(
@@ -877,6 +949,8 @@ mod tests {
                 range: range(0x1000, 0x4000),
                 guest_memfd_offset: None,
                 private_attributes_set: false,
+                readonly: false,
+                log: None,
             })];
             assert!(matches!(
                 guest_memfd_range_segments(range(0x1000, 0x4000), &userspace_slot),
@@ -894,12 +968,16 @@ mod tests {
                     range: range(0x1000, 0x3000),
                     guest_memfd_offset: Some(0),
                     private_attributes_set: true,
+                    readonly: false,
+                    log: None,
                 }),
                 Some(KvmMemoryRange {
                     host_addr: host_addr.wrapping_add(0x1000),
                     range: range(0x2000, 0x4000),
                     guest_memfd_offset: Some(0x1000),
                     private_attributes_set: true,
+                    readonly: false,
+                    log: None,
                 }),
             ];
 
