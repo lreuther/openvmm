@@ -10,12 +10,17 @@
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "the orchestration does not use the decisions yet")]
+mod decision;
 mod destination;
 mod protocol;
 mod session;
 mod source;
 #[cfg(test)]
 mod tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "only the decisions use it yet"))]
+mod transfer;
+mod vm;
 
 pub use destination::MigratedVm;
 pub use destination::run_destination;

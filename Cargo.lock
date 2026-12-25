@@ -5113,6 +5113,7 @@ dependencies = [
  "pal_async",
  "test_with_tracing",
  "tracing",
+ "virt",
 ]
 
 [[package]]

@@ -13,6 +13,7 @@ openvmm_defs.workspace = true
 
 guestmem.workspace = true
 memory_range = { workspace = true, features = ["mesh"] }
+virt.workspace = true
 
 mesh.workspace = true
 
