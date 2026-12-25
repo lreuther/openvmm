@@ -78,7 +78,7 @@ impl std::fmt::Debug for PageBitmap {
 }
 
 /// Returns the mask of the bits in `range`, for each word that contains one.
-pub(crate) fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
+pub fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
     let Range { start, end } = range;
     let words = if start < end {
         start / 64..end.div_ceil(64)
@@ -93,7 +93,7 @@ pub(crate) fn masks(range: Range<usize>) -> impl Iterator<Item = (usize, u64)> {
 }
 
 /// Returns the positions of all bits that are set.
-pub(crate) fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
+pub fn ones(mut bits: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         let bit = (bits != 0).then(|| bits.trailing_zeros() as usize);
         bits &= bits.wrapping_sub(1);
@@ -128,6 +128,19 @@ impl PageBitmap {
             self.words[word] |= bits;
             let range = word / RANGE_WORDS;
             self.ranges[range / 64] |= 1 << (range % 64);
+        }
+    }
+
+    /// Adds pages. Bit 0 is the page `first`, which can be before the block or not
+    /// aligned. No bit may be set for a page outside of the block.
+    pub fn insert_bits(&mut self, first: isize, bits: u64) {
+        let (word, shift) = (first.div_euclid(64), first.rem_euclid(64));
+        let parts = [
+            bits << shift,
+            if shift == 0 { 0 } else { bits >> (64 - shift) },
+        ];
+        for (word, bits) in (word..).zip(parts).filter(|&(_, bits)| bits != 0) {
+            self.insert_word(word as usize, bits);
         }
     }
 
@@ -177,24 +190,24 @@ impl PageBitmap {
     pub fn runs(&self) -> impl Iterator<Item = Range<usize>> {
         let mut next = 0;
         std::iter::from_fn(move || {
-            let run = self.next_run(next)?;
+            let run = self.next_run(next, BLOCK_PAGES)?;
             next = run.end;
             Some(run)
         })
     }
 
     /// Returns the first consecutive pages of the set that are not before
-    /// `start`.
-    pub fn next_run(&self, start: usize) -> Option<Range<usize>> {
-        let first = self.find(start, false)?;
-        Some(first..self.find(first, true).unwrap_or(BLOCK_PAGES))
+    /// `start`, but at most `max` pages.
+    pub fn next_run(&self, start: usize, max: usize) -> Option<Range<usize>> {
+        let first = self.find(start..BLOCK_PAGES, false)?;
+        let end = BLOCK_PAGES.min(first + max);
+        Some(first..self.find(first..end, true).unwrap_or(end))
     }
 
-    /// Returns the first page from `start` on that is in the set, or that is
-    /// `missing`.
-    fn find(&self, start: usize, missing: bool) -> Option<usize> {
-        let mut page = start;
-        while page < BLOCK_PAGES {
+    /// Returns the first page of a range that is in the set, or that is `missing`.
+    fn find(&self, pages: Range<usize>, missing: bool) -> Option<usize> {
+        let mut page = pages.start;
+        while page < pages.end {
             let range = page / RANGE_PAGES;
             if !missing && self.ranges[range / 64] & (1 << (range % 64)) == 0 {
                 page = (range + 1) * RANGE_PAGES;
@@ -203,7 +216,8 @@ impl PageBitmap {
             let word = self.words[page / 64] ^ if missing { !0 } else { 0 };
             let word = word & (!0 << (page % 64));
             if word != 0 {
-                return Some(page / 64 * 64 + word.trailing_zeros() as usize);
+                let found = page / 64 * 64 + word.trailing_zeros() as usize;
+                return (found < pages.end).then_some(found);
             }
             page = (page / 64 + 1) * 64;
         }
@@ -229,6 +243,24 @@ mod tests {
         assert_eq!(Block(3).pages(range), 0..0);
         assert_eq!(Block::containing(2 * GIB), blocks[2]);
         assert_eq!(Block::covering(MemoryRange::EMPTY).count(), 0);
+    }
+
+    #[test]
+    fn bits_of_any_page_are_added() {
+        let last = BLOCK_PAGES as isize - 1;
+        for (first, bits) in [
+            (0, 0b101),
+            (64, !0),
+            (100, !0),
+            (-3, 0b1101_1000),
+            (last - 63, !0),
+            (last - 1, 0b11),
+        ] {
+            let mut bitmap = PageBitmap::default();
+            bitmap.insert_bits(first, bits);
+            let expected = ones(bits).map(|bit| (first + bit as isize) as usize);
+            assert!(bitmap.runs().flatten().eq(expected), "{first} {bits:#x}");
+        }
     }
 
     /// Compares the set with a simple one, also at the ends of words and ranges.

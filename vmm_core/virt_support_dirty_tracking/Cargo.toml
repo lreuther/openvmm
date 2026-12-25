@@ -1,0 +1,25 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "virt_support_dirty_tracking"
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+# Simulated memory and a race test for the backends.
+testing = ["dep:parking_lot"]
+
+[dependencies]
+guestmem.workspace = true
+memory_range.workspace = true
+virt.workspace = true
+
+parking_lot = { workspace = true, optional = true }
+
+[dev-dependencies]
+parking_lot.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ pub use vm_topology::processor::VpIndex;
 
 use crate::CpuidLeaf;
 use crate::PartitionCapabilities;
+use crate::dirty_tracking::DirtyTracking;
 use crate::io::CpuIo;
 use crate::irqcon::ApicInterrupt;
 use crate::irqcon::ControlGic;
@@ -963,6 +964,12 @@ pub trait PartitionMemoryMapper {
 
     /// Returns an interface for acquiring host access to memory.
     fn host_access(&self) -> Option<Arc<dyn PartitionHostAccess>> {
+        None
+    }
+
+    /// Returns an interface to find the memory of VTL0 that changed, if the
+    /// backend and the host support this.
+    fn dirty_tracking(&self) -> Option<Arc<dyn DirtyTracking>> {
         None
     }
 }
