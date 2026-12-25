@@ -1901,9 +1901,12 @@ impl GuestMemory {
 
     /// Returns the mapping for all of guest memory.
     ///
+    /// Nobody sees when `user` writes through the pointer, so this names it in the
+    /// write log of the backing. A VM with such a user cannot be migrated.
+    ///
     /// Returns `None` if there is more than one region or if the memory is not
     /// mapped or usermode locking is unsupported.
-    pub fn full_mapping(&self) -> Option<(*mut u8, usize)> {
+    pub fn full_mapping(&self, user: &str) -> Option<(*mut u8, usize)> {
         if !self.inner.supports_user_lock {
             return None;
         }
@@ -1912,11 +1915,22 @@ impl GuestMemory {
             if region.bitmaps.is_some() {
                 return None;
             }
-            region
-                .mapping
-                .map(|SendPtrU8(ptr)| (ptr.as_ptr(), region.len as usize))
+            let SendPtrU8(ptr) = region.mapping?;
+            self.record_untracked(user);
+            Some((ptr.as_ptr(), region.len as usize))
         } else {
             None
+        }
+    }
+
+    fn record_untracked(&self, user: &str) {
+        for log in self
+            .inner
+            .regions
+            .iter()
+            .filter_map(MemoryRegion::write_log)
+        {
+            log.untracked().record(user);
         }
     }
 
@@ -1929,8 +1943,13 @@ impl GuestMemory {
 
     /// Returns a sharing object if this memory supports
     /// file-based sharing. See [`GuestMemorySharing`].
-    pub fn sharing(&self) -> Option<GuestMemorySharing> {
-        self.inner.imp.sharing()
+    ///
+    /// Nobody sees when `user` writes the memory, so this names it as
+    /// [`full_mapping`](Self::full_mapping) does.
+    pub fn sharing(&self, user: &str) -> Option<GuestMemorySharing> {
+        let sharing = self.inner.imp.sharing()?;
+        self.record_untracked(user);
+        Some(sharing)
     }
 
     /// Returns whether this memory supports locking pages via
@@ -3492,7 +3511,7 @@ mod tests {
         for memory in [memory, &range, &nested] {
             assert!(!memory.supports_kernel_lock());
             assert!(!memory.supports_user_lock());
-            assert!(memory.full_mapping().is_none());
+            assert!(memory.full_mapping("test").is_none());
             for access in [AccessType::Read, AccessType::Write] {
                 assert!(memory.lock_kernel_gpns(access, &[0]).is_err());
                 assert!(memory.lock_user_gpns(access, &[0]).is_err());
@@ -3521,7 +3540,7 @@ mod tests {
             NonLockable(AlignedHeapMemory::new(PAGE_SIZE * 4)),
         );
         check_non_lockable_copies(&memory);
-        assert!(memory.sharing().is_none());
+        assert!(memory.sharing("test").is_none());
     }
 
     #[test]
@@ -3536,7 +3555,7 @@ mod tests {
             });
             let memory = GuestMemory::new("adapter", NonLockable(backing.clone()));
             check_non_lockable_copies(&memory);
-            assert!(memory.sharing().is_some());
+            assert!(memory.sharing("test").is_some());
             #[cfg(feature = "bitmap")]
             if mapped {
                 // Bitmap failures must use the backing's fault and fallback
@@ -4762,7 +4781,7 @@ mod lock_mode_tests {
             for kernel in [false, true] {
                 let backing = Arc::new(LockMapping::new(user, kernel));
                 let memory = GuestMemory::new("lock-modes", backing.clone());
-                assert_eq!(memory.full_mapping().is_some(), user);
+                assert_eq!(memory.full_mapping("test").is_some(), user);
                 memory.write_plain(0, &0x5au8).unwrap();
                 assert_eq!(memory.read_plain::<u8>(0).unwrap(), 0x5a);
                 check_lock_modes(&memory, &[backing], &[0]);
@@ -4777,10 +4796,10 @@ mod lock_mode_tests {
                 let backing = Arc::new(LockMapping::new(user, kernel));
                 let memory = GuestMemory::new("subrange-lock-modes", backing.clone());
                 let range = memory.subrange(0, PAGE_SIZE64, false).unwrap();
-                assert_eq!(range.full_mapping().is_some(), user);
+                assert_eq!(range.full_mapping("test").is_some(), user);
                 check_lock_modes(&range, std::slice::from_ref(&backing), &[0]);
                 let nested = range.subrange(0, PAGE_SIZE64, false).unwrap();
-                assert_eq!(nested.full_mapping().is_some(), user);
+                assert_eq!(nested.full_mapping("test").is_some(), user);
                 check_lock_modes(&nested, &[backing], &[0]);
             }
         }

@@ -441,7 +441,7 @@ impl VfioContainerManager {
         // container's IOMMU.
         let dma_handle = self
             .dma_mapper_client
-            .add_dma_mapper(dma_target, false)
+            .add_dma_mapper("VFIO container", dma_target, false)
             .await
             .context("failed to register VFIO container with region manager")?;
 
@@ -779,7 +779,7 @@ impl IoasManager {
         // This target programs the IOMMU by host VA, so it does not require a
         // backing fd (needs_fd = false) and is compatible with private RAM.
         let dma_handle = dma_mapper_client
-            .add_dma_mapper(dma_target, false)
+            .add_dma_mapper("iommufd address space", dma_target, false)
             .await
             .context("failed to register iommufd IOAS with region manager")?;
 

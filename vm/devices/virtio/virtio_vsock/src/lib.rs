@@ -669,11 +669,11 @@ mod tests {
     // SAFETY: The backing owns the fully allocated heap mapping for its lifetime.
     unsafe impl guestmem::GuestMemoryAccess for NonLockableMemory {
         fn mapping(&self) -> Option<std::ptr::NonNull<u8>> {
-            std::ptr::NonNull::new(self.0.full_mapping().unwrap().0)
+            std::ptr::NonNull::new(self.0.full_mapping("test").unwrap().0)
         }
 
         fn max_address(&self) -> u64 {
-            self.0.full_mapping().unwrap().1 as u64
+            self.0.full_mapping("test").unwrap().1 as u64
         }
 
         fn supports_kernel_lock(&self) -> bool {

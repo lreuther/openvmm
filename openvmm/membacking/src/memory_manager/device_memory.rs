@@ -15,6 +15,7 @@ use futures::executor::block_on;
 use guestmem::MappableGuestMemory;
 use guestmem::MappedMemoryRegion;
 use guestmem::MemoryMapper;
+use guestmem::write_log::UntrackedAccess;
 use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use std::io;
@@ -25,11 +26,15 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct DeviceMemoryMapper {
     region_manager: RegionManagerClient,
+    untracked: UntrackedAccess,
 }
 
 impl DeviceMemoryMapper {
-    pub(super) fn new(region_manager: RegionManagerClient) -> Self {
-        Self { region_manager }
+    pub(super) fn new(region_manager: RegionManagerClient, untracked: UntrackedAccess) -> Self {
+        Self {
+            region_manager,
+            untracked,
+        }
     }
 }
 
@@ -43,6 +48,7 @@ impl MemoryMapper for DeviceMemoryMapper {
             len,
             debug_name,
             region_manager: self.region_manager.clone(),
+            untracked: self.untracked.clone(),
             state: Mutex::new(DeviceRegionState {
                 handle: None,
                 mappings: Vec::new(),
@@ -58,6 +64,7 @@ struct DeviceMemoryRegion {
     debug_name: String,
     len: usize,
     region_manager: RegionManagerClient,
+    untracked: UntrackedAccess,
     state: Mutex<DeviceRegionState>,
 }
 
@@ -118,6 +125,11 @@ impl MappedMemoryRegion for DeviceMemoryRegion {
         };
 
         let range = self.validated_memory_range(offset, len)?;
+        if writable {
+            // The guest can write memory that is not RAM.
+            self.untracked
+                .record(format!("device memory {}", self.debug_name));
+        }
         let new_mapping = DeviceMapping {
             range,
             file_offset,
@@ -255,6 +267,7 @@ mod tests {
             len: 0x4000,
             debug_name: "test-device".into(),
             region_manager: region_manager.client().clone(),
+            untracked: UntrackedAccess::default(),
             state: Mutex::new(DeviceRegionState {
                 handle: None,
                 mappings: Vec::new(),

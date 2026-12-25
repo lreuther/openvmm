@@ -366,7 +366,7 @@ struct VhostMemory {
 impl VhostMemory {
     async fn new(guest_memory: &GuestMemory) -> anyhow::Result<Self> {
         let sharing = guest_memory
-            .sharing()
+            .sharing("vhost-vsock driver")
             .context("kernel vhost-vsock requires shared file-backed guest memory")?;
         let mut shared_regions = sharing
             .get_regions()

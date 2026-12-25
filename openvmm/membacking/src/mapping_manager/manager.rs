@@ -21,6 +21,7 @@ use futures::StreamExt;
 use futures::future::join_all;
 use guestmem::ProvideShareableRegions;
 use guestmem::ShareableRegion;
+use guestmem::write_log::UntrackedAccess;
 use inspect::Inspect;
 use inspect::InspectMut;
 use memory_range::MemoryRange;
@@ -42,6 +43,8 @@ pub struct MappingManager {
         with = "|x| inspect::send(&x.req_send, MappingRequest::Inspect)"
     )]
     client: MappingManagerClient,
+    #[inspect(skip)]
+    untracked: UntrackedAccess,
 }
 
 /// Fixed capabilities for a mapping manager and its mappers.
@@ -89,6 +92,7 @@ impl MappingManager {
                 MapperRole::Primary {
                     supports_memory_fault_resolution: config.supports_memory_fault_resolution,
                 },
+                Some(this.untracked.clone()),
             )
             .await?;
         Ok((this, primary))
@@ -104,9 +108,11 @@ impl MappingManager {
     ) -> Self {
         let (req_send, mut req_recv) = mesh::mpsc_channel();
         let (fault_send, fault_recv) = mesh::mpsc_channel();
+        let untracked = UntrackedAccess::default();
         spawn
             .spawn("mapping_manager", {
                 let mut task = MappingManagerTask::new(fault_recv, config.supports_reclaim);
+                task.untracked = untracked.clone();
                 async move {
                     task.run(&mut req_recv).await;
                 }
@@ -122,7 +128,13 @@ impl MappingManager {
                 supports_reclaim: config.supports_reclaim,
                 fault_send,
             },
+            untracked,
         }
+    }
+
+    /// Returns the users of the guest memory whose writes nobody sees.
+    pub fn untracked_access(&self) -> &UntrackedAccess {
+        &self.untracked
     }
 
     /// Test-only constructor that builds a manager with no primary mapper (an
@@ -182,6 +194,7 @@ impl MappingManagerClient {
                 VaMapperConfig {
                     eager: true,
                     role: MapperRole::Secondary,
+                    untracked: None,
                     supports_locking: self.supports_locking,
                     supports_reclaim: self.supports_reclaim,
                 },
@@ -243,14 +256,16 @@ impl MappingManagerClient {
     /// in other processes (device/DMA workers) this creates a fresh secondary
     /// mapper.
     pub async fn new_mapper(&self, eager: bool) -> Result<Arc<VaMapper>, VaMapperError> {
-        self.get_or_create_mapper(eager, MapperRole::Secondary)
+        self.get_or_create_mapper(eager, MapperRole::Secondary, None)
             .await
     }
 
+    /// `untracked` is set for the mapper that gets a write log.
     async fn get_or_create_mapper(
         &self,
         eager: bool,
         role: MapperRole,
+        untracked: Option<UntrackedAccess>,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
         let mapper = MAPPER_CACHE
             .get_or_insert_with(&self.id, async {
@@ -263,6 +278,7 @@ impl MappingManagerClient {
                     VaMapperConfig {
                         eager,
                         role,
+                        untracked,
                         supports_locking: self.supports_locking,
                         supports_reclaim: self.supports_reclaim,
                     },
@@ -311,6 +327,7 @@ impl MappingManagerClient {
                     // in the owning process. This mapper shares the same section
                     // pages, so it just maps them plain read-write 4 KB.
                     role: MapperRole::Secondary,
+                    untracked: None,
                     supports_locking: self.supports_locking,
                     supports_reclaim: self.supports_reclaim,
                 },
@@ -392,6 +409,8 @@ struct MappingManagerTask {
     #[inspect(skip)]
     fault_recv: futures::stream::Fuse<mesh::Receiver<(MapperId, MemoryRange)>>,
     supports_reclaim: bool,
+    #[inspect(skip)]
+    untracked: UntrackedAccess,
 }
 
 fn inspect_mappings(mappings: &Vec<Mapping>) -> impl '_ + Inspect {
@@ -649,6 +668,7 @@ impl MappingManagerTask {
             mappings: Vec::new(),
             fault_recv: fault_recv.fuse(),
             supports_reclaim,
+            untracked: UntrackedAccess::default(),
         }
     }
 
@@ -667,6 +687,11 @@ impl MappingManagerTask {
             match req {
                 MappingRequest::AddMapper(rpc) => {
                     rpc.handle_failable(async |params: AddMapperParams| {
+                        if !self.mappers.mappers.is_empty() {
+                            // The write log only covers the first mapper.
+                            self.untracked
+                                .record("other mapping of the guest memory, e.g. in a process");
+                        }
                         // Private memory keeps its contents in a single
                         // mapper's address space: anonymous memory has no
                         // backing fd to share, and the writes to a
@@ -1309,6 +1334,7 @@ mod tests {
                 VaMapperConfig {
                     eager: false,
                     role: MapperRole::Secondary,
+                    untracked: None,
                     supports_locking: true,
                     supports_reclaim: false,
                 },
@@ -1889,6 +1915,7 @@ mod tests {
                 role: MapperRole::Primary {
                     supports_memory_fault_resolution: false,
                 },
+                untracked: None,
                 supports_locking: true,
                 supports_reclaim: false,
             },
@@ -1934,6 +1961,7 @@ mod tests {
                 role: MapperRole::Primary {
                     supports_memory_fault_resolution: false,
                 },
+                untracked: None,
                 supports_locking: true,
                 supports_reclaim: false,
             },
@@ -2579,6 +2607,7 @@ mod tests {
                 VaMapperConfig {
                     eager: true,
                     role: MapperRole::Secondary,
+                    untracked: None,
                     supports_locking: true,
                     supports_reclaim: false,
                 },

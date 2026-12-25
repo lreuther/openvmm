@@ -40,7 +40,11 @@ impl PerfGuestMemory {
     fn with_write_log(size: usize) -> Self {
         let mut this = Self::new(size);
         let mapping = this.memory.mapping().unwrap();
-        this.write_log = Some(Arc::new(WriteLog::new(mapping, size as u64)));
+        this.write_log = Some(Arc::new(WriteLog::new(
+            mapping,
+            size as u64,
+            Default::default(),
+        )));
         this
     }
 }
@@ -137,7 +141,7 @@ fn bench_write_log(c: &mut criterion::Criterion) {
 
         // Only the addresses of the memory matter.
         const TIB: u64 = 1 << 40;
-        let log = Arc::new(WriteLog::new(NonNull::dangling(), TIB));
+        let log = Arc::new(WriteLog::new(NonNull::dangling(), TIB, Default::default()));
         let session = log.start().unwrap();
         let mut pages = PageBitmap::default();
         let blocks = || Block::covering(MemoryRange::new(0..TIB));

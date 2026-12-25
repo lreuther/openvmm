@@ -47,6 +47,7 @@ use crate::page_bitmap::ones;
 use memory_range::MemoryRange;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::ptr::null_mut;
@@ -59,6 +60,24 @@ use zerocopy::FromZeros;
 
 /// The words that describe the ranges of 2 MiB in a block.
 const BLOCK_WORDS: usize = BLOCK_PAGES / RANGE_PAGES / 64;
+
+/// The users of the guest memory whose writes nobody sees: drivers, assigned
+/// devices, and other processes. A user stays in this record forever, because
+/// nobody knows when it stops.
+#[derive(Debug, Clone, Default)]
+pub struct UntrackedAccess(Arc<Mutex<BTreeSet<String>>>);
+
+impl UntrackedAccess {
+    /// Records a user, before it can write.
+    pub fn record(&self, user: impl Into<String>) {
+        self.0.lock().insert(user.into());
+    }
+
+    /// Returns the names of all users.
+    pub fn users(&self) -> Vec<String> {
+        self.0.lock().iter().cloned().collect()
+    }
+}
 
 /// Records which pages this process writes. There is one for the mapping of the
 /// guest memory. It has almost no cost while it is off.
@@ -75,6 +94,7 @@ pub struct WriteLog {
     held: Mutex<HeldPages>,
     /// The number of locks for an I/O that writes.
     active_io: AtomicUsize,
+    untracked: UntrackedAccess,
 }
 
 /// The pages of each lock.
@@ -95,15 +115,21 @@ pub(crate) enum LockDuration {
 
 impl WriteLog {
     /// Creates a log for `len` bytes at the host address `mapping`, which is the
-    /// first guest page.
-    pub fn new(mapping: NonNull<u8>, len: u64) -> Self {
+    /// first guest page. The log adds each user of the mapping that it does not
+    /// cover to `untracked`.
+    pub fn new(mapping: NonNull<u8>, len: u64, untracked: UntrackedAccess) -> Self {
         Self {
             base: mapping.as_ptr().addr(),
             pages: len.div_ceil(PAGE_SIZE64) as usize,
             bits: AtomicPtr::new(null_mut()),
             held: Default::default(),
             active_io: AtomicUsize::new(0),
+            untracked,
         }
+    }
+
+    pub fn untracked(&self) -> &UntrackedAccess {
+        &self.untracked
     }
 
     /// Switches the log on. Returns `None` if it is already on.
@@ -442,7 +468,7 @@ mod tests {
 
     /// The log only uses the addresses, so the memory does not have to exist.
     fn log(len: u64) -> Arc<WriteLog> {
-        Arc::new(WriteLog::new(NonNull::dangling(), len))
+        Arc::new(WriteLog::new(NonNull::dangling(), len, Default::default()))
     }
 
     fn taken(session: &WriteLogSession, block: u64) -> Vec<Range<usize>> {
@@ -595,7 +621,11 @@ mod access_tests {
             let mapping = SparseMapping::new(PAGES * PAGE_SIZE).unwrap();
             mapping.alloc(0, FAILS as usize * PAGE_SIZE).unwrap();
             let address = NonNull::new(mapping.as_ptr().cast()).unwrap();
-            let log = Arc::new(WriteLog::new(address, mapping.len() as u64));
+            let log = Arc::new(WriteLog::new(
+                address,
+                mapping.len() as u64,
+                Default::default(),
+            ));
             Arc::new(Self { mapping, log })
         }
     }
@@ -854,6 +884,20 @@ mod access_tests {
             ],
             [0; 3]
         );
+    }
+
+    #[test]
+    fn untracked_users_are_recorded() {
+        let backing = LoggedMemory::new();
+        let memory = GuestMemory::new("test", backing.clone());
+        assert!(backing.log.untracked().users().is_empty());
+        // Nobody got access.
+        assert!(memory.sharing("no user").is_none());
+        let view = memory.subrange(PAGE, PAGE, false).unwrap();
+        for user in ["b", "a", "b"] {
+            view.full_mapping(user).unwrap();
+        }
+        assert_eq!(backing.log.untracked().users(), ["a", "b"]);
     }
 
     #[test]

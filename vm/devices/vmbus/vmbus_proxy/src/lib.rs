@@ -282,9 +282,11 @@ impl VmbusProxy {
 
     pub async fn set_memory(&mut self, guest_memory: &GuestMemory) -> Result<()> {
         assert!(self.guest_memory.is_none());
-        let (base, len) = guest_memory.full_mapping().ok_or_else(|| {
-            std::io::Error::other("vmbusproxy not supported without mapped memory")
-        })?;
+        let (base, len) = guest_memory
+            .full_mapping("VMBus proxy driver")
+            .ok_or_else(|| {
+                std::io::Error::other("vmbusproxy not supported without mapped memory")
+            })?;
         self.guest_memory = Some(guest_memory.clone());
         // SAFETY: SET_MEMORY takes a `VMBUS_PROXY_SET_MEMORY_INPUT` and has no
         // output. The registered mapping is kept alive by `self.guest_memory`
