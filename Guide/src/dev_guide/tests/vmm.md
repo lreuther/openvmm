@@ -40,7 +40,7 @@ The `virt_backend_tests` executable in the `vmm_tests` package tests the public
 `virt` interfaces directly on native x86_64 KVM, MSHV, and WHP backends. These
 are hardware-dependent integration tests, not ordinary unit tests. They use
 Petri for registration, host eligibility, logs, and results, but do not use its
-VM builders, launch OpenVMM, load guest artifacts, or execute a VP.
+VM builders, launch OpenVMM, or load guest artifacts.
 
 Each backend has independently reported cases for initially frozen clocks,
 freeze/thaw transitions, reset values, and serialized restoration of clocks,
@@ -75,6 +75,17 @@ the selected fixture's capabilities so unsupported time control, reset, Hv1,
 or TSC-deadline cases are reported as ignored, not passed. Probe errors fail the
 selected tests rather than hiding them. Artifact-only discovery does not create
 partitions.
+
+The dirty tracking cases check that a backend reports each page that changed.
+They run several VPs with a small loop that writes the memory all the time, while
+threads copy the pages that the backend reports. A page that is not reported must
+be equal to its last copy. `race_test_finds_errors` makes deliberate errors, and
+checks that this method finds them. These functions create their partitions
+themselves:
+
+```rust,ignore
+backend_test!(race_test_finds_errors, creates_partition, hv1: false, requires: [dirty_tracking]);
+```
 
 CI packages this executable in the existing `vmm_tests` nextest archive and runs
 it on the eligible hypervisor hosts, rather than in the ordinary unit-test jobs.

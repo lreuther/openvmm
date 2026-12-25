@@ -11,6 +11,7 @@ cfg_select! {
         guest_is_native,
         any(target_os = "linux", windows)
     ) => {
+        mod dirty_tracking;
         mod fixture;
         mod native;
         mod time;
