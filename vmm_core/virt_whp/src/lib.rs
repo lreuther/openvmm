@@ -10,6 +10,7 @@
 #![expect(clippy::undocumented_unsafe_blocks, clippy::missing_safety_doc)]
 
 pub mod device;
+mod dirty_tracking;
 mod hypercalls;
 mod memory;
 mod regs;
@@ -74,6 +75,7 @@ use virt::io::CpuIo;
 use virt::irqcon::ApicInterrupt;
 use virt::vm::AccessVmState;
 use virt::vp::AccessVpState;
+use virt_support_dirty_tracking::SingleUser;
 use vm_topology::memory::MemoryLayout;
 use vm_topology::processor::TargetVpInfo;
 use vmcore::monitor::MonitorPage;
@@ -136,6 +138,8 @@ struct WhpPartitionInner {
     #[inspect(skip)]
     gic_msi: vm_topology::processor::aarch64::GicMsiController,
     synic_ports: virt::synic::SynicPortMap,
+    #[inspect(skip)]
+    dirty_tracking_user: SingleUser,
 }
 
 #[derive(Inspect)]
@@ -969,6 +973,12 @@ pub fn is_available() -> Result<bool, Error> {
     whp::capabilities::hypervisor_present().for_op("query hypervisor presence")
 }
 
+/// Returns whether WHP can find the memory that a VM changes on this machine.
+pub fn is_dirty_tracking_available() -> bool {
+    let feature = whp::abi::WHV_CAPABILITY_FEATURES::DirtyPageTracking;
+    whp::capabilities::features().is_ok_and(|features| features.is_set(feature))
+}
+
 /// Returns whether WHP can reset partitions with nested virtualization enabled.
 #[cfg(guest_arch = "x86_64")]
 pub fn is_nested_reset_available() -> bool {
@@ -1363,6 +1373,7 @@ impl WhpPartitionInner {
             #[cfg(guest_arch = "aarch64")]
             gic_msi: proto_config.processor_topology.gic_msi(),
             synic_ports: Default::default(),
+            dirty_tracking_user: Default::default(),
         };
 
         Ok(inner)

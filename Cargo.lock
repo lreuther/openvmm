@@ -10744,6 +10744,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "virt_support_dirty_tracking"
+version = "0.0.0"
+dependencies = [
+ "guestmem",
+ "memory_range",
+ "parking_lot",
+ "test_with_tracing",
+ "virt",
+]
+
+[[package]]
 name = "virt_support_gic"
 version = "0.0.0"
 dependencies = [
@@ -10801,6 +10812,7 @@ dependencies = [
  "pci_core",
  "range_map_vec",
  "sparse_mmap",
+ "test_with_tracing",
  "thiserror 2.0.16",
  "tracelimit",
  "tracing",
@@ -10808,6 +10820,7 @@ dependencies = [
  "virt",
  "virt_support_aarch64emu",
  "virt_support_apic",
+ "virt_support_dirty_tracking",
  "virt_support_x86emu",
  "vm_topology",
  "vmcore",

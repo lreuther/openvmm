@@ -6,10 +6,13 @@ pub mod vtl2_mapper;
 use super::VtlPartition;
 use super::WhpPartition;
 use super::WhpPartitionAndVtl;
+use crate::dirty_tracking::TrackedRam;
+use crate::dirty_tracking::WhpDirtyTracking;
 use anyhow::Context;
 use hvdef::HV_PAGE_SIZE;
 use inspect::Inspect;
 use memory_range::MemoryRange;
+use memory_range::subtract_ranges;
 use parking_lot::Mutex;
 use sparse_mmap::alloc::SharedMem;
 use std::fmt::Debug;
@@ -24,6 +27,15 @@ pub(super) struct MappedRange {
     exec: bool,
 }
 
+/// How a range is mapped.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct MapFlags {
+    pub writable: bool,
+    pub executable: bool,
+    /// The hypervisor records which pages change.
+    pub track_changes: bool,
+}
+
 /// Trait implemented by underlying partition implementations for mapping and
 /// unmapping ranges.
 pub trait SimpleMemoryMap: Send + Sync {
@@ -33,11 +45,18 @@ pub trait SimpleMemoryMap: Send + Sync {
         data: *mut u8,
         size: usize,
         addr: u64,
-        writable: bool,
-        exec: bool,
+        flags: MapFlags,
     ) -> anyhow::Result<()>;
 
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()>;
+
+    /// Fills the page table of the hypervisor for a mapped range. Otherwise, each VP
+    /// exits when it accesses a page for the first time.
+    fn populate_range(&self, range: MemoryRange) -> anyhow::Result<()>;
+
+    /// Queries and resets the record of the pages that changed. All of the range
+    /// must be mapped with [`MapFlags::track_changes`].
+    fn query_changed_pages(&self, range: MemoryRange, bitmap: &mut [u64]) -> anyhow::Result<()>;
 }
 
 impl SimpleMemoryMap for whp::Partition {
@@ -47,16 +66,18 @@ impl SimpleMemoryMap for whp::Partition {
         data: *mut u8,
         size: usize,
         addr: u64,
-        writable: bool,
-        exec: bool,
+        map_flags: MapFlags,
     ) -> anyhow::Result<()> {
-        tracing::trace!(addr, size, ?data, writable, exec, "map range");
+        tracing::trace!(addr, size, ?data, ?map_flags, "map range");
         let mut flags = whp::abi::WHvMapGpaRangeFlagRead;
-        if writable {
+        if map_flags.writable {
             flags |= whp::abi::WHvMapGpaRangeFlagWrite;
         }
-        if exec {
+        if map_flags.executable {
             flags |= whp::abi::WHvMapGpaRangeFlagExecute;
+        }
+        if map_flags.track_changes {
+            flags |= whp::abi::WHvMapGpaRangeFlagTrackDirtyPages;
         }
 
         // SAFETY: Caller is required to pass valid parameters
@@ -69,6 +90,26 @@ impl SimpleMemoryMap for whp::Partition {
     fn unmap_range(&self, addr: u64, size: u64) -> anyhow::Result<()> {
         tracing::trace!(addr, size, "unmap range");
         whp::Partition::unmap_range(self, addr, size).context("whp unmap_range failed")
+    }
+
+    fn populate_range(&self, range: MemoryRange) -> anyhow::Result<()> {
+        // A populated page also accepts writes, if the memory of this process does.
+        // An access for writing fails if it does not, e.g. because no VP has written
+        // the page yet.
+        self.populate_ranges(
+            &[whp::abi::WHV_MEMORY_RANGE_ENTRY {
+                GuestAddress: range.start(),
+                SizeInBytes: range.len(),
+            }],
+            whp::abi::WHvMemoryAccessRead,
+            Default::default(),
+        )
+        .context("whp populate_ranges failed")
+    }
+
+    fn query_changed_pages(&self, range: MemoryRange, bitmap: &mut [u64]) -> anyhow::Result<()> {
+        self.query_dirty_bitmap(range.start(), range.len(), bitmap)
+            .context("whp query_dirty_bitmap failed")
     }
 }
 
@@ -188,23 +229,28 @@ pub(crate) trait MemoryMapper: Inspect + Send + Sync {
         range: &MemoryRange,
         visibility: PageVisibility,
     ) -> anyhow::Result<()>;
+
+    /// Returns the list of all mappings, if this mapper can track which pages
+    /// change.
+    fn mappings(&self) -> Option<&Mutex<MappingList>> {
+        None
+    }
 }
 
 /// Memory mapper implementation that does not support VTLs, but does support
 /// overlays.
 #[derive(Debug, Inspect)]
 pub(crate) struct WhpMemoryMapper {
-    overlays: Option<Mutex<EmulatedOverlayState>>,
+    with_overlays: bool,
+    #[inspect(flatten)]
+    mappings: Mutex<MappingList>,
 }
 
 impl WhpMemoryMapper {
     pub(crate) fn new(with_overlays: bool) -> Self {
         Self {
-            overlays: if with_overlays {
-                Some(Default::default())
-            } else {
-                None
-            },
+            with_overlays,
+            mappings: Default::default(),
         }
     }
 }
@@ -220,24 +266,17 @@ impl MemoryMapper for WhpMemoryMapper {
         writable: bool,
         exec: bool,
     ) -> anyhow::Result<()> {
-        if let Some(overlays) = self.overlays.as_ref() {
-            if process.is_some() {
-                todo!();
-            }
-            let mapping = Mapping {
-                range: MemoryRange::new(addr..addr + size as u64),
-                data,
-                writable,
-                executable: exec,
-            };
-            overlays.lock().map_range(partition, mapping);
-        } else {
-            // SAFETY: caller guarantees `data` is a valid pointer
-            // describing `size` bytes until this range is unmapped.
-            unsafe { partition.map_range(process, data, size, addr, writable, exec)? };
-        }
-
-        Ok(())
+        anyhow::ensure!(
+            process.is_none(),
+            "memory of another process is not supported"
+        );
+        let mapping = Mapping {
+            range: MemoryRange::new(addr..addr + size as u64),
+            data,
+            writable,
+            executable: exec,
+        };
+        self.mappings.lock().map_range(partition, mapping)
     }
 
     fn unmap_range(
@@ -246,16 +285,12 @@ impl MemoryMapper for WhpMemoryMapper {
         addr: u64,
         size: u64,
     ) -> anyhow::Result<()> {
-        if let Some(overlays) = self.overlays.as_ref() {
-            overlays.lock().unmap_range(partition, addr, size);
-            Ok(())
-        } else {
-            Ok(partition.unmap_range(addr, size)?)
-        }
+        self.mappings.lock().unmap_range(partition, addr, size);
+        Ok(())
     }
 
     fn overlays_supported(&self) -> bool {
-        self.overlays.is_some()
+        self.with_overlays
     }
 
     fn add_overlay_page(
@@ -266,27 +301,22 @@ impl MemoryMapper for WhpMemoryMapper {
         writable: bool,
         executable: bool,
     ) -> bool {
-        self.overlays
-            .as_ref()
-            .expect("cannot add overlays if not supported")
-            .lock()
-            .add_overlay_page(
-                partition,
-                Overlay {
-                    gpa,
-                    mem,
-                    writable,
-                    executable,
-                },
-            )
+        assert!(self.with_overlays, "cannot add overlays if not supported");
+        let overlay = Overlay {
+            gpa,
+            mem,
+            writable,
+            executable,
+        };
+        self.mappings.lock().add_overlay_page(partition, overlay)
     }
 
     fn remove_overlay_page(&self, partition: &dyn SimpleMemoryMap, gpa: u64) {
-        self.overlays
-            .as_ref()
-            .expect("cannot remove overlays if not supported")
-            .lock()
-            .remove_overlay_page(partition, gpa)
+        assert!(
+            self.with_overlays,
+            "cannot remove overlays if not supported"
+        );
+        self.mappings.lock().remove_overlay_page(partition, gpa)
     }
 
     fn add_allowed_range(&self, _range: MemoryRange) {}
@@ -319,6 +349,10 @@ impl MemoryMapper for WhpMemoryMapper {
 
     fn gpa_visibility(&self, _gpa: u64) -> Option<PageVisibility> {
         unimplemented!()
+    }
+
+    fn mappings(&self) -> Option<&Mutex<MappingList>> {
+        Some(&self.mappings)
     }
 
     fn accept_range(
@@ -460,6 +494,11 @@ impl virt::PartitionMemoryMapper for WhpPartition {
     fn memory_mapper(&self, vtl: hvdef::Vtl) -> Arc<dyn virt::PartitionMemoryMap> {
         self.with_vtl(vtl).clone()
     }
+
+    fn dirty_tracking(&self) -> Option<Arc<dyn virt::dirty_tracking::DirtyTracking>> {
+        let tracking = WhpDirtyTracking::new(self.inner.clone())?;
+        Some(Arc::new(tracking))
+    }
 }
 
 impl virt::PartitionMemoryMap for WhpPartitionAndVtl {
@@ -568,6 +607,10 @@ struct Overlay {
 }
 
 impl Overlay {
+    fn range(&self) -> MemoryRange {
+        MemoryRange::new(self.gpa..self.gpa + HV_PAGE_SIZE)
+    }
+
     fn as_inspect_kv(&self) -> (MemoryRange, MappingInspect) {
         let &Self {
             gpa,
@@ -586,21 +629,106 @@ impl Overlay {
     }
 }
 
-/// Tracks active mappings and overlay pages. Only used when the Hv1 emulator is
-/// enabled, since otherwise there are no overlay pages and mapping requests can
-/// be passed straight through to WHP.
+/// The active mappings and overlay pages.
 #[derive(Debug, Default, Inspect)]
-pub(crate) struct EmulatedOverlayState {
+pub(crate) struct MappingList {
     /// Active memory mappings. Non-overlapping, sorted by GPA.
     #[inspect(with = "|x| inspect::iter_by_key(x.iter().map(Mapping::as_inspect_kv))")]
     mappings: Vec<Mapping>,
     /// Active overlay pages. Non-overlapping, sorted by GPA.
     #[inspect(with = "|x| inspect::iter_by_key(x.iter().map(Overlay::as_inspect_kv))")]
     overlays: Vec<Overlay>,
+    /// The RAM whose changes the hypervisor records.
+    #[inspect(skip)]
+    tracked: Option<Arc<TrackedRam>>,
 }
 
-impl EmulatedOverlayState {
-    fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) {
+impl MappingList {
+    /// Sets the RAM whose new mappings are tracked. The caller then has to call
+    /// [`Self::map_again`] for the existing ones.
+    pub fn track(&mut self, tracked: Option<Arc<TrackedRam>>) {
+        self.tracked = tracked;
+    }
+
+    fn flags(&self, range: MemoryRange, writable: bool, executable: bool) -> MapFlags {
+        let tracked = self.tracked.as_ref();
+        MapFlags {
+            writable,
+            executable,
+            track_changes: tracked.is_some_and(|tracked| tracked.is_ram(range)),
+        }
+    }
+
+    /// Reports changed pages after their mapping has changed. The record of the old
+    /// mapping is lost. A report before the change would be too early, because the
+    /// VPs can still write the old mapping.
+    fn add_changed(&self, range: MemoryRange) {
+        if let Some(tracked) = &self.tracked {
+            tracked.add_changed(range);
+        }
+    }
+
+    /// Splits a range at the overlay pages, and removes these.
+    fn without_overlays(&self, range: MemoryRange) -> Vec<MemoryRange> {
+        let overlays = self.overlays.iter().map(Overlay::range);
+        subtract_ranges([range], overlays).collect()
+    }
+
+    /// Maps a part of a mapping, except for its overlay pages.
+    fn map_part(
+        &self,
+        p: &dyn SimpleMemoryMap,
+        mapping: &Mapping,
+        part: MemoryRange,
+    ) -> anyhow::Result<()> {
+        for range in self.without_overlays(part) {
+            let offset = (range.start() - mapping.range.start()) as usize;
+            // SAFETY: whoever added the mapping guarantees that the memory is valid
+            // until it is removed.
+            unsafe {
+                p.map_range(
+                    None,
+                    mapping.data.wrapping_add(offset),
+                    range.len() as usize,
+                    range.start(),
+                    self.flags(range, mapping.writable, mapping.executable),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_overlay(&self, p: &dyn SimpleMemoryMap, overlay: &Overlay) -> anyhow::Result<()> {
+        // SAFETY: the overlay owns the memory, and is in the list as long as it is
+        // mapped.
+        unsafe {
+            p.map_range(
+                None,
+                overlay.mem.as_ptr() as *mut u8,
+                HV_PAGE_SIZE as usize,
+                overlay.gpa,
+                self.flags(overlay.range(), overlay.writable, overlay.executable),
+            )
+        }
+    }
+
+    /// Maps everything in a range of RAM again, to start or to end the tracking.
+    pub fn map_again(&self, p: &dyn SimpleMemoryMap, range: MemoryRange) -> anyhow::Result<()> {
+        for mapping in &self.mappings {
+            let part = mapping.range.intersection(&range);
+            if !part.is_empty() {
+                self.map_part(p, mapping, part)?;
+            }
+        }
+        for overlay in &self.overlays {
+            if range.contains(&overlay.range()) {
+                self.map_overlay(p, overlay)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn map_range(&mut self, p: &dyn SimpleMemoryMap, mapping: Mapping) -> anyhow::Result<()> {
         let index = self
             .mappings
             .binary_search_by_key(&mapping.range.start(), |m| m.range.end() - 1)
@@ -608,38 +736,16 @@ impl EmulatedOverlayState {
         if let Some(old_mapping) = self.mappings.get(index) {
             assert!(old_mapping.range.start() >= mapping.range.end());
         }
-
-        let mut gpa = mapping.range.start();
-        let end = mapping.range.end();
-        while gpa < end {
-            let o_index = self
-                .overlays
-                .binary_search_by_key(&gpa, |o| o.gpa)
-                .unwrap_or_else(|e| e);
-            let this_end = self
-                .overlays
-                .get(o_index)
-                .map(|o| std::cmp::min(o.gpa, end))
-                .unwrap_or(end);
-            unsafe {
-                p.map_range(
-                    None,
-                    mapping
-                        .data
-                        .wrapping_add((gpa - mapping.range.start()) as usize),
-                    (this_end - gpa) as usize,
-                    gpa,
-                    mapping.writable,
-                    mapping.executable,
-                )
-                .expect("cannot handle mapping failure");
+        if let Err(error) = self.map_part(p, &mapping, mapping.range) {
+            // The first parts can be mapped already.
+            for range in self.without_overlays(mapping.range) {
+                p.unmap_range(range.start(), range.len()).ok();
             }
-
-            // Skip the overlay page.
-            gpa = this_end + HV_PAGE_SIZE;
+            return Err(error);
         }
-
+        self.add_changed(mapping.range);
         self.mappings.insert(index, mapping);
+        Ok(())
     }
 
     fn unmap_range(&mut self, p: &dyn SimpleMemoryMap, gpa: u64, len: u64) {
@@ -661,27 +767,11 @@ impl EmulatedOverlayState {
             assert!(range.contains(&mapping.range));
         }
 
-        let mut gpa = range.start();
-        let end = range.end();
-        while gpa < end {
-            let o_index = self
-                .overlays
-                .binary_search_by_key(&gpa, |o| o.gpa)
-                .unwrap_or_else(|e| e);
-            let this_end = self
-                .overlays
-                .get(o_index)
-                .map(|o| std::cmp::min(o.gpa, end))
-                .unwrap_or(end);
-
-            if this_end > gpa {
-                p.unmap_range(gpa, this_end - gpa)
-                    .expect("cannot handle unmap failure");
-            }
-
-            // Skip the overlay page.
-            gpa = this_end + HV_PAGE_SIZE;
+        for range in self.without_overlays(range) {
+            p.unmap_range(range.start(), range.len())
+                .expect("cannot handle unmap failure");
         }
+        self.add_changed(range);
     }
 
     fn add_overlay_page(&mut self, p: &dyn SimpleMemoryMap, overlay: Overlay) -> bool {
@@ -692,17 +782,9 @@ impl EmulatedOverlayState {
 
         // N.B. This may atomically replace part of an existing mapping (but not
         //      an existing overlay, which is checked above).
-        unsafe {
-            p.map_range(
-                None,
-                overlay.mem.as_ptr() as *mut u8,
-                HV_PAGE_SIZE as usize,
-                overlay.gpa,
-                overlay.writable,
-                overlay.executable,
-            )
+        self.map_overlay(p, &overlay)
             .expect("cannot handle mapping failure");
-        }
+        self.add_changed(overlay.range());
 
         self.overlays.insert(index, overlay);
         true
@@ -715,38 +797,19 @@ impl EmulatedOverlayState {
             .map_err(|_| panic!("overlay must be mapped: {gpa} {:?}", self.overlays))
             .unwrap();
 
-        let _overlay = self.overlays.remove(index);
+        let overlay = self.overlays.remove(index);
+        let page = overlay.range();
 
         // Remap the old page.
-        let mut remapped = false;
-        let mapping_index = self
-            .mappings
-            .binary_search_by_key(&gpa, |m| m.range.end() - 1)
-            .unwrap_err();
-        if let Some(mapping) = self.mappings.get(mapping_index) {
-            if gpa >= mapping.range.start() && gpa < mapping.range.end() {
-                unsafe {
-                    p.map_range(
-                        None,
-                        mapping
-                            .data
-                            .wrapping_add((gpa - mapping.range.start()) as usize),
-                        HV_PAGE_SIZE as usize,
-                        gpa,
-                        mapping.writable,
-                        mapping.executable,
-                    )
-                    .expect("cannot handle mapping failure");
-                }
-
-                remapped = true;
-            }
-        }
-
-        if !remapped {
+        let mapping = self.mappings.iter().find(|m| m.range.contains(&page));
+        if let Some(mapping) = mapping {
+            self.map_part(p, mapping, page)
+                .expect("cannot handle mapping failure");
+        } else {
             p.unmap_range(gpa, HV_PAGE_SIZE)
                 .expect("cannot handle unmap failure");
         }
+        self.add_changed(page);
     }
 }
 
