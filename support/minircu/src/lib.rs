@@ -70,6 +70,34 @@
 //! }
 //! ```
 //!
+//! ## Asymmetric fences
+//!
+//! Some code needs a memory barrier between a write and a read, but only to
+//! synchronize with an event that is rare. [`asymmetric_fence_light`] and
+//! [`asymmetric_fence_heavy`] move the cost to the rare side, as this crate does for
+//! its own critical sections:
+//!
+//! ```rust
+//! use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+//!
+//! static DATA: AtomicU64 = AtomicU64::new(0);
+//! static OBSERVED: AtomicBool = AtomicBool::new(false);
+//!
+//! /// Returns whether an observer needs to know about this write.
+//! fn write(value: u64) -> bool {
+//!     DATA.store(value, Relaxed);
+//!     minircu::asymmetric_fence_light();
+//!     OBSERVED.load(Relaxed)
+//! }
+//!
+//! /// Each write that is not in the result returns `true`.
+//! fn start_to_observe() -> u64 {
+//!     OBSERVED.store(true, Relaxed);
+//!     minircu::asymmetric_fence_heavy();
+//!     DATA.load(Relaxed)
+//! }
+//! ```
+//!
 //! ## Gotchas
 //!
 //! * Avoid blocking or long-running operations in critical sections as they can
@@ -123,6 +151,25 @@ use std::thread::LocalKey;
 use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
+
+/// Orders the memory accesses of this thread before the call against the ones after
+/// it, for all threads that call [`asymmetric_fence_heavy`].
+///
+/// A pair of a light and a heavy fence has the same effect as two calls of
+/// [`fence`] with [`SeqCst`]. Two light fences have no effect on each other.
+///
+/// On Windows and Linux, this only restricts the compiler.
+#[inline]
+pub fn asymmetric_fence_light() {
+    sys::access_fence(SeqCst);
+}
+
+/// The counterpart of [`asymmetric_fence_light`]. This interrupts all processors
+/// that run a thread of this process, so it is expensive.
+pub fn asymmetric_fence_heavy() {
+    fence(SeqCst);
+    sys::membarrier();
+}
 
 /// Defines a new RCU domain, which can be synchronized with separately from
 /// other domains.
