@@ -93,7 +93,7 @@ mod tests {
     }
 }
 
-// The traces of `loom` do not work with `test_with_tracing`.
+// `loom` does not work with `test_with_tracing`.
 // xtask-fmt allow-target-arch dependency
 #[cfg(all(test, target_arch = "x86_64"))]
 mod model {
@@ -101,6 +101,7 @@ mod model {
     use loom::sync::Arc;
     use loom::sync::Mutex;
     use std::future::poll_fn;
+    use tracing::subscriber::NoSubscriber;
 
     /// `loom` runs the test with all interleavings of the threads that have few
     /// involuntary switches. If a wakeup is lost, it reports a deadlock.
@@ -108,7 +109,7 @@ mod model {
     fn loom_no_wakeup_is_lost() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
-        builder.check(|| {
+        let model = || {
             let gate = Arc::new(Mutex::new(Waiters::default()));
             let waiters = [(); 2].map(|()| {
                 let gate = gate.clone();
@@ -126,6 +127,9 @@ mod model {
             for waiter in waiters {
                 waiter.join().unwrap();
             }
-        });
+        };
+        // If all tests share a process, there can be a subscriber. It does not support
+        // the threads of `loom`.
+        tracing::subscriber::with_default(NoSubscriber::new(), || builder.check(model));
     }
 }
