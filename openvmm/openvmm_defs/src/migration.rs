@@ -33,6 +33,43 @@ pub struct StartMigration {
     pub settings: VmSettings,
 }
 
+/// When the source stops the VM for the rest of the transfer.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
+pub struct ReadinessPolicy {
+    /// The VM stops as soon as the rest needs at most this time.
+    pub target_transfer: Duration,
+    /// How often the source tries to reach the target while the VM runs. 0: the VM
+    /// stops before its memory is sent.
+    pub max_passes: u32,
+    /// How long the source tries this.
+    pub max_brownout: Option<Duration>,
+    /// What happens if a limit is reached before the target.
+    pub not_ready_action: NotReadyAction,
+    /// The attempt ends if a limit is reached, and the rest needs longer.
+    pub max_transfer: Option<Duration>,
+}
+
+impl Default for ReadinessPolicy {
+    fn default() -> Self {
+        Self {
+            target_transfer: Duration::from_millis(200),
+            max_passes: 10,
+            max_brownout: None,
+            not_ready_action: NotReadyAction::StartBlackout,
+            max_transfer: None,
+        }
+    }
+}
+
+/// What happens if a VM changes its memory so fast that the target is not reached.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
+pub enum NotReadyAction {
+    /// The VM stops anyway.
+    StartBlackout,
+    /// The attempt ends, and the VM continues.
+    Abort,
+}
+
 /// Starts one migration attempt in the VM worker.
 #[derive(Debug, MeshPayload)]
 pub struct StartMigrationParams {

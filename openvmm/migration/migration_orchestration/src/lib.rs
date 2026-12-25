@@ -20,6 +20,7 @@ mod source;
 mod tests;
 #[cfg_attr(not(test), expect(dead_code, reason = "only the decisions use it yet"))]
 mod transfer;
+mod vm;
 
 pub use destination::MigratedVm;
 pub use destination::run_destination;
