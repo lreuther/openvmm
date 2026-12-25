@@ -159,6 +159,10 @@ migration_client destination --rpc /tmp/b.sock --listen 127.0.0.1:47000 \
 migration_client source --rpc /tmp/a.sock --connect 127.0.0.1:47000
 ```
 
+Both clients print how long the VM did not run. With the option
+`--verify-checksums` of the command `source`, the nodes compare the complete guest
+memory before the VM runs on the destination.
+
 The commands `status`, `cancel` and `finalize` inspect and end a migration by
 hand. The exit code tells whether the VM moved, see `migration_client --help`.
 

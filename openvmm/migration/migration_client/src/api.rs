@@ -7,7 +7,6 @@ use crate::passing::Registration;
 use anyhow::Context as _;
 use mesh_rpc::service::Code;
 use mesh_rpc::service::Status;
-use migration_transport_defs::Role;
 use migration_transport_defs::tcp::TcpConnectionSet;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
@@ -48,7 +47,7 @@ pub struct Timeouts {
     /// How long the other node can be silent
     #[clap(long, value_name = "MS")]
     pub peer_ms: Option<u32>,
-    /// How long the other node can take for one step
+    /// How long one step can take
     #[clap(long, value_name = "MS")]
     pub step_ms: Option<u32>,
 }
@@ -58,10 +57,12 @@ pub struct Timeouts {
 pub struct StartParameters {
     /// Identifies the attempt on both nodes.
     pub migration_id: String,
-    /// The connections. They also contain the role of the node.
+    /// The connections.
     pub connections: TcpConnectionSet,
     /// The time limits.
     pub timeouts: Timeouts,
+    /// The role of the node, with its options.
+    pub role: vmservice::start_migration_request::Role,
 }
 
 /// The error of a call.
@@ -244,6 +245,7 @@ impl Vmm {
             migration_id,
             connections,
             timeouts,
+            role,
         } = parameters;
         // An accepted request takes the sockets. Otherwise, they are closed
         // together with the registration.
@@ -259,13 +261,9 @@ impl Vmm {
                 .with_context(|| format!("failed to pass connection {index} to OpenVMM"))?;
             socket_names.push(name);
         }
-        use vmservice::start_migration_request::Role as Options;
         let request = vmservice::StartMigrationRequest {
             migration_id,
-            role: Some(match connections.role {
-                Role::Source => Options::Source(Default::default()),
-                Role::Destination => Options::Destination(Default::default()),
-            }),
+            role: Some(role),
             transport: Some(vmservice::MigrationTransport {
                 backend: Some(vmservice::migration_transport::Backend::Tcp(
                     vmservice::TcpMigrationConnections {

@@ -17,10 +17,7 @@ use vmservice::MigrationPhase;
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
     /// The VM is on the destination now.
-    Moved {
-        /// The time on the destination, in milliseconds since the Unix epoch.
-        blackout_ended_unix_ms: Option<u64>,
-    },
+    Moved,
     /// The VM never ran on the destination, and cannot run there any more.
     NeverRan {
         /// Why it did not run.
@@ -59,7 +56,7 @@ impl Decision {
             return Self::Nothing;
         }
         match destination {
-            Some(Outcome::Moved { .. }) => Self::Stop,
+            Some(Outcome::Moved) => Self::Stop,
             Some(Outcome::NeverRan { .. }) => Self::Resume,
             Some(Outcome::Unknown { .. }) | None => Self::AskOperator,
         }
@@ -75,9 +72,7 @@ mod tests {
     #[test]
     fn source_is_resumed_only_with_proof() {
         let error = String::new;
-        let moved = Outcome::Moved {
-            blackout_ended_unix_ms: None,
-        };
+        let moved = Outcome::Moved;
         let never_ran = Outcome::NeverRan { error: error() };
         let unknown = Outcome::Unknown { error: error() };
         for (destination, expected) in [

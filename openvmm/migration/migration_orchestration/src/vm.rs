@@ -6,6 +6,9 @@
 use futures::future::BoxFuture;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
+use mesh::rpc::Rpc;
+use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::ResumeMigratedVmRpc;
 use thiserror::Error;
 use virt::dirty_tracking::Estimate;
 
@@ -73,4 +76,46 @@ pub enum UnitError {
     /// The unit failed, or it is gone.
     #[error(transparent)]
     Failed(Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// The connection to the owner of the VM.
+///
+/// If the owner drops its side, the VM stops. The attempt then ends, and leaves
+/// all units stopped.
+pub struct Owner {
+    /// The requests of the attempt.
+    pub requests: mesh::Sender<OwnerRequest>,
+    /// The events that the owner forwards. The owner keeps its side as long as the VM
+    /// exists, also after the units have returned.
+    pub events: mesh::Receiver<OwnerEvent>,
+}
+
+/// A request to the owner of the VM.
+///
+/// The orchestration sends a request before it reports the result to the
+/// controller. The owner must therefore process all requests before the next
+/// message of the controller.
+#[derive(Debug)]
+pub enum OwnerRequest {
+    /// Returns an error if the guest changed its power state. The VM is stopped,
+    /// so the answer is final. It includes the events that the owner has already
+    /// sent. Only used on the source.
+    CheckGuest(Rpc<(), Result<(), MigrationError>>),
+    /// The VM stays on this node, and the attempt does not control its units any
+    /// more. All units run or all are stopped, unless one of them failed.
+    UnitsReturned,
+    /// The VM cannot run on this node, so its owner must end. Only used on the
+    /// destination.
+    Unusable(MigrationError),
+}
+
+/// An event of the owner of the VM.
+#[derive(Debug)]
+pub enum OwnerEvent {
+    /// The guest changed its power state. Only used on the source.
+    Halted(MigrationError),
+    /// The client wants to run the VM on this node.
+    Resume(ResumeMigratedVmRpc),
+    /// Shows the state of the attempt.
+    Inspect(inspect::Deferred),
 }

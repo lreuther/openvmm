@@ -136,6 +136,10 @@ disk_vhdmp.workspace = true
 [build-dependencies]
 build_rs_guest_arch.workspace = true
 
+[dev-dependencies]
+migration_orchestration.workspace = true
+test_with_tracing.workspace = true
+
 [lints]
 workspace = true
 

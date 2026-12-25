@@ -66,6 +66,9 @@ enum Command {
         vm: VmOptions,
         #[clap(flatten)]
         timeouts: Timeouts,
+        /// Do not check that each page of the guest memory arrives
+        #[clap(long)]
+        no_verify_pages: bool,
     },
     /// Move the VM of this node
     Source {
@@ -86,6 +89,9 @@ enum Command {
         /// operator must decide
         #[clap(long, value_name = "SECONDS", default_value = "120")]
         outcome_timeout: u64,
+        /// Compare checksums of the guest memory. This extends the blackout
+        #[clap(long)]
+        verify_checksums: bool,
     },
     /// Show the state of the VM and of its latest migration
     Status {
@@ -229,12 +235,18 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             listen,
             vm,
             timeouts,
+            no_verify_pages,
         } => {
             let vmm = Vmm::new(driver, &endpoint);
             let limits = TcpStreamLimits::default();
             let listener = MigrationListener::bind(Arc::new(driver.clone()), listen, &limits)?;
             print(&format!("listening on {}", listener.local_addr()));
-            workflow::run_destination(driver, &vmm, &listener, vm.config()?, timeouts, print).await
+            let options = vmservice::MigrationDestinationOptions {
+                verify_received_pages: no_verify_pages.then_some(false),
+            };
+            let config = vm.config()?;
+            workflow::run_destination(driver, &vmm, &listener, config, timeouts, options, print)
+                .await
         }
         Command::Source {
             endpoint,
@@ -243,6 +255,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             id,
             timeouts,
             outcome_timeout,
+            verify_checksums,
         } => {
             let vmm = Vmm::new(driver, &endpoint);
             let options = SourceOptions {
@@ -252,6 +265,9 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
                 },
                 connections,
                 timeouts,
+                options: vmservice::MigrationSourceOptions {
+                    verify_memory_checksums: verify_checksums,
+                },
                 outcome_timeout: Duration::from_secs(outcome_timeout),
             };
             workflow::run_source(driver, &vmm, connect, options, print).await
@@ -319,6 +335,9 @@ fn describe_status(properties: &vmservice::PropertiesVmResponse) -> String {
         ("vm_has_run", status.vm_has_run.to_string()),
     ] {
         text += &format!("\n{name}: {value}");
+    }
+    if let Some(time) = &status.blackout_time {
+        text += &format!("\n{}", workflow::describe_blackout(time));
     }
     if let Some(error) = &status.error {
         text += &format!("\nerror: {}", describe_error(error));

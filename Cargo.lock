@@ -5118,7 +5118,9 @@ dependencies = [
  "test_with_tracing",
  "thiserror 2.0.16",
  "tracing",
+ "unicycle",
  "virt",
+ "vm_resource",
 ]
 
 [[package]]
@@ -6768,6 +6770,7 @@ dependencies = [
  "hyperv_ic",
  "hypervisor_resources",
  "mesh_worker",
+ "migration_orchestration",
  "missing_dev",
  "net_backend",
  "net_consomme",
@@ -6785,6 +6788,7 @@ dependencies = [
  "serial_pl011",
  "serial_socket",
  "storvsp",
+ "test_with_tracing",
  "tpm_device",
  "uidevices",
  "vhost_user_frontend",
@@ -11201,6 +11205,7 @@ dependencies = [
  "linkme",
  "mesh",
  "pal_async",
+ "parking_lot",
  "thiserror 2.0.16",
 ]
 

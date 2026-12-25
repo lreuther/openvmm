@@ -160,6 +160,10 @@ that you received. No event is lost if a connection breaks. The events of the
 latest attempt stay available until another attempt starts, another VM is
 created, or the process ends.
 
+**Blackout time.** After the VM runs again, the status of both nodes contains how
+long it did not run. The source reports the event `PEER_BLACKOUT_ENDED` when the
+VM runs on the destination.
+
 **Early `RESUME`.** You can send `RESUME` to the destination at any time after
 `StartMigration`. It takes effect as soon as the transfer has succeeded. Only
 `CancelMigration` revokes it. A deadline ends only the wait.

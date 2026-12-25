@@ -4,7 +4,6 @@
 //! Types for live migration that the VM controller, the VM worker, and the
 //! orchestration share.
 
-use memory_range::MemoryRange;
 use mesh::CancelContext;
 use mesh::MeshPayload;
 use mesh::payload::Protobuf;
@@ -31,6 +30,11 @@ pub struct StartMigration {
     pub step_timeout: Option<Duration>,
     /// The settings of the VM that must be equal on both nodes.
     pub settings: VmSettings,
+    /// Source: compare the complete memory of both nodes before the VM runs on
+    /// the destination.
+    pub verify_memory_checksums: bool,
+    /// Destination: check that each page arrived.
+    pub verify_received_pages: bool,
 }
 
 /// When the source stops the VM for the rest of the transfer.
@@ -76,8 +80,8 @@ pub struct StartMigrationParams {
     pub request: StartMigration,
     /// Cancelled by the controller, also if the controller terminates.
     pub cancel: CancelContext,
-    /// The worker drops the sender when it has nothing more to report.
-    pub events: mesh::Sender<MigrationEvent>,
+    /// The worker drops the sender at the end of the attempt.
+    pub reports: mesh::Sender<MigrationReport>,
 }
 
 /// Settings of the VM that the main process knows. The worker adds what it
@@ -144,6 +148,19 @@ pub enum MigrationEventKind {
     /// The VM is in the state from before the migration, on this node.
     BlackoutEnded {
         running: bool,
+        /// Not set if the VM was paused.
+        time: Option<BlackoutTime>,
+    },
+    /// The VM runs on the other node.
+    PeerBlackoutEnded {
+        time: Option<BlackoutTime>,
+    },
+    /// The attempt has ended, and the VM stays on this node. The last event.
+    AttemptEnded,
+    /// The VM cannot run on this node, and the worker ends. The last event.
+    WorkerEnds {
+        /// Whether a virtual processor can have run on this node.
+        processors_ran: bool,
     },
 }
 
@@ -361,34 +378,4 @@ numbered_enum! {
         WatchdogTimeout = 5,
         DebugStop = 6,
     }
-}
-
-/// Requests of the source orchestration to the owner of the VM.
-#[derive(Debug, MeshPayload)]
-pub enum SourceRequest {
-    /// Stops the VM. Fails if the guest changed its power state.
-    Stop(Rpc<(), Result<(), MigrationError>>),
-    /// Saves the state of the stopped VM.
-    Save(Rpc<(), Result<SavedVm, MigrationError>>),
-    /// Releases all external resources of the stopped VM.
-    Release(Rpc<(), Result<(), MigrationError>>),
-    /// Ends the attempt without a transfer. Runs the VM again if the attempt
-    /// stopped it. Returns whether the attempt did this.
-    Continue(Rpc<(), bool>),
-}
-
-/// The state of a stopped VM without its memory.
-#[derive(Debug, MeshPayload)]
-pub struct SavedVm {
-    /// The encoded state of the devices and processors.
-    pub state: Vec<u8>,
-    /// Whether the VM ran before it was stopped for the migration.
-    pub running: bool,
-}
-
-/// What the orchestration needs to know about the VM.
-#[derive(Debug, Clone)]
-pub struct VmMemory {
-    pub ram: Vec<MemoryRange>,
-    pub processors: u32,
 }

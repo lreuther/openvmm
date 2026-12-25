@@ -15,6 +15,7 @@ guestmem.workspace = true
 inspect = { workspace = true, features = ["std", "defer"] }
 memory_range = { workspace = true, features = ["mesh"] }
 virt.workspace = true
+vm_resource.workspace = true
 
 mesh.workspace = true
 open_enum.workspace = true
@@ -23,6 +24,7 @@ futures.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unicycle.workspace = true
 
 [dev-dependencies]
 migration_transport_loopback.workspace = true

@@ -150,3 +150,22 @@ vm_resource::register_static_resolvers! {
     #[cfg(all(target_os = "macos", guest_arch = "aarch64", guest_is_native, feature = "virt_hvf"))]
     hypervisor_resolvers::hvf::HvfResolver,
 }
+
+#[cfg(test)]
+mod tests {
+    use test_with_tracing::test;
+
+    /// A new component must be added to the list of the migration, or to the list
+    /// of the components that cannot migrate.
+    #[test]
+    fn each_component_is_classified_for_migration() {
+        let resources = vm_resource::static_resources();
+        assert!(resources.len() > 50, "the resolvers are not linked");
+        let unknown = resources
+            .iter()
+            .filter(|resource| !migration_orchestration::is_classified(resource))
+            .map(|resource| resource.to_string())
+            .collect::<Vec<_>>();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+}
