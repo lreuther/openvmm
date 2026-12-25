@@ -3,21 +3,21 @@
 
 //! The source of a migration.
 
-use crate::protocol::Hello;
-use crate::protocol::MEMORY_CHUNK;
-use crate::protocol::Prepare;
-use crate::protocol::Reply;
-use crate::protocol::Request;
-use crate::protocol::STATE_CHUNK;
-use crate::session::COMPARISON_STEP;
-use crate::session::CONNECTION_STEP;
-use crate::session::Channels;
-use crate::session::Control;
-use crate::session::Session;
-use crate::session::Timeouts;
-use crate::session::cancelled;
-use crate::session::decode;
-use crate::session::encode;
+use super::protocol::Hello;
+use super::protocol::MEMORY_CHUNK;
+use super::protocol::Prepare;
+use super::protocol::Reply;
+use super::protocol::Request;
+use super::protocol::STATE_CHUNK;
+use super::session::COMPARISON_STEP;
+use super::session::CONNECTION_STEP;
+use super::session::Channels;
+use super::session::Control;
+use super::session::Session;
+use super::session::Timeouts;
+use super::session::cancelled;
+use super::session::decode;
+use super::session::encode;
 use futures::FutureExt;
 use guestmem::GuestMemory;
 use mesh::CancelContext;

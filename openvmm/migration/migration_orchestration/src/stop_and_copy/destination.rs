@@ -3,25 +3,25 @@
 
 //! The destination of a migration.
 
-use crate::protocol::CONTROL_CHANNEL;
-use crate::protocol::Hello;
-use crate::protocol::MAX_STATE;
-use crate::protocol::MEMORY_CHANNEL;
-use crate::protocol::MEMORY_HEADER;
-use crate::protocol::Prepare;
-use crate::protocol::Reply;
-use crate::protocol::Request;
-use crate::protocol::STATE_CHANNEL;
-use crate::session::COMPARISON_STEP;
-use crate::session::CONNECTION_STEP;
-use crate::session::Channels;
-use crate::session::Control;
-use crate::session::Session;
-use crate::session::Timeouts;
-use crate::session::cancelled;
-use crate::session::decode;
-use crate::session::encode;
-use crate::session::incompatible;
+use super::protocol::CONTROL_CHANNEL;
+use super::protocol::Hello;
+use super::protocol::MAX_STATE;
+use super::protocol::MEMORY_CHANNEL;
+use super::protocol::MEMORY_HEADER;
+use super::protocol::Prepare;
+use super::protocol::Reply;
+use super::protocol::Request;
+use super::protocol::STATE_CHANNEL;
+use super::session::COMPARISON_STEP;
+use super::session::CONNECTION_STEP;
+use super::session::Channels;
+use super::session::Control;
+use super::session::Session;
+use super::session::Timeouts;
+use super::session::cancelled;
+use super::session::decode;
+use super::session::encode;
+use super::session::incompatible;
 use futures::FutureExt;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;

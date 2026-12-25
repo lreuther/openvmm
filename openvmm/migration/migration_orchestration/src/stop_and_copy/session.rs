@@ -3,16 +3,16 @@
 
 //! What both nodes have in common: setup, control messages, and errors.
 
-use crate::protocol::CONTROL_CHANNEL;
-use crate::protocol::ErrorDetails;
-use crate::protocol::MAX_CONTROL;
-use crate::protocol::MEMORY_CHANNEL;
-use crate::protocol::MEMORY_CHUNK;
-use crate::protocol::MEMORY_HEADER;
-use crate::protocol::MEMORY_WINDOW;
-use crate::protocol::SIGNAL_ERROR;
-use crate::protocol::STATE_CHANNEL;
-use crate::protocol::STATE_CHUNK;
+use super::protocol::CONTROL_CHANNEL;
+use super::protocol::ErrorDetails;
+use super::protocol::MAX_CONTROL;
+use super::protocol::MEMORY_CHANNEL;
+use super::protocol::MEMORY_CHUNK;
+use super::protocol::MEMORY_HEADER;
+use super::protocol::MEMORY_WINDOW;
+use super::protocol::SIGNAL_ERROR;
+use super::protocol::STATE_CHANNEL;
+use super::protocol::STATE_CHUNK;
 use guestmem::GuestMemory;
 use mesh::CancelContext;
 use mesh::payload::Protobuf;
