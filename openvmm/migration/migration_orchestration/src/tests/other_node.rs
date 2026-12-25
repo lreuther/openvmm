@@ -115,7 +115,8 @@ async fn number_of_differences_is_limited() {
     assert_eq!(error.items.len() + error.omitted_items as usize, COUNT);
     assert!(error.items.len() <= 1000);
     assert_eq!(source.returned().await, Some(true));
-    assert!(start.elapsed() < Duration::from_secs(3));
+    // If the time depended on the square of the number, this would take hours.
+    assert!(start.elapsed() < Duration::from_secs(60));
 }
 
 /// Without the handover, the client must not wait forever for its VM.

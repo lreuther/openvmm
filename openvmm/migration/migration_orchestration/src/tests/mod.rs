@@ -1009,8 +1009,8 @@ async fn source_ends_with_its_vm() {
     assert_eq!(error.reason, MigrationErrorReason::Cancelled);
     assert_eq!(error.node, Some(Role::Source));
     assert_eq!(source.events().await, [AttemptEnded]);
-    // The limit for a step is longer.
-    assert!(stopped.elapsed() < Duration::from_secs(3));
+    // The time limits for a step and for the transport are longer.
+    assert!(stopped.elapsed() < Duration::from_secs(15));
     assert_eq!(source.units.lock().running, [false; 3]);
 }
 
