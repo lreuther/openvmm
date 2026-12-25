@@ -27,8 +27,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
-use write_log::LockDuration;
-use write_log::LockedWrites;
+use write_log::HeldWrites;
+use write_log::IoWrites;
+use write_log::LockedMemory;
 use write_log::WriteLog;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
@@ -1402,6 +1403,9 @@ struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
     /// Cached backing capabilities for hot zero-copy paths.
     supports_kernel_lock: bool,
     supports_user_lock: bool,
+    /// The different logs of the regions.
+    #[cfg(feature = "write_log")]
+    write_logs: Vec<Arc<WriteLog>>,
     imp: T,
 }
 
@@ -1522,6 +1526,18 @@ impl MemoryRegion {
         if let Some(log) = self.write_log() {
             cached::with_access(|scope| log.mark(scope, address, len));
         }
+    }
+
+    /// Returns each log of the regions once.
+    #[cfg(feature = "write_log")]
+    fn write_logs(regions: &[Self]) -> Vec<Arc<WriteLog>> {
+        let mut logs = Vec::<Arc<WriteLog>>::new();
+        for log in regions.iter().filter_map(Self::write_log) {
+            if !logs.iter().any(|known| Arc::ptr_eq(known, log)) {
+                logs.push(log.clone());
+            }
+        }
+        logs
     }
 
     /// Always `None` without the feature `write_log`, so that the compiler can
@@ -1675,6 +1691,8 @@ impl GuestMemory {
                     region_mask: !0 >> 1,
                     region_bits: 63, // right shift of 64 isn't valid, so restrict the space
                 },
+                #[cfg(feature = "write_log")]
+                write_logs: MemoryRegion::write_logs(&regions),
                 regions,
                 allocated,
                 supports_kernel_lock,
@@ -1778,6 +1796,8 @@ impl GuestMemory {
         let inner = GuestMemoryInner {
             debug_name: debug_name.into(),
             region_def,
+            #[cfg(feature = "write_log")]
+            write_logs: MemoryRegion::write_logs(&regions),
             regions,
             imp,
             allocated: false,
@@ -2491,18 +2511,21 @@ impl GuestMemory {
             }
             let mut lock = PendingPageLock::acquire(&self.inner, gpns, with_kernel_access)?;
             let mut pages = Vec::with_capacity(gpns.len());
-            let mut writes = LockedRegions(Vec::new());
+            let logs = self.inner.write_logs(access);
+            let mut memory = LockedMemory::default();
             for &gpn in gpns {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 let page = self.probe_page_for_lock(access, with_kernel_access, gpa)?;
-                let (region, ..) = self.inner.region(gpa, PAGE_SIZE64)?;
-                writes.add(access, region, page, PAGE_SIZE);
+                if !logs.is_empty() {
+                    memory.add(page.cast(), PAGE_SIZE);
+                }
                 pages.push(PagePtr(page));
             }
+            let logs = logs.iter();
             Ok(LockedPages {
                 pages: pages.into_boxed_slice(),
                 gpns: lock.gpns.take(),
-                writes: writes.announce(LockDuration::Unlimited),
+                writes: logs.map(|log| HeldWrites::new(log, &memory)).collect(),
                 mem: self.inner.clone(),
             })
         })
@@ -2533,8 +2556,9 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// Gets a slice of guest memory assuming the memory was already locked and
-    /// probed for `access`, as in [`GuestMemory::lock_range`].
+    /// Gets a slice of guest memory, which is at `offset` in `region`, assuming the
+    /// memory was already locked and probed for `access`, as in
+    /// [`GuestMemory::lock_range`].
     ///
     /// This is dangerous--if the pages have not been locked, then it could
     /// cause an access violation or guest memory corruption.
@@ -2543,15 +2567,14 @@ impl GuestMemory {
     /// in this process. Even if there is an access violation, the underlying VA
     /// space is known to be reserved.
     ///
-    /// Panics if the requested buffer is out of range or not accessible for
-    /// `access`.
+    /// Panics if the requested buffer is not accessible for `access`.
     fn dangerous_access_pre_locked_memory(
         &self,
         access: AccessType,
+        (region, offset): (&MemoryRegion, u64),
         gpa: u64,
         len: usize,
     ) -> &[AtomicU8] {
-        let (region, offset, _) = self.inner.region(gpa, len as u64).unwrap();
         let addr = self
             .mapping_range(access, (region, offset), gpa, len)
             .unwrap()
@@ -2694,19 +2717,28 @@ impl GuestMemory {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 self.probe_page_for_lock(access, true, gpa)?;
             }
-            let mut writes = LockedRegions(Vec::new());
+            let logs = self.inner.write_logs(access);
+            let mut writes = (!logs.is_empty()).then(|| IoWrites::new(logs));
             for range in paged_range.ranges() {
                 let range = range.map_err(GuestMemoryBackingError::gpn)?;
                 let len = range.len() as usize;
-                let memory = self.dangerous_access_pre_locked_memory(access, range.start, len);
-                let (region, ..) = self.inner.region(range.start, len as u64)?;
-                writes.add(access, region, memory.as_ptr(), len);
+                let (region, offset, _) = self.inner.region(range.start, len as u64)?;
+                let memory = self.dangerous_access_pre_locked_memory(
+                    access,
+                    (region, offset),
+                    range.start,
+                    len,
+                );
+                if let Some(writes) = &mut writes {
+                    writes.memory.add(memory.as_ptr().cast(), len);
+                }
                 locked_range.push_sub_range(memory);
             }
             Ok(LockedRangeImpl {
                 mem: &self.inner,
                 gpns: lock.gpns.take(),
-                writes: writes.announce(LockDuration::Io),
+                #[cfg(feature = "write_log")]
+                writes,
                 inner: locked_range,
             })
         })
@@ -2743,6 +2775,16 @@ impl RegionDefinition {
 }
 
 impl GuestMemoryInner {
+    /// Returns the logs that must know about a lock.
+    fn write_logs(&self, access: AccessType) -> &[Arc<WriteLog>] {
+        #[cfg(feature = "write_log")]
+        if access == AccessType::Write {
+            return &self.write_logs;
+        }
+        let _ = access;
+        &[]
+    }
+
     fn region(
         &self,
         gpa: u64,
@@ -2798,44 +2840,10 @@ impl Drop for PendingPageLock<'_> {
     }
 }
 
-/// The memory that a lock gives out for writing, for each write log.
-struct LockedRegions(Vec<LockedWrites>);
-
-impl LockedRegions {
-    /// Adds memory in `region`, unless the lock is only for reading.
-    fn add(
-        &mut self,
-        access: AccessType,
-        region: &MemoryRegion,
-        address: *const AtomicU8,
-        len: usize,
-    ) {
-        let Some(log) = region.write_log().filter(|_| access == AccessType::Write) else {
-            return;
-        };
-        if self
-            .0
-            .last()
-            .is_none_or(|last| !Arc::ptr_eq(last.log(), log))
-        {
-            self.0.push(LockedWrites::new(log));
-        }
-        let last = self.0.last_mut().expect("there is a log");
-        last.add(address.cast(), len);
-    }
-
-    fn announce(mut self, duration: LockDuration) -> Vec<LockedWrites> {
-        for writes in &mut self.0 {
-            writes.announce(duration);
-        }
-        self.0
-    }
-}
-
 pub struct LockedPages {
     pages: Box<[PagePtr]>,
     gpns: Option<Box<[u64]>>,
-    writes: Vec<LockedWrites>,
+    writes: Vec<HeldWrites>,
     // maintain a reference to the backing memory
     mem: Arc<GuestMemoryInner>,
 }
@@ -2921,7 +2929,9 @@ pub unsafe trait LockedRange<'a> {
 pub struct LockedRangeImpl<'a, T: LockedRange<'a>> {
     mem: &'a GuestMemoryInner,
     gpns: Option<Box<[u64]>>,
-    writes: Vec<LockedWrites>,
+    /// `None` if the lock is only for reading, or if there is no log.
+    #[cfg(feature = "write_log")]
+    writes: Option<IoWrites<'a>>,
     inner: T,
 }
 
@@ -2938,7 +2948,8 @@ impl<'a, T: LockedRange<'a>> LockedRangeImpl<'a, T> {
 impl<'a, T: LockedRange<'a>> Drop for LockedRangeImpl<'a, T> {
     fn drop(&mut self) {
         // The backing can change the pages after the unlock.
-        self.writes.clear();
+        #[cfg(feature = "write_log")]
+        drop(self.writes.take());
         if let Some(gpns) = &self.gpns {
             self.mem.imp.unlock_gpns(gpns);
         }

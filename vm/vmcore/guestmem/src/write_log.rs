@@ -107,8 +107,7 @@ pub struct WriteLog {
     /// The locks for writing that can exist for a long time. This does not depend
     /// on whether the log is on.
     held: Mutex<HeldPages>,
-    /// The number of locks for an I/O that writes.
-    active_io: AtomicUsize,
+    active_io: IoCounters,
     untracked: UntrackedAccess,
 }
 
@@ -119,13 +118,34 @@ struct HeldPages {
     locks: BTreeMap<u64, Box<[Range<usize>]>>,
 }
 
-/// How long a lock for writing exists.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub(crate) enum LockDuration {
-    /// Until an I/O ends.
-    Io,
-    /// Until its user ends.
-    Unlimited,
+/// The numbers of locks for an I/O that writes. Each I/O changes a counter, also while
+/// the log is off. So the threads use different ones.
+#[derive(Debug, Default)]
+struct IoCounters([IoCounter; IO_COUNTERS]);
+
+const IO_COUNTERS: usize = 32;
+
+/// Two cache lines, because some processors always load both.
+#[derive(Debug, Default)]
+#[repr(align(128))]
+struct IoCounter(AtomicUsize);
+
+impl IoCounters {
+    /// Returns the index of the counter of this thread, which is the same in each log.
+    fn of_this_thread() -> usize {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static INDEX: usize = NEXT.fetch_add(1, Ordering::Relaxed) % IO_COUNTERS;
+        }
+        INDEX.with(|&index| index)
+    }
+
+    fn sum(&self) -> usize {
+        let counters = self.0.iter();
+        counters
+            .map(|counter| counter.0.load(Ordering::Acquire))
+            .sum()
+    }
 }
 
 impl WriteLog {
@@ -138,7 +158,7 @@ impl WriteLog {
             pages: len.div_ceil(PAGE_SIZE64) as usize,
             bits: AtomicPtr::new(null_mut()),
             held: Default::default(),
-            active_io: AtomicUsize::new(0),
+            active_io: Default::default(),
             untracked,
         }
     }
@@ -191,6 +211,30 @@ impl WriteLog {
         }
     }
 
+    /// Marks the pages of a lock after all of its writes have ended.
+    #[cold]
+    fn mark_locked(&self, pages: impl Iterator<Item = Range<usize>>) {
+        with_access(|scope| {
+            if let Some(bits) = self.bits(scope) {
+                pages.for_each(|pages| bits.mark(pages));
+            }
+        });
+    }
+
+    /// Returns the pages of a lock that belong to this log.
+    fn locked_pages(&self, memory: &LockedMemory) -> impl Iterator<Item = Range<usize>> {
+        let mapping = self.base..self.base + self.pages * PAGE_SIZE;
+        let ranges = memory.ranges().filter(move |range| {
+            // A range can combine the memory of two adjacent mappings.
+            !range.is_empty() && range.start < mapping.end && range.end > mapping.start
+        });
+        ranges.map(|range| {
+            let start = range.start.max(self.base) - self.base;
+            let end = range.end - self.base;
+            start / PAGE_SIZE..end.div_ceil(PAGE_SIZE).min(self.pages)
+        })
+    }
+
     /// Returns the pages of a range that is not empty.
     fn pages_at(&self, address: *const u8, len: usize) -> Range<usize> {
         let start = address.addr() - self.base;
@@ -198,89 +242,107 @@ impl WriteLog {
     }
 }
 
-/// The pages that a lock gives out for writing. The lock must drop this when all
-/// writes have ended.
+/// The host addresses that a lock gives out for writing. Many locks for an I/O have
+/// one range, and need no allocation.
+#[derive(Debug, Default)]
+pub(crate) struct LockedMemory {
+    first: Range<usize>,
+    others: Vec<Range<usize>>,
+}
+
+impl LockedMemory {
+    /// Combines adjacent ranges.
+    #[inline]
+    pub fn add(&mut self, address: *const u8, len: usize) {
+        let next = address.addr()..address.addr() + len;
+        let last = self.others.last_mut().unwrap_or(&mut self.first);
+        if last.end == next.start {
+            last.end = next.end;
+        } else if last.start == last.end {
+            *last = next;
+        } else {
+            self.others.push(next);
+        }
+    }
+
+    fn ranges(&self) -> impl Iterator<Item = &Range<usize>> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+}
+
+/// An I/O that can write to locked memory. The lock must create this before anybody
+/// can write, and drop it when all writes have ended.
 #[derive(Debug)]
-pub(crate) struct LockedWrites {
+pub(crate) struct IoWrites<'a> {
+    /// All logs of the memory. This can include some that the I/O does not need.
+    logs: &'a [Arc<WriteLog>],
+    /// The counter in each log. The I/O can end on another thread.
+    counter: usize,
+    pub memory: LockedMemory,
+}
+
+impl<'a> IoWrites<'a> {
+    #[inline]
+    pub fn new(logs: &'a [Arc<WriteLog>]) -> Self {
+        let counter = IoCounters::of_this_thread();
+        for log in logs {
+            log.active_io.0[counter].0.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            logs,
+            counter,
+            memory: Default::default(),
+        }
+    }
+}
+
+impl Drop for IoWrites<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // The order matters, see the module documentation.
+        if is_any_on() {
+            for log in self.logs {
+                log.mark_locked(log.locked_pages(&self.memory));
+            }
+        }
+        for log in self.logs {
+            let counter = &log.active_io.0[self.counter].0;
+            counter.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// As [`IoWrites`], for memory that is locked for a long time.
+#[derive(Debug)]
+pub(crate) struct HeldWrites {
     log: Arc<WriteLog>,
-    pages: Vec<Range<usize>>,
-    state: LockState,
-}
-
-#[derive(Debug)]
-enum LockState {
-    /// Nobody can write yet.
-    Preparing,
-    Io,
     /// The key in the list of held pages.
-    Held(u64),
+    id: u64,
 }
 
-impl LockedWrites {
-    pub fn new(log: &Arc<WriteLog>) -> Self {
+impl HeldWrites {
+    pub fn new(log: &Arc<WriteLog>, memory: &LockedMemory) -> Self {
+        let pages = log.locked_pages(memory).collect();
+        let mut held = log.held.lock();
+        held.next += 1;
+        let id = held.next;
+        held.locks.insert(id, pages);
         Self {
             log: log.clone(),
-            pages: Vec::new(),
-            state: LockState::Preparing,
+            id,
         }
-    }
-
-    pub fn log(&self) -> &Arc<WriteLog> {
-        &self.log
-    }
-
-    /// Adds memory. Combines adjacent ranges.
-    pub fn add(&mut self, address: *const u8, len: usize) {
-        if len == 0 {
-            return;
-        }
-        let next = self.log.pages_at(address, len);
-        match self.pages.last_mut() {
-            Some(last) if last.end == next.start => last.end = next.end,
-            _ => self.pages.push(next),
-        }
-    }
-
-    /// Announces the writes. The lock must call this before anybody can write.
-    pub fn announce(&mut self, duration: LockDuration) {
-        self.state = match duration {
-            LockDuration::Io => {
-                self.log.active_io.fetch_add(1, Ordering::Relaxed);
-                LockState::Io
-            }
-            LockDuration::Unlimited => {
-                let mut held = self.log.held.lock();
-                held.next += 1;
-                let id = held.next;
-                held.locks.insert(id, self.pages.as_slice().into());
-                LockState::Held(id)
-            }
-        };
     }
 }
 
-impl Drop for LockedWrites {
+impl Drop for HeldWrites {
     fn drop(&mut self) {
-        if let LockState::Preparing = self.state {
-            return;
-        }
         // The order matters, see the module documentation.
-        with_access(|scope| {
-            if let Some(bits) = self.log.bits(scope) {
-                for pages in &self.pages {
-                    bits.mark(pages.clone());
-                }
-            }
-        });
-        match self.state {
-            LockState::Preparing => {}
-            LockState::Io => {
-                self.log.active_io.fetch_sub(1, Ordering::Release);
-            }
-            LockState::Held(id) => {
-                self.log.held.lock().locks.remove(&id);
-            }
+        let mut held = self.log.held.lock();
+        if is_any_on() {
+            let pages = &held.locks[&self.id];
+            self.log.mark_locked(pages.iter().cloned());
         }
+        held.locks.remove(&self.id);
     }
 }
 
@@ -360,7 +422,7 @@ impl WriteLogSession {
     /// Returns the number of locks for an I/O that writes. If this is 0, all their
     /// pages are marked.
     pub fn active_io(&self) -> usize {
-        self.log.active_io.load(Ordering::Acquire)
+        self.log.active_io.sum()
     }
 }
 
@@ -791,6 +853,67 @@ mod access_tests {
             ],
             [0; 3]
         );
+    }
+
+    #[test]
+    fn locks_inform_each_log() {
+        const REGION: u64 = 2 * PAGES as u64;
+        let backings = [LoggedMemory::new(), LoggedMemory::new()];
+        let regions = backings.iter().cloned().map(Some).collect();
+        let memory = GuestMemory::new_multi_region("test", REGION * PAGE, regions).unwrap();
+        let sessions = backings.each_ref().map(|b| b.log.start().unwrap());
+        let marked = || {
+            sessions.each_ref().map(|session| {
+                let mut pages = PageBitmap::default();
+                session.take(Block::containing(0), &mut pages);
+                pages.runs().collect::<Vec<_>>()
+            })
+        };
+        let gpns = [1, 2, REGION + 3, 5];
+        let range = PagedRange::new(0, 4 * PAGE_SIZE, &gpns).unwrap();
+        let locked = Locked(Vec::new());
+        let io = memory.lock_range(AccessType::Write, range, locked).unwrap();
+        assert_eq!(
+            sessions.each_ref().map(|session| session.active_io()),
+            [1; 2]
+        );
+        drop(io);
+        assert_eq!(
+            sessions.each_ref().map(|session| session.active_io()),
+            [0; 2]
+        );
+        assert_eq!(marked(), [vec![1..3, 5..6], vec![3..4]]);
+        let held = memory.lock_user_gpns(AccessType::Write, &gpns).unwrap();
+        assert_eq!(
+            sessions.each_ref().map(|session| session.held_pages()),
+            [3, 1]
+        );
+        drop(held);
+        assert_eq!(marked(), [vec![1..3, 5..6], vec![3..4]]);
+    }
+
+    /// The final query must find each I/O, also if it ends on another thread.
+    #[test]
+    fn io_is_counted_until_it_ends() {
+        let backing = LoggedMemory::new();
+        let memory = GuestMemory::new("test", backing.clone());
+        let session = backing.log.start().unwrap();
+        let lock = |gpn| {
+            let gpns = [gpn];
+            let range = PagedRange::new(0, PAGE_SIZE, &gpns).unwrap();
+            let locked = Locked(Vec::new());
+            memory.lock_range(AccessType::Write, range, locked).unwrap()
+        };
+        let mut locks = std::thread::scope(|scope| {
+            let threads = [1, 2, 3].map(|gpn| scope.spawn(move || lock(gpn)));
+            Vec::from(threads.map(|thread| thread.join().unwrap()))
+        });
+        while !locks.is_empty() {
+            assert_eq!(session.active_io(), locks.len());
+            locks.pop();
+        }
+        assert_eq!(session.active_io(), 0);
+        assert_eq!(session.count(), 3);
     }
 
     /// Threads write while the log starts. The caller of `start` must see each write
