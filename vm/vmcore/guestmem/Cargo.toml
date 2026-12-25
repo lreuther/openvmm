@@ -20,6 +20,7 @@ sparse_mmap.workspace = true
 minircu.workspace = true
 trycopy.workspace = true
 
+parking_lot.workspace = true
 thiserror.workspace = true
 zerocopy = { workspace = true, features = ["alloc"] }
 
@@ -29,7 +30,6 @@ harness = false
 
 [dev-dependencies]
 criterion.workspace = true
-parking_lot.workspace = true
 test_with_tracing.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]

@@ -27,6 +27,8 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
+use write_log::LockDuration;
+use write_log::LockedWrites;
 use write_log::WriteLog;
 use zerocopy::FromBytes;
 use zerocopy::Immutable;
@@ -2476,14 +2478,18 @@ impl GuestMemory {
             }
             let mut lock = PendingPageLock::acquire(&self.inner, gpns, with_kernel_access)?;
             let mut pages = Vec::with_capacity(gpns.len());
+            let mut writes = LockedRegions(Vec::new());
             for &gpn in gpns {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 let page = self.probe_page_for_lock(access, with_kernel_access, gpa)?;
+                let (region, ..) = self.inner.region(gpa, PAGE_SIZE64)?;
+                writes.add(access, region, page, PAGE_SIZE);
                 pages.push(PagePtr(page));
             }
             Ok(LockedPages {
                 pages: pages.into_boxed_slice(),
                 gpns: lock.gpns.take(),
+                writes: writes.announce(LockDuration::Unlimited),
                 mem: self.inner.clone(),
             })
         })
@@ -2675,17 +2681,19 @@ impl GuestMemory {
                 let gpa = gpn_to_gpa(gpn).map_err(GuestMemoryBackingError::gpn)?;
                 self.probe_page_for_lock(access, true, gpa)?;
             }
+            let mut writes = LockedRegions(Vec::new());
             for range in paged_range.ranges() {
                 let range = range.map_err(GuestMemoryBackingError::gpn)?;
-                locked_range.push_sub_range(self.dangerous_access_pre_locked_memory(
-                    access,
-                    range.start,
-                    range.len() as usize,
-                ));
+                let len = range.len() as usize;
+                let memory = self.dangerous_access_pre_locked_memory(access, range.start, len);
+                let (region, ..) = self.inner.region(range.start, len as u64)?;
+                writes.add(access, region, memory.as_ptr(), len);
+                locked_range.push_sub_range(memory);
             }
             Ok(LockedRangeImpl {
                 mem: &self.inner,
                 gpns: lock.gpns.take(),
+                writes: writes.announce(LockDuration::Io),
                 inner: locked_range,
             })
         })
@@ -2777,15 +2785,52 @@ impl Drop for PendingPageLock<'_> {
     }
 }
 
+/// The memory that a lock gives out for writing, for each write log.
+struct LockedRegions(Vec<LockedWrites>);
+
+impl LockedRegions {
+    /// Adds memory in `region`, unless the lock is only for reading.
+    fn add(
+        &mut self,
+        access: AccessType,
+        region: &MemoryRegion,
+        address: *const AtomicU8,
+        len: usize,
+    ) {
+        let Some(log) = region.write_log().filter(|_| access == AccessType::Write) else {
+            return;
+        };
+        if self
+            .0
+            .last()
+            .is_none_or(|last| !Arc::ptr_eq(last.log(), log))
+        {
+            self.0.push(LockedWrites::new(log));
+        }
+        let last = self.0.last_mut().expect("there is a log");
+        last.add(address.cast(), len);
+    }
+
+    fn announce(mut self, duration: LockDuration) -> Vec<LockedWrites> {
+        for writes in &mut self.0 {
+            writes.announce(duration);
+        }
+        self.0
+    }
+}
+
 pub struct LockedPages {
     pages: Box<[PagePtr]>,
     gpns: Option<Box<[u64]>>,
+    writes: Vec<LockedWrites>,
     // maintain a reference to the backing memory
     mem: Arc<GuestMemoryInner>,
 }
 
 impl Drop for LockedPages {
     fn drop(&mut self) {
+        // The backing can change the pages after the unlock.
+        self.writes.clear();
         if let Some(gpns) = &self.gpns {
             self.mem.imp.unlock_gpns(gpns);
         }
@@ -2863,6 +2908,7 @@ pub unsafe trait LockedRange<'a> {
 pub struct LockedRangeImpl<'a, T: LockedRange<'a>> {
     mem: &'a GuestMemoryInner,
     gpns: Option<Box<[u64]>>,
+    writes: Vec<LockedWrites>,
     inner: T,
 }
 
@@ -2878,6 +2924,8 @@ impl<'a, T: LockedRange<'a>> LockedRangeImpl<'a, T> {
 
 impl<'a, T: LockedRange<'a>> Drop for LockedRangeImpl<'a, T> {
     fn drop(&mut self) {
+        // The backing can change the pages after the unlock.
+        self.writes.clear();
         if let Some(gpns) = &self.gpns {
             self.mem.imp.unlock_gpns(gpns);
         }

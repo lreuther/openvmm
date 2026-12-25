@@ -22,10 +22,21 @@
 //! 4. The mark is in an RCU critical section, which contains the write or starts
 //!    after its end. A write that does not see that the log is on has ended when
 //!    [`WriteLog::start`] returns.
+//!
+//! A lock for writing gives out pointers, so nobody sees the writes. Its pages
+//! count as written when it ends. Until then:
+//!
+//! - Pages that are locked for a long time, e.g. the ring of a VMBus channel, are
+//!   in a list. [`WriteLogSession::take_final`] returns all of them. A lock marks
+//!   its pages first, and then leaves the list. The reader uses the opposite
+//!   order, and thus finds the pages in at least one place.
+//! - A lock for an I/O must have ended before the final query. See
+//!   [`WriteLogSession::active_io`].
 
 use crate::PAGE_SIZE;
 use crate::PAGE_SIZE64;
 use crate::cached::AccessScope;
+use crate::cached::with_access;
 use crate::page_bitmap::BLOCK_PAGES;
 use crate::page_bitmap::Block;
 use crate::page_bitmap::PageBitmap;
@@ -34,12 +45,15 @@ use crate::page_bitmap::RANGE_WORDS;
 use crate::page_bitmap::masks;
 use crate::page_bitmap::ones;
 use memory_range::MemoryRange;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use zerocopy::FromZeros;
 
@@ -56,6 +70,27 @@ pub struct WriteLog {
     /// Null if the log is off. Only valid in an RCU critical section. The
     /// session owns the object.
     bits: AtomicPtr<LogBits>,
+    /// The locks for writing that can exist for a long time. This does not depend
+    /// on whether the log is on.
+    held: Mutex<HeldPages>,
+    /// The number of locks for an I/O that writes.
+    active_io: AtomicUsize,
+}
+
+/// The pages of each lock.
+#[derive(Debug, Default)]
+struct HeldPages {
+    next: u64,
+    locks: BTreeMap<u64, Box<[Range<usize>]>>,
+}
+
+/// How long a lock for writing exists.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum LockDuration {
+    /// Until an I/O ends.
+    Io,
+    /// Until its user ends.
+    Unlimited,
 }
 
 impl WriteLog {
@@ -66,6 +101,8 @@ impl WriteLog {
             base: mapping.as_ptr().addr(),
             pages: len.div_ceil(PAGE_SIZE64) as usize,
             bits: AtomicPtr::new(null_mut()),
+            held: Default::default(),
+            active_io: AtomicUsize::new(0),
         }
     }
 
@@ -90,22 +127,119 @@ impl WriteLog {
 
     /// Marks the pages of a write that has ended.
     #[inline]
-    pub(crate) fn mark(&self, _scope: &AccessScope, address: *const u8, len: usize) {
-        let bits = self.bits.load(Ordering::Acquire);
-        if !bits.is_null() {
-            // SAFETY: the caller is in an RCU critical section. The session that
-            // owns `bits` clears the pointer, and then waits for the end of all
-            // critical sections before it frees the object.
-            let bits = unsafe { &*bits };
+    pub(crate) fn mark(&self, scope: &AccessScope, address: *const u8, len: usize) {
+        if let Some(bits) = self.bits(scope) {
             self.mark_bits(bits, address, len);
         }
+    }
+
+    /// Returns the bits if the log is on.
+    #[inline]
+    fn bits<'a>(&self, _scope: &'a AccessScope) -> Option<&'a LogBits> {
+        let bits = self.bits.load(Ordering::Acquire);
+        // SAFETY: the pointer is null or valid. The caller is in an RCU critical
+        // section, which the reference cannot leave. The session that owns the
+        // object clears the pointer, and then waits for the end of all critical
+        // sections before it frees the object.
+        unsafe { bits.as_ref() }
     }
 
     #[cold]
     fn mark_bits(&self, bits: &LogBits, address: *const u8, len: usize) {
         if len != 0 {
-            let start = address.addr() - self.base;
-            bits.mark(start / PAGE_SIZE..(start + len).div_ceil(PAGE_SIZE));
+            bits.mark(self.pages_at(address, len));
+        }
+    }
+
+    /// Returns the pages of a range that is not empty.
+    fn pages_at(&self, address: *const u8, len: usize) -> Range<usize> {
+        let start = address.addr() - self.base;
+        start / PAGE_SIZE..(start + len).div_ceil(PAGE_SIZE)
+    }
+}
+
+/// The pages that a lock gives out for writing. The lock must drop this when all
+/// writes have ended.
+#[derive(Debug)]
+pub(crate) struct LockedWrites {
+    log: Arc<WriteLog>,
+    pages: Vec<Range<usize>>,
+    state: LockState,
+}
+
+#[derive(Debug)]
+enum LockState {
+    /// Nobody can write yet.
+    Preparing,
+    Io,
+    /// The key in the list of held pages.
+    Held(u64),
+}
+
+impl LockedWrites {
+    pub fn new(log: &Arc<WriteLog>) -> Self {
+        Self {
+            log: log.clone(),
+            pages: Vec::new(),
+            state: LockState::Preparing,
+        }
+    }
+
+    pub fn log(&self) -> &Arc<WriteLog> {
+        &self.log
+    }
+
+    /// Adds memory. Combines adjacent ranges.
+    pub fn add(&mut self, address: *const u8, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let next = self.log.pages_at(address, len);
+        match self.pages.last_mut() {
+            Some(last) if last.end == next.start => last.end = next.end,
+            _ => self.pages.push(next),
+        }
+    }
+
+    /// Announces the writes. The lock must call this before anybody can write.
+    pub fn announce(&mut self, duration: LockDuration) {
+        self.state = match duration {
+            LockDuration::Io => {
+                self.log.active_io.fetch_add(1, Ordering::Relaxed);
+                LockState::Io
+            }
+            LockDuration::Unlimited => {
+                let mut held = self.log.held.lock();
+                held.next += 1;
+                let id = held.next;
+                held.locks.insert(id, self.pages.as_slice().into());
+                LockState::Held(id)
+            }
+        };
+    }
+}
+
+impl Drop for LockedWrites {
+    fn drop(&mut self) {
+        if let LockState::Preparing = self.state {
+            return;
+        }
+        // The order matters, see the module documentation.
+        with_access(|scope| {
+            if let Some(bits) = self.log.bits(scope) {
+                for pages in &self.pages {
+                    bits.mark(pages.clone());
+                }
+            }
+        });
+        match self.state {
+            LockState::Preparing => {}
+            LockState::Io => {
+                self.log.active_io.fetch_sub(1, Ordering::Release);
+            }
+            LockState::Held(id) => {
+                self.log.held.lock().locks.remove(&id);
+            }
         }
     }
 }
@@ -148,9 +282,35 @@ impl WriteLogSession {
         self.bits.take(block, pages);
     }
 
+    /// As [`take`](Self::take), but also adds the pages that are still locked for
+    /// writing. They must not be written any more.
+    pub fn take_final(&self, block: Block, pages: &mut PageBitmap) {
+        let start = block.index() * BLOCK_PAGES;
+        for held in self.log.held.lock().locks.values().flatten() {
+            let held = held.start.max(start)..held.end.min(start + BLOCK_PAGES);
+            if held.start < held.end {
+                pages.insert(held.start - start..held.end - start);
+            }
+        }
+        self.take(block, pages);
+    }
+
     /// Returns the number of marked pages.
     pub fn count(&self) -> u64 {
         self.bits.count()
+    }
+
+    /// Returns the number of pages that are locked for writing for a long time. A
+    /// page counts for each of its locks.
+    pub fn held_pages(&self) -> u64 {
+        let held = self.log.held.lock();
+        held.locks.values().flatten().map(|p| p.len() as u64).sum()
+    }
+
+    /// Returns the number of locks for an I/O that writes. If this is 0, all their
+    /// pages are marked.
+    pub fn active_io(&self) -> usize {
+        self.log.active_io.load(Ordering::Acquire)
     }
 }
 
@@ -275,7 +435,6 @@ impl<W: Word> LogBits<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cached::with_access;
     use std::sync::atomic::AtomicBool;
     use test_with_tracing::test;
 
@@ -405,6 +564,7 @@ mod access_tests {
     use crate::GuestMemory;
     use crate::GuestMemoryAccess;
     use crate::GuestMemoryBackingError;
+    use crate::LockedRange;
     use crate::NonLockable;
     use crate::PageFaultAction;
     use crate::PageFaultError;
@@ -412,9 +572,9 @@ mod access_tests {
     use crate::cached::CacheInvalidation;
     use crate::cached::CacheMapping;
     use crate::cached::CachePermissions;
-    use crate::cached::with_access;
     use guestmem_core::ranges::PagedRange;
     use sparse_mmap::SparseMapping;
+    use std::any::Any;
     use std::sync::atomic::AtomicU8;
     use test_with_tracing::test;
     use thiserror::Error;
@@ -605,13 +765,104 @@ mod access_tests {
         });
     }
 
+    /// A range that a lock gives out.
+    struct Locked<'a>(Vec<&'a [AtomicU8]>);
+
+    // SAFETY: the references do not leave the lock.
+    unsafe impl<'a> LockedRange<'a> for Locked<'a> {
+        fn push_sub_range(&mut self, range: &'a [AtomicU8]) {
+            self.0.push(range);
+        }
+    }
+
+    #[test]
+    fn pages_are_marked_at_the_end_of_a_lock() {
+        let gpns = [2, 3, 5];
+        let view = |memory: &GuestMemory| memory.subrange(PAGE, 10 * PAGE, false).unwrap();
+        for access in [AccessType::Read, AccessType::Write] {
+            let writes = access == AccessType::Write;
+            let expected: &[usize] = if writes { &[3, 4, 6] } else { &[] };
+            let lock = |memory: &GuestMemory, kernel: bool| -> Box<dyn Any> {
+                match kernel {
+                    true => Box::new(memory.lock_kernel_gpns(access, &gpns).unwrap()),
+                    false => Box::new(memory.lock_user_gpns(access, &gpns).unwrap()),
+                }
+            };
+            for kernel in [true, false] {
+                let backing = LoggedMemory::new();
+                let memory = view(&GuestMemory::new("test", backing.clone()));
+                // The first lock exists before the log is on.
+                let first = lock(&memory, kernel);
+                let session = backing.log.start().unwrap();
+                let taken = |last| {
+                    let mut pages = PageBitmap::default();
+                    match last {
+                        true => session.take_final(Block::containing(0), &mut pages),
+                        false => session.take(Block::containing(0), &mut pages),
+                    }
+                    pages.runs().flatten().collect::<Vec<_>>()
+                };
+                assert!(taken(false).is_empty());
+                assert_eq!(session.held_pages(), expected.len() as u64);
+                assert_eq!(taken(true), expected);
+                let second = lock(&memory, kernel);
+                drop(first);
+                assert_eq!(taken(false), expected);
+                assert_eq!(taken(true), expected);
+                drop(second);
+                assert_eq!(taken(true), expected);
+                assert!(taken(true).is_empty());
+                assert_eq!(session.held_pages(), 0);
+            }
+
+            // Only the pages of the I/O.
+            let range = PagedRange::new(4000, 200, &gpns).unwrap();
+            let expected: &[usize] = if writes { &[3, 4] } else { &[] };
+            let backing = LoggedMemory::new();
+            let memory = view(&GuestMemory::new("test", backing.clone()));
+            let session = backing.log.start().unwrap();
+            let io = memory
+                .lock_range(access, range, Locked(Vec::new()))
+                .unwrap();
+            assert_eq!(io.get().0.iter().map(|part| part.len()).sum::<usize>(), 200);
+            assert_eq!(session.active_io(), writes as usize);
+            assert_eq!(session.count(), 0);
+            drop(io);
+            assert_eq!(session.active_io(), 0);
+            let mut pages = PageBitmap::default();
+            session.take(Block::containing(0), &mut pages);
+            assert!(pages.runs().flatten().eq(expected.iter().copied()));
+        }
+        // A lock that fails leaves nothing.
+        let backing = LoggedMemory::new();
+        let memory = GuestMemory::new("test", backing.clone());
+        let session = backing.log.start().unwrap();
+        let range = PagedRange::new(0, 8192, &[1, FAILS]).unwrap();
+        assert!(
+            memory
+                .lock_range(AccessType::Write, range, Locked(Vec::new()))
+                .is_err()
+        );
+        memory
+            .lock_user_gpns(AccessType::Write, &[1, FAILS])
+            .unwrap_err();
+        assert_eq!(
+            [
+                session.active_io() as u64,
+                session.held_pages(),
+                session.count()
+            ],
+            [0; 3]
+        );
+    }
+
     #[test]
     fn nothing_else_marks_a_page() {
         check("reads", &[], |memory| {
             memory.read_plain::<u64>(0).unwrap();
             memory.read_at(PAGE, &mut [0; 10]).unwrap();
             memory.probe_gpns(&[2, 3]).unwrap();
-            // This only makes the page writable.
+            // The start of a lock only makes the page writable.
             let locked = memory.lock_user_gpns(AccessType::Write, &[RETRIES]);
             std::mem::forget(locked.unwrap());
         });
@@ -632,6 +883,7 @@ mod model {
     use crate::page_bitmap::Block;
     use crate::page_bitmap::PageBitmap;
     use loom::sync::Arc;
+    use loom::sync::Mutex;
     use loom::sync::RwLock;
     use loom::sync::atomic::AtomicBool;
     use loom::sync::atomic::AtomicU64;
@@ -724,6 +976,44 @@ mod model {
         two_writers(|model, writer| {
             model.mark();
             model.write(writer);
+        });
+    }
+
+    /// A lock ends during the final query. `leave` is the end of the lock in the
+    /// list.
+    fn end_of_lock(end: fn(&Model, leave: &dyn Fn())) {
+        check(move || {
+            let model = Arc::new(Model::new(true));
+            let held = Arc::new(Mutex::new(true));
+            model.write(0);
+            let lock = {
+                let (model, held) = (model.clone(), held.clone());
+                thread::spawn(move || end(&model, &|| *held.lock().unwrap() = false))
+            };
+            let mut copy = [0; 2];
+            if *held.lock().unwrap() {
+                copy = model.read();
+            }
+            model.collect(&mut copy);
+            lock.join().unwrap();
+            assert_eq!(copy, [1, 0], "a write is missing");
+        });
+    }
+
+    #[test]
+    fn loom_end_of_a_lock_is_not_missed() {
+        end_of_lock(|model, leave| {
+            model.mark();
+            leave();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "a write is missing")]
+    fn loom_finds_a_lock_that_leaves_too_early() {
+        end_of_lock(|model, leave| {
+            leave();
+            model.mark();
         });
     }
 
