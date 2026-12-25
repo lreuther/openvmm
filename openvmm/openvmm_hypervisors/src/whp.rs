@@ -46,4 +46,8 @@ impl hypervisor_resources::HypervisorProbe for WhpProbe {
         anyhow::ensure!(virt_whp::is_available()?, "WHP is not available");
         Ok(Resource::new(handle))
     }
+
+    fn finds_changed_memory(&self) -> bool {
+        virt_whp::is_dirty_tracking_available()
+    }
 }

@@ -150,6 +150,11 @@ can run the VM twice. The sample client `migration_client` in
 Before you create a destination, check that `CapabilitiesVM` returns `migration`.
 An older version ignores `migration_destination`, and creates a normal VM.
 
+Before you start the source, check `migration.memory_passes` on its host. If it is
+false, set `readiness.max_passes` to 0. OpenVMM then stops the VM before it sends the
+memory. Otherwise, OpenVMM
+[sends the memory while the VM runs](../../architecture/openvmm/live-migration.md#memory-passes).
+
 **Connections.** Establish the TCP connections, register the sockets with the
 [resource-passing protocol], and name them in `StartMigration`. An accepted
 request takes the sockets out of the registry. A request that fails a check leaves

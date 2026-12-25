@@ -71,9 +71,33 @@ const INIT: &str = r#"#!/bin/busybox sh
 /bin/busybox mkdir -p /tmp
 /bin/busybox mount -t tmpfs tmpfs /tmp
 /bin/busybox dd if=/dev/urandom of=/tmp/data bs=1M count=32 2> /dev/null
+
+# Changes four files all the time. A file gets new content only after a check that
+# it still has the old one. The checksum is the one of the data, not of the file.
+write_load() {
+    for i in 0 1 2 3; do echo > /tmp/load.$i; done
+    for i in 0 1 2 3; do /bin/busybox md5sum < /tmp/load.$i > /tmp/sum.$i; done
+    while true; do
+        for i in 0 1 2 3; do
+            sum=$(/bin/busybox md5sum < /tmp/load.$i)
+            [ "$sum" = "$(/bin/busybox cat /tmp/sum.$i)" ] || echo "load error: file $i"
+            /bin/busybox dd if=/dev/urandom bs=64k count=64 2> /dev/null |
+                /bin/busybox tee /tmp/load.$i | /bin/busybox md5sum > /tmp/sum.$i
+        done
+        echo "load done"
+    done
+}
+
+# Changes memory much faster.
+fast_load() {
+    while true; do /bin/busybox cat /tmp/data > /tmp/copy; done
+}
+
 (while read command; do
     case $command in
         checksum) echo "checksum $(/bin/busybox md5sum < /tmp/data)" ;;
+        write-load) write_load & ;;
+        fast-load) fast_load & ;;
         reset) /bin/busybox reboot -f ;;
         shutdown) /bin/busybox poweroff -f ;;
     esac
@@ -101,6 +125,18 @@ const TEST_TIMEOUT: Duration = Duration::from_mins(4);
 const MULTI_PROCESS: &[&str] = &["--multi-process"];
 /// The migration ID of tests that do not use the client commands.
 const ID: &str = "test";
+
+/// The source stops the VM before it sends the memory. Most tests use this, because
+/// the disturbance then always meets a stopped VM.
+fn stop_first() -> vmservice::MigrationSourceOptions {
+    vmservice::MigrationSourceOptions {
+        readiness: Some(vmservice::MigrationReadinessPolicy {
+            max_passes: Some(0),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
 
 type Artifacts = [ResolvedArtifact; 3];
 
@@ -130,6 +166,8 @@ macro_rules! lab_test {
         ]);
     };
 }
+
+mod passes;
 
 fn run_test(
     params: petri::PetriTestParams<'_>,
@@ -289,6 +327,17 @@ impl Node {
     async fn vm_state(&self) -> anyhow::Result<vmservice::VmState> {
         Ok(self.vmm.properties().await?.state())
     }
+
+    async fn inspect(&self, path: &str) -> anyhow::Result<String> {
+        let request = inspect_proto::InspectRequest {
+            path: path.into(),
+            depth: 1,
+        };
+        let response = self.vmm.client().call();
+        let response = response.start(inspect_proto::InspectService::Inspect, request);
+        let response = response.await.map_err(migration_client::CallError::from)?;
+        Ok(response.result.to_string())
+    }
 }
 
 /// Which node a test disturbs.
@@ -306,6 +355,10 @@ struct Lab {
     destination: Node,
     kernel: PathBuf,
     initrd: PathBuf,
+    /// The options of the source for direct calls.
+    options: vmservice::MigrationSourceOptions,
+    /// The options of the source for the client.
+    client_options: &'static [&'static str],
     _dir: tempfile::TempDir,
 }
 
@@ -361,6 +414,8 @@ impl Lab {
             destination: launch("destination").await?,
             kernel: kernel.get().into(),
             initrd: initrd_path,
+            options: stop_first(),
+            client_options: &["--max-passes", "0"],
             _dir: dir,
         };
         let arguments = lab.vm_arguments(&lab.source);
@@ -554,6 +609,21 @@ impl Lab {
         Ok(())
     }
 
+    /// Waits until the guest has booted again, because this is the configured action
+    /// for a reset. The next checks use only the output of this boot.
+    async fn second_boot(&self) -> anyhow::Result<()> {
+        let console = &self.source.console;
+        self.poll("the guest boots again", || {
+            let text = console.text();
+            Ok((text.matches("guest ready").count() == 2).then_some(()))
+        })
+        .await?;
+        let mut text = console.text.lock();
+        let start = text.rfind("guest ready").context("no output")?;
+        text.drain(..start);
+        Ok(())
+    }
+
     /// Returns the checksum of a file in the memory of the guest.
     async fn checksum(&self, node: &Node) -> anyhow::Result<String> {
         let checksums = || {
@@ -612,7 +682,7 @@ impl Lab {
         timeouts: Timeouts,
     ) -> anyhow::Result<()> {
         let role = match connections.role {
-            migration_transport_defs::Role::Source => Role::Source(Default::default()),
+            migration_transport_defs::Role::Source => Role::Source(self.options.clone()),
             migration_transport_defs::Role::Destination => Role::Destination(Default::default()),
         };
         let parameters = StartParameters {
@@ -651,6 +721,19 @@ impl Lab {
     /// Creates the destination, and starts an attempt that stalls while it
     /// transfers the memory. The source has stopped the VM, and given it up.
     async fn start_stalled(&self, timeouts: Timeouts) -> anyhow::Result<Relay> {
+        let relay = self.start_relay(timeouts).await?;
+        let source = &self.source.vmm;
+        source
+            .events_until(ID, Event::OwnershipTransferReady)
+            .await?;
+        let status = source.status(ID).await?;
+        anyhow::ensure!(status.phase() == Phase::Blackout, "{status:?}");
+        Ok(relay)
+    }
+
+    /// Creates the destination, and starts an attempt. Returns when its transfer
+    /// stalls.
+    async fn start_relay(&self, timeouts: Timeouts) -> anyhow::Result<Relay> {
         self.create_destination().await?;
         let connections = self.connect(true).await?;
         self.start(&self.destination, connections.destination, timeouts)
@@ -659,12 +742,6 @@ impl Lab {
             .await?;
         let relay = connections.relay.context("no relay")?;
         self.wait_until_stalled(&relay).await?;
-        let source = &self.source.vmm;
-        source
-            .events_until(ID, Event::OwnershipTransferReady)
-            .await?;
-        let status = source.status(ID).await?;
-        anyhow::ensure!(status.phase() == Phase::Blackout, "{status:?}");
         Ok(relay)
     }
 
@@ -680,7 +757,8 @@ impl Lab {
         let destination = self.destination_command(&address_send);
         let source = async {
             let relay = Relay::new(address.await?)?;
-            let arguments = vec!["--connect".into(), relay.address.to_string()];
+            let mut arguments = vec!["--connect".into(), relay.address.to_string()];
+            arguments.extend(self.client_options.iter().map(|&s| s.into()));
             relay_send.send(relay);
             self.command(&self.source, "source", arguments).await
         };
@@ -761,6 +839,7 @@ struct Connections {
 struct Relay {
     address: SocketAddr,
     gate: Arc<Gate>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 struct Gate {
@@ -799,10 +878,12 @@ impl Relay {
             changed: Condvar::new(),
             slow: AtomicBool::new(false),
         });
+        let streams = Arc::new(Mutex::new(Vec::new()));
         // The threads end with their connections, or with the process of the
         // test.
         std::thread::spawn({
             let gate = gate.clone();
+            let streams = streams.clone();
             move || {
                 while let Ok((source, _)) = listener.accept() {
                     let Ok(destination) = TcpStream::connect(target) else {
@@ -813,10 +894,15 @@ impl Relay {
                         let gate = gate.clone();
                         std::thread::spawn(move || forward(from, to, &gate));
                     }
+                    streams.lock().extend([source, destination]);
                 }
             }
         });
-        Ok(Self { address, gate })
+        Ok(Self {
+            address,
+            gate,
+            streams,
+        })
     }
 
     fn is_stalled(&self) -> bool {
@@ -827,6 +913,14 @@ impl Relay {
     /// but without a pause.
     fn slow_down(&self) {
         self.gate.slow.store(true, Ordering::Relaxed);
+        self.forward_all();
+    }
+
+    /// Closes all connections.
+    fn disconnect(&self) {
+        for stream in self.streams.lock().iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
         self.forward_all();
     }
 
@@ -959,7 +1053,8 @@ async fn migration_client_asks_operator(lab: Lab) -> anyhow::Result<()> {
     };
     let source = async {
         let relay = Relay::with_budget(address.await?, STALL_EARLY_AFTER)?;
-        let arguments = vec!["--connect".into(), relay.address.to_string()];
+        let mut arguments = vec!["--connect".into(), relay.address.to_string()];
+        arguments.extend(lab.client_options.iter().map(|&s| s.into()));
         relay_send.send(relay);
         lab.command(&lab.source, "source", arguments).await
     };
@@ -1039,6 +1134,7 @@ async fn migration_compares_memory(lab: Lab) -> anyhow::Result<()> {
         timeouts,
         role: Role::Source(vmservice::MigrationSourceOptions {
             verify_memory_checksums: true,
+            ..stop_first()
         }),
     };
     source.start_migration(parameters).await?;
@@ -1050,14 +1146,7 @@ async fn migration_compares_memory(lab: Lab) -> anyhow::Result<()> {
     anyhow::ensure!(time.uncertainty_us < time.duration_us, "{time:?}");
     lab.check_moved().await?;
     // The attempt exists on the source until the client decides.
-    let request = inspect_proto::InspectRequest {
-        path: "vm/migration/units".into(),
-        depth: 1,
-    };
-    let units = source.client().call();
-    let units = units.start(inspect_proto::InspectService::Inspect, request);
-    let units = units.await.map_err(migration_client::CallError::from)?;
-    let units = units.result.to_string();
+    let units = lab.source.inspect("vm/migration/units").await?;
     let activity = "partition: \"waits for the end of the attempt\"";
     anyhow::ensure!(units.contains(activity), "{units}");
     source.finalize(ID, Action::Stop).await?;
@@ -1357,18 +1446,7 @@ async fn guest_ends_attempt(
 lab_test!(migration_guest_resets, Protocol::Grpc, MULTI_PROCESS);
 async fn migration_guest_resets(lab: Lab) -> anyhow::Result<()> {
     guest_ends_attempt(&lab, "reset", vmservice::MigrationGuestEvent::Reset).await?;
-    // The guest boots again, because this is the configured action.
-    lab.poll("the guest boots again", || {
-        let text = lab.source.console.text();
-        Ok((text.matches("guest ready").count() == 2).then_some(()))
-    })
-    .await?;
-    {
-        // Checks the second boot only.
-        let mut text = lab.source.console.text.lock();
-        let start = text.rfind("guest ready").context("no output")?;
-        text.drain(..start);
-    }
+    lab.second_boot().await?;
     let verdicts = lab.run_clients(async |relay| {
         relay.proceed();
         Ok(())
@@ -1388,7 +1466,7 @@ async fn migration_guest_shuts_down(lab: Lab) -> anyhow::Result<()> {
         migration_id: "next".into(),
         connections: lab.connect(false).await?.source,
         timeouts: Timeouts::default(),
-        role: Role::Source(Default::default()),
+        role: Role::Source(stop_first()),
     };
     check_start_rejected(
         lab.source.vmm.start_migration(parameters).await,
@@ -1462,7 +1540,7 @@ async fn migration_failure_keeps_vm_paused(lab: Lab) -> anyhow::Result<()> {
         migration_id: "early".into(),
         connections: connections.source,
         timeouts: Timeouts::default(),
-        role: Role::Source(Default::default()),
+        role: Role::Source(stop_first()),
     };
     source.start_migration(parameters).await?;
     source.cancel("early").await?;
@@ -1669,7 +1747,7 @@ async fn migration_of_restored_vm(lab: Lab) -> anyhow::Result<()> {
         migration_id: ID.into(),
         connections: connections.source,
         timeouts: Timeouts::default(),
-        role: Role::Source(Default::default()),
+        role: Role::Source(stop_first()),
     };
     let started = node.vmm.start_migration(parameters).await;
     check_start_rejected(started, Reason::UnsupportedVm, &["RAM"])?;

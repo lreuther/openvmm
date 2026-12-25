@@ -8,12 +8,13 @@ Live migration is under development. The protocol between the hosts and the API
 can still change without notice.
 ```
 
-Three components take part on each node:
+These components take part on each node:
 
 | Component | Crate | Responsibility |
 | --- | --- | --- |
 | VM worker | `openvmm_core` | Owns the VM. Stops, saves, restores and runs it |
 | Orchestration | `migration_orchestration` | Decides what to transfer and when, and when the other node may run the VM |
+| Change tracking | `membacking`, `virt` | Finds the guest memory that changed: writes of the VM with the hypervisor, and writes of OpenVMM with a log |
 | Transport | `migration_transport` | Moves guest memory and state. See [Live Migration Data Transport](./migration-transport.md) |
 
 ## VMs that can migrate
@@ -57,9 +58,12 @@ sequenceDiagram
     C->>D: CreateVM(migration_destination)
     C->>D: StartMigration(destination, sockets)
     C->>S: StartMigration(source, sockets)
+    loop Until the rest is small, or a limit is reached
+        S->>D: Changed guest memory
+    end
     Note over S: Stops the VM,<br/>and saves its state
     par
-        S->>D: Guest memory and state
+        S->>D: Rest of the guest memory, and state
     and
         S-->>C: OWNERSHIP_TRANSFER_READY
         S->>D: Ready
@@ -74,9 +78,9 @@ sequenceDiagram
     C->>S: FinalizeMigration(STOP)
 ```
 
-This version stops the VM first, and then transfers everything once. The time
-during which the VM does not run therefore grows with the memory size. The clock
-of the guest stands still during that time, so the guest should use NTP.
+The source sends the memory [while the VM runs](#memory-passes), and stops the VM
+only for the rest. The clock of the guest stands still while the VM does not run,
+so the guest should use NTP.
 
 The source gives up the VM as soon as its state is saved and its devices do not
 use any external resource. The transfer of the memory can still be in progress
@@ -99,6 +103,53 @@ therefore delays only the units that depend on it.
 
 If the migration fails before the source has given up the VM, each unit undoes
 its own steps, and the VM continues on the source.
+
+### Memory passes
+
+The source sends the guest memory in several passes while the VM runs. The first
+pass contains all memory, and each other one what changed since the last. After a
+pass, the source estimates how long the transfer of the rest would take. It
+continues until one of these is true:
+
+- The estimate reaches the target. The source stops the VM.
+- A limit is reached: the number of passes, the time, or three passes in a row
+  that did not make the rest at least 10% smaller. Then the policy decides whether
+  the source stops the VM anyway, or ends the attempt with `NOT_CONVERGED`.
+
+The client sets the policy in `readiness` of the source:
+
+| Field | Default | Effect |
+| --- | --- | --- |
+| `target_transfer_ms` | 200 | The time for the rest of the memory. The blackout is longer, because it also contains the state of the VM |
+| `max_passes` | 10 | The largest number of passes. 0 stops the VM before its memory is sent |
+| `max_brownout_ms` | No limit | The time for all passes together |
+| `not_ready_action` | `START_BLACKOUT` | What happens if a limit is reached before the target. `ABORT` continues the VM on the source |
+| `max_transfer_ms` | No limit | If a limit is reached, and the rest needs longer than this, the attempt ends in any case |
+
+`memory_walkers` is the number of threads that find and send the memory. The
+default is 4. More threads can use a faster network, but need more processors.
+
+The source needs a hypervisor that finds the memory that the VM changes. OpenVMM
+itself records what its devices write.
+
+| Hypervisor | Requirement | What to expect |
+| --- | --- | --- |
+| KVM | Linux 5.7 or later | The search for changes hardly depends on the memory size |
+| WHP | A version of Windows with the dirty page tracking | Each search reads the state of all memory. The last one is a part of the blackout: about 100 ms for 32 GiB with four threads. Use it for VMs with up to 64 GiB |
+
+`CapabilitiesVM` shows in `memory_passes` whether the host can do this. Otherwise,
+OpenVMM rejects each attempt with passes, because it would have to stop the VM for
+a long time without asking. The client then must set `max_passes` to 0.
+
+If the VM continues on the source, OpenVMM ends the search for changes while the VM
+runs. The attempt ends only then, so `ENDED` can follow seconds after
+`BLACKOUT_ENDED`.
+
+To find out why an attempt does not reach the target, search the log of the source
+for `memory pass done`. Each message contains what the pass sent, what is left, the
+estimated time, and in `refresh` how long the search for changes took. The message
+`the memory is complete` contains the same for the blackout. The node
+`vm/migration/memory` shows the state during the migration.
 
 ## Blackout time
 
@@ -252,6 +303,7 @@ and of the `details` of the RPC status when a call fails.
 | `CANCELLED` | The node, and the call on this node |
 | `WORKER_TERMINATED`, `WORKER_NOT_STOPPED` | The process, and its error or the exceeded limits |
 | `RELEASE_FAILED`, `RESOURCE_UNAVAILABLE` | Each external resource, with its error |
+| `NOT_CONVERGED` | The limit that was reached, the number of passes, the memory that is left, and the estimated time for it |
 | `UNSUPPORTED_VM`, `INVALID_VALUE`, `MISSING_FIELD` | Each setting or field, with its path in the request |
 | `SOCKET_NOT_USABLE` | Each socket, with its error |
 

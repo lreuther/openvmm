@@ -1441,6 +1441,9 @@ message MigrationDestinationConfig {
 message MigrationCapabilities {
     // The transports that StartMigration accepts, e.g. "tcp".
     repeated string transports = 1;
+    // Whether a source on this host can send the guest memory while the VM runs.
+    // This depends on the hypervisor that OpenVMM selects by itself.
+    bool memory_passes = 2;
 }
 
 message StartMigrationRequest {
@@ -1462,6 +1465,44 @@ message MigrationSourceOptions {
     // destination. This finds changes that were not transferred, and extends the
     // blackout.
     bool verify_memory_checksums = 1;
+    // When the source stops the VM. If this is not set, all defaults apply.
+    MigrationReadinessPolicy readiness = 2;
+    // The number of threads that find and send the guest memory, while the VM runs
+    // and after it has stopped. 1 to 64. The default is 4.
+    optional uint32 memory_walkers = 3;
+}
+
+// The source sends the guest memory while the VM runs, in several passes. Each one
+// contains what changed since the last. After a pass, the source estimates how
+// long the transfer of the rest would take. It stops the VM when this reaches the
+// target, or when a limit is reached.
+message MigrationReadinessPolicy {
+    // The time for the rest of the memory. The VM does not run during it. The
+    // default is 200.
+    optional uint32 target_transfer_ms = 1;
+    // The largest number of passes. 0: stop the VM first, then send all memory. This
+    // is the only possible value if MigrationCapabilities.memory_passes is false.
+    // The default is 10.
+    //
+    // The limit is also reached if the VM changes its memory as fast as the source
+    // can send it.
+    optional uint32 max_passes = 2;
+    // The time limit for all passes together. The default is no limit.
+    optional uint32 max_brownout_ms = 3;
+    // What happens if a limit is reached before the target.
+    MigrationNotReadyAction not_ready_action = 4;
+    // If a limit is reached, and the rest would need more than this time, the
+    // attempt ends, and the VM continues on the source. The default is no limit.
+    optional uint32 max_transfer_ms = 5;
+}
+
+enum MigrationNotReadyAction {
+    // The default, START_BLACKOUT.
+    MIGRATION_NOT_READY_ACTION_UNSPECIFIED = 0;
+    // Stop the VM, although the blackout is longer than the target.
+    MIGRATION_NOT_READY_ACTION_START_BLACKOUT = 1;
+    // End the attempt with NOT_CONVERGED. The VM continues on the source.
+    MIGRATION_NOT_READY_ACTION_ABORT = 2;
 }
 
 message MigrationDestinationOptions {
