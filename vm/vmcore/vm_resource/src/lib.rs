@@ -30,8 +30,10 @@ use async_trait::async_trait;
 use inspect::Inspect;
 use mesh::MeshPayload;
 use mesh::OwnedMessage;
+use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -115,6 +117,14 @@ impl<K: ResourceKind> Resource<K> {
     /// Returns the ID of the resource type.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Returns the kind and the ID.
+    pub fn name(&self) -> ResourceName {
+        ResourceName {
+            kind: K::NAME,
+            id: self.id.clone(),
+        }
     }
 }
 
@@ -301,11 +311,45 @@ impl Display for ResolverKey {
     }
 }
 
+/// The kind and the ID of a resource.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ResourceName {
+    /// The name of the resource kind.
+    pub kind: &'static str,
+    /// The ID of the resource type.
+    pub id: Cow<'static, str>,
+}
+
+impl Display for ResourceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.kind, self.id)
+    }
+}
+
+/// Returns the names of all resources that the binary can resolve statically.
+pub fn static_resources() -> Vec<ResourceName> {
+    let resolvers = private::STATIC_RESOLVERS.iter().copied().flatten();
+    let mut names = resolvers
+        .copied()
+        .flatten()
+        .map(|resolver| ResourceName {
+            kind: resolver.key.kind,
+            id: Cow::Borrowed(resolver.key.id),
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
 /// A resource resolver capable of resolving resources of multiple types and
 /// kinds.
+///
+/// The clones of a resolver share the record of the resources that they
+/// resolved.
 #[derive(Clone)]
 pub struct ResourceResolver {
     resolvers: Arc<Vec<(ResolverKey, Arc<dyn Any + Send + Sync>)>>,
+    resolved: Arc<Mutex<BTreeSet<ResourceName>>>,
 }
 
 impl Inspect for ResourceResolver {
@@ -549,6 +593,7 @@ impl ResourceResolver {
 
         Self {
             resolvers: Arc::new(Vec::new()),
+            resolved: Default::default(),
         }
     }
 
@@ -649,7 +694,15 @@ impl ResourceResolver {
                     id: resource.id.clone(),
                 })?;
 
+        self.resolved.lock().insert(resource.name());
         resolver.dyn_resolve(self, resource, input).await
+    }
+
+    /// Returns the names of all resources that were resolved, or whose resolution
+    /// failed. This includes the ones that belong to another resource, e.g. the
+    /// disk of a storage controller.
+    pub fn resolved(&self) -> Vec<ResourceName> {
+        self.resolved.lock().iter().cloned().collect()
     }
 }
 
@@ -758,6 +811,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(resolver.resolve(x, ()).await.unwrap().result, "10");
+        // Another part of the VM can have a clone of the resolver.
+        assert_eq!(resolver.clone().resolve(x, ()).await.unwrap().result, "10");
+        let resolved = resolver.resolved();
+        let resolved = resolved.iter().map(|name| name.to_string());
+        assert!(resolved.eq(["test_config:foo", "test_handle:open_foo"]));
+        assert_eq!(super::static_resources(), resolver.resolved());
+        assert!(ResourceResolver::new().resolved().is_empty());
     }
 }
