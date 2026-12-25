@@ -13,6 +13,7 @@
 
 mod clock;
 mod decision;
+mod gate;
 #[expect(
     unused_imports,
     reason = "the driver that uses the messages is missing"
@@ -20,6 +21,7 @@ mod decision;
 mod protocol;
 mod session;
 mod stop_and_copy;
+mod timeline;
 mod transfer;
 mod vm;
 

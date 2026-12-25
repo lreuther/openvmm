@@ -12,6 +12,7 @@ migration_transport_defs.workspace = true
 openvmm_defs.workspace = true
 
 guestmem.workspace = true
+inspect = { workspace = true, features = ["std", "defer"] }
 memory_range = { workspace = true, features = ["mesh"] }
 virt.workspace = true
 
@@ -26,8 +27,13 @@ tracing.workspace = true
 [dev-dependencies]
 migration_transport_loopback.workspace = true
 
+inspect = { workspace = true, features = ["initiate"] }
+
 pal_async.workspace = true
 test_with_tracing.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+loom = { workspace = true, features = ["futures"] }
 
 [lints]
 workspace = true
