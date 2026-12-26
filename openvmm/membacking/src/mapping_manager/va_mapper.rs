@@ -1426,6 +1426,21 @@ impl VaMapper {
         self.inner.mapping.decommit(start, len)
     }
 
+    /// Decides whether the kernel can replace the small pages of this mapping with huge
+    /// ones. A kernel without huge pages ignores this.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn allow_huge_pages(&self, range: MemoryRange, allow: bool) -> std::io::Result<()> {
+        let (start, len) = (range.start() as usize, range.len() as usize);
+        let result = match allow {
+            true => self.inner.mapping.madvise_hugepage(start, len),
+            false => self.inner.mapping.madvise_no_hugepage(start, len),
+        };
+        match result {
+            Err(error) if error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+            result => result,
+        }
+    }
+
     /// Lets the memory object contain each page of the range.
     #[cfg(target_os = "linux")]
     pub(crate) fn populate(&self, range: MemoryRange) -> std::io::Result<()> {

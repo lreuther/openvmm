@@ -233,7 +233,9 @@ impl Userfaultfd {
         // SAFETY: `range` has the layout that the request expects. This only changes
         // memory that was registered.
         unsafe { ioctl::uffdio_unregister(self.fd(), &mut range) }?;
-        Ok(())
+        // The kernel wakes the waiters before it excludes new page faults, so an access
+        // can start to wait between these steps. Linux 6.18 still does this.
+        self.wake(address, len)
     }
 
     /// Wakes the waiters of a range. They repeat their accesses, and wait again if

@@ -687,18 +687,30 @@ impl Partition {
         // Either the VP sees the flag, or this sees that it is about to enter.
         fence(Ordering::SeqCst);
         let end = Instant::now() + timeout;
-        for (index, vp) in self.vps.iter().enumerate() {
-            let Some(vp) = vp else { continue };
-            while vp.entered.load(Ordering::Acquire) {
-                if Instant::now() >= end {
-                    return false;
+        let mut pause = Duration::from_micros(50);
+        loop {
+            let mut running = false;
+            // A VP that does not react must not delay the others. The first signal can
+            // arrive after the VP has looked for one, so this repeats it.
+            for (index, vp) in self.vps.iter().enumerate() {
+                if vp
+                    .as_ref()
+                    .is_some_and(|vp| vp.entered.load(Ordering::Acquire))
+                {
+                    running = true;
+                    self.vp(index as u32).force_exit();
                 }
-                // The first signal can arrive after the VP has looked for one.
-                self.vp(index as u32).force_exit();
-                std::thread::sleep(Duration::from_micros(50));
             }
+            if !running {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(pause);
+            // The kernel queues each signal, and limits their number.
+            pause = (pause * 2).min(Duration::from_millis(20));
         }
-        true
     }
 
     /// Returns whether [`Self::prevent_entry`] was called.

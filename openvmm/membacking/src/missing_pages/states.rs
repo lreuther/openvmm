@@ -139,6 +139,13 @@ impl<W: Word> PageStates<W> {
             .map_or(0, |pages| pages.missing[word].load())
     }
 
+    /// Returns the pages of a word that were missing, and have their content now.
+    pub fn arrived(&self, block: Block, word: usize) -> u64 {
+        self.pages(block).map_or(0, |pages| {
+            pages.claimed[word].load() & !pages.missing[word].load()
+        })
+    }
+
     /// Takes pages for an installation. This must precede the write.
     pub fn claim(&self, block: Block, word: usize, bits: u64) -> Claim {
         let Some(pages) = self.pages(block) else {
