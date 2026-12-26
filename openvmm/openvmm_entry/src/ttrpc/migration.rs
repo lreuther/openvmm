@@ -446,6 +446,8 @@ fn readiness(
     let target_transfer = duration("target_transfer_ms", policy.target_transfer_ms)
         .unwrap_or(default.target_transfer);
     let max_brownout = duration("max_brownout_ms", policy.max_brownout_ms);
+    let blackout_warning = duration("blackout_warning_ms", policy.blackout_warning_ms)
+        .unwrap_or(default.blackout_warning);
     let max_transfer = policy
         .max_transfer_ms
         .map(|ms| Duration::from_millis(ms.into()));
@@ -472,6 +474,7 @@ fn readiness(
         max_brownout,
         not_ready_action,
         max_transfer,
+        blackout_warning,
     })
 }
 
@@ -2237,6 +2240,7 @@ mod tests {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            blackout_warning: ms(8000),
         };
         let all = MigrationReadinessPolicy {
             target_transfer_ms: Some(100),
@@ -2244,6 +2248,7 @@ mod tests {
             max_brownout_ms: Some(1),
             not_ready_action: Action::Abort as i32,
             max_transfer_ms: Some(100),
+            blackout_warning_ms: Some(50),
         };
         let expected = ReadinessPolicy {
             target_transfer: ms(100),
@@ -2251,6 +2256,7 @@ mod tests {
             max_brownout: Some(ms(1)),
             not_ready_action: NotReadyAction::Abort,
             max_transfer: Some(ms(100)),
+            blackout_warning: ms(50),
         };
         let explicit = MigrationReadinessPolicy {
             not_ready_action: Action::StartBlackout as i32,
@@ -2312,6 +2318,7 @@ mod tests {
                     source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
                         target_transfer_ms: Some(0),
                         max_brownout_ms: Some(0),
+                        blackout_warning_ms: Some(0),
                         ..Default::default()
                     });
                 },
@@ -2319,6 +2326,7 @@ mod tests {
                 &[
                     "source.readiness.target_transfer_ms",
                     "source.readiness.max_brownout_ms",
+                    "source.readiness.blackout_warning_ms",
                     "source.memory_walkers",
                 ],
             ),

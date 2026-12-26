@@ -555,7 +555,11 @@ impl DestinationIo {
 
     /// Calculates the blackout time after the VM runs.
     fn end_blackout(&self, started: Option<HostTime>) -> Option<BlackoutTime> {
-        let stopped = self.handover.lock().stopped;
+        let (stopped, limit) = {
+            let handover = self.handover.lock();
+            let limit = Duration::from_millis(handover.blackout_warning_ms);
+            (handover.stopped, limit)
+        };
         let (stopped, started) = stopped.zip(started)?;
         let time = self.clocks.lock().blackout(stopped, started)?;
         *self.blackout.lock() = Some(time);
@@ -566,6 +570,7 @@ impl DestinationIo {
             critical_path = self.timeline.critical_path(start, started),
             "the VM runs on this node"
         );
+        self.timeline.check_blackout(time, limit, start, started);
         Some(time)
     }
 }

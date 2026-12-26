@@ -143,6 +143,10 @@ struct MemoryOptions {
     /// Do not stop the VM if the rest of its memory needs more than this time
     #[clap(long, value_name = "MS")]
     max_transfer_ms: Option<u32>,
+    /// Write a warning to the log of both nodes if the VM did not run for longer than
+    /// this time
+    #[clap(long, value_name = "MS")]
+    blackout_warning_ms: Option<u32>,
     /// The number of threads that send the memory
     #[clap(long, value_name = "COUNT")]
     memory_walkers: Option<u32>,
@@ -169,6 +173,7 @@ impl MemoryOptions {
             max_brownout_ms: self.max_brownout_ms,
             not_ready_action: action as i32,
             max_transfer_ms: self.max_transfer_ms,
+            blackout_warning_ms: self.blackout_warning_ms,
         }
     }
 }

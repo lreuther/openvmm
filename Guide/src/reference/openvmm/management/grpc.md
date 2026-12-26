@@ -156,9 +156,17 @@ memory. Otherwise, OpenVMM
 [sends the memory while the VM runs](../../architecture/openvmm/live-migration.md#memory-passes).
 
 **Connections.** Establish the TCP connections, register the sockets with the
-[resource-passing protocol], and name them in `StartMigration`. An accepted
-request takes the sockets out of the registry. A request that fails a check leaves
-them there. After `ABORTED` or `INTERNAL`, establish new connections.
+[resource-passing protocol], and name them in `StartMigration`. OpenVMM checks the
+request, and then takes the sockets out of the registry. If the request itself is
+invalid, the sockets stay there, and you can use them again.
+
+Afterwards, the VM worker checks the VM. If it rejects the VM, the sockets are
+closed, although the attempt did not start. Establish new connections after one of
+these errors, and register them with new names:
+
+- The code `ABORTED` or `INTERNAL`.
+- The reason `UNSUPPORTED_VM` or `DEVICES_CHANGED`. Some of these errors leave the
+  sockets in the registry, but the error does not show this.
 
 **Events.** Call `WaitMigrationEvents` with the sequence number of the last event
 that you received. No event is lost if a connection breaks. The events of the

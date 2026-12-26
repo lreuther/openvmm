@@ -125,6 +125,7 @@ The client sets the policy in `readiness` of the source:
 | `max_brownout_ms` | No limit | The time for all passes together |
 | `not_ready_action` | `START_BLACKOUT` | What happens if a limit is reached before the target. `ABORT` continues the VM on the source |
 | `max_transfer_ms` | No limit | If a limit is reached, and the rest needs longer than this, the attempt ends in any case |
+| `blackout_warning_ms` | 8000 | A longer [blackout](#blackout-time) causes a warning in the log of both nodes. No other effect |
 
 `memory_walkers` is the number of threads that find and send the memory. The
 default is 4. More threads can use a faster network, but need more processors.
@@ -134,8 +135,21 @@ itself records what its devices write.
 
 | Hypervisor | Requirement | What to expect |
 | --- | --- | --- |
-| KVM | Linux 5.7 or later | The search for changes hardly depends on the memory size |
+| KVM | Linux 5.7 or later, but see the warning below | The search for changes hardly depends on the memory size |
 | WHP | A version of Windows with the dirty page tracking | Each search reads the state of all memory. The last one is a part of the blackout: about 100 ms for 32 GiB with four threads. Use it for VMs with up to 64 GiB |
+
+```admonish warning title="Linux 6.12 to 7.1 on Intel processors"
+These kernels have a defect: KVM can forget that the guest wrote a page. The memory of
+the guest is then wrong after the migration. OpenVMM only notices this with
+`verify_memory_checksums`. The defect can only affect OpenVMM if a debugger
+single-steps the VM during the migration, or if KVM cannot emulate an instruction. Do
+not debug a VM during a migration, or use a kernel with
+[the fix](https://github.com/torvalds/linux/commit/0ffedf43910e).
+
+The first versions with the fix are 6.12.96, 6.18.39, 7.1.4, and 7.2. Distributions can
+have it in other versions, so OpenVMM does not check the version. The defect only
+affects processors with a page modification log (PML).
+```
 
 `CapabilitiesVM` shows in `memory_passes` whether the host can do this. Otherwise,
 OpenVMM rejects each attempt with passes, because it would have to stop the VM for
@@ -161,6 +175,11 @@ The clocks of two hosts are different. The destination compares them during the
 setup, and reports the largest possible error of this comparison as
 `uncertainty_us`. The clocks can drift apart afterwards, which is not included. No
 decision depends on the time.
+
+After a blackout that was longer than `blackout_warning_ms`, both nodes write the
+warning `the VM did not run for a long time` to their logs. It names the operations of
+this node that define the blackout. The default is 8 seconds, because the TCP
+connections of the guest can break after about this time.
 
 If the blackout takes longer than you expect:
 

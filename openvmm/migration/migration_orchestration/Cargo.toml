@@ -33,6 +33,7 @@ inspect = { workspace = true, features = ["initiate"] }
 
 pal_async.workspace = true
 test_with_tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 loom = { workspace = true, features = ["futures"] }

@@ -67,6 +67,7 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
+use std::time::Duration;
 use std::time::Instant;
 
 /// Runs the source until the attempt has ended.
@@ -102,6 +103,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         guest_memory: guest_memory.clone(),
         running,
         stopped: Default::default(),
+        blackout_warning: policy.blackout_warning,
         peer_blackout: Default::default(),
         message_types: Default::default(),
         units: Default::default(),
@@ -296,6 +298,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::ReportPeerBlackoutEnded => {
                     let time = *source.peer_blackout.lock();
+                    source.check_blackout(time, HostTime::now());
                     session.event(MigrationEventKind::PeerBlackoutEnded { time });
                 }
                 SourceAction::ReportBlackoutEnded => {
@@ -432,6 +435,7 @@ struct SourceIo {
     running: bool,
     /// The time directly before the first virtual processor stopped.
     stopped: Mutex<Option<HostTime>>,
+    blackout_warning: Duration,
     peer_blackout: Mutex<Option<BlackoutTime>>,
     /// The message types that both nodes know, after the negotiation.
     message_types: Mutex<Option<MessageSet>>,
@@ -514,6 +518,7 @@ impl SourceIo {
                 ControlMessage::OwnershipTransferReady(OwnershipTransferReady {
                     running: self.running,
                     stopped: *self.stopped.lock(),
+                    blackout_warning_ms: self.blackout_warning.as_millis() as u64,
                 })
             }
         }
@@ -559,10 +564,20 @@ impl SourceIo {
     /// Returns the blackout time if the VM continues on this node.
     fn blackout(&self, started: Option<HostTime>) -> Option<BlackoutTime> {
         let (stopped, started) = (*self.stopped.lock()).zip(started)?;
-        Some(BlackoutTime {
+        let time = BlackoutTime {
             duration_us: started.since(stopped).as_micros() as u64,
             uncertainty_us: 0,
-        })
+        };
+        self.check_blackout(Some(time), started);
+        Some(time)
+    }
+
+    /// Writes a warning if the blackout that ended at `end` was too long.
+    fn check_blackout(&self, time: Option<BlackoutTime>, end: HostTime) {
+        if let Some((time, stopped)) = time.zip(*self.stopped.lock()) {
+            self.timeline
+                .check_blackout(time, self.blackout_warning, stopped, end);
+        }
     }
 
     /// Reports the result of the transfer.

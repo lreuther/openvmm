@@ -91,6 +91,10 @@ pub struct OwnershipTransferReady {
     /// stopped. Not set if the VM was paused.
     #[mesh(2)]
     pub stopped: Option<HostTime>,
+    /// The destination writes a warning if the blackout takes longer than this. The
+    /// client sets it on the source.
+    #[mesh(3)]
+    pub blackout_warning_ms: u64,
 }
 
 /// Why a message cannot be decoded.

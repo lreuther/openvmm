@@ -79,6 +79,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use test_with_tracing::test;
+use tracing::instrument::WithSubscriber;
 
 migration_transport::register_backend_providers! {
     LoopbackBackendProvider,
@@ -176,6 +177,8 @@ impl Node {
             Role::Source => run_source(start, vm_with_units, owner).boxed(),
             Role::Destination => run_destination(start, vm_with_units, owner).boxed(),
         };
+        // A test can thus read the log of its nodes.
+        let node = node.with_current_subscriber();
         driver.spawn("node", node).detach();
         let (send, events) = mesh::channel();
         let can_start = Arc::new(AtomicBool::new(false));
@@ -1103,7 +1106,7 @@ async fn invalid_data_is_rejected() {
             // The handover can precede the content.
             let ready = OwnershipTransferReady {
                 running: true,
-                stopped: None,
+                ..Default::default()
             };
             let ready = ControlMessage::OwnershipTransferReady(ready);
             send(session, channels, ready).await?;
@@ -1170,7 +1173,7 @@ async fn invalid_messages_are_rejected() {
         (
             ControlMessage::OwnershipTransferReady(OwnershipTransferReady {
                 running: true,
-                stopped: None,
+                ..Default::default()
             })
             .encode(),
             "vm/control",

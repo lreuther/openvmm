@@ -56,6 +56,75 @@ async fn source_knows_its_own_blackout_time() {
     check_blackout(time, elapsed);
 }
 
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend(text);
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs an attempt, and returns the warnings about its blackout.
+async fn blackout_warnings(limit: Duration, returns: bool) -> Vec<String> {
+    let log = Log::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .finish();
+    let vm = slow_vm();
+    let mut nodes = tracing::subscriber::with_default(subscriber, || {
+        Nodes::start_with(&vm, &vm, |source, _| {
+            source.readiness.blackout_warning = limit;
+        })
+    });
+    if returns {
+        nodes.source.transfer().await;
+        nodes.destination.transfer().await;
+        drop(nodes.destination.owner.take());
+        nodes.source.resume().await.unwrap();
+    } else {
+        nodes.destination.resume().await.unwrap();
+        nodes.source.transfer().await;
+        let next = nodes.source.events.next().await;
+        assert_eq!(next, Some(PeerBlackoutEnded { time: None }));
+    }
+    let log = String::from_utf8(log.0.lock().clone()).unwrap();
+    let lines = log.lines().map(String::from);
+    lines
+        .filter(|line| line.contains("the VM did not run for a long time"))
+        .collect()
+}
+
+/// The source defines the limit. Each node names its own operations.
+#[async_test]
+async fn long_blackout_causes_a_warning() {
+    let warnings = blackout_warnings(DELAY / 2, false).await;
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    for operation in ["save unit 1 ", "receive the state of unit 1 "] {
+        let warnings = warnings.iter().filter(|line| line.contains(operation));
+        assert_eq!(warnings.count(), 1, "{operation}");
+    }
+
+    let warnings = blackout_warnings(DELAY / 2, true).await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("save unit 1 "), "{warnings:?}");
+
+    for returns in [false, true] {
+        let warnings = blackout_warnings(DELAY * 1000, returns).await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
 /// The other node cannot keep this one busy with questions.
 #[async_test]
 async fn source_answers_a_limited_number_of_clock_requests() {
