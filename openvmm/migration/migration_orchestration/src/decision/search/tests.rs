@@ -6,10 +6,10 @@
 use super::explore;
 use super::world::Failure;
 use super::world::Limits;
-use super::world::Memory;
 use super::world::Mistake;
 use super::world::Pair;
 use super::world::Setup;
+use super::world::Transfer;
 use super::world::take_rows;
 use std::collections::BTreeSet;
 use test_with_tracing::test;
@@ -159,7 +159,7 @@ failure_tests! {
 
 /// The VM runs while its memory is sent.
 const PASSES: Limits = Limits {
-    memory: Memory::Passes,
+    memory: Transfer::Passes,
     can_give_up: true,
     ..Limits::NONE
 };
@@ -174,7 +174,7 @@ const PREPARED_PASSES: Limits = Limits {
 #[test]
 fn passes_without_a_failure() {
     for paused in [false, true] {
-        for memory in [Memory::Once, Memory::Passes] {
+        for memory in [Transfer::Once, Transfer::Passes] {
             explore_equal(&Limits {
                 paused,
                 memory,
@@ -207,6 +207,83 @@ fn passes_and_cancellation() {
         cancellations: 1,
         client_can_stop: true,
         ..PASSES
+    });
+}
+
+/// The VM runs on the destination before all of its memory has arrived.
+const POST_COPY: Limits = Limits {
+    memory: Transfer::PostCopy,
+    ..Limits::NONE
+};
+
+#[test]
+fn post_copy_without_a_failure() {
+    explore_equal(&Limits {
+        can_give_up: true,
+        ..POST_COPY
+    });
+    explore_equal(&Limits {
+        preparation: true,
+        time_limit: true,
+        ..POST_COPY
+    });
+}
+
+fn post_copy_and_failure(kinds: &'static [Failure]) {
+    explore_equal(&Limits {
+        failures: 1,
+        kinds,
+        ..POST_COPY
+    });
+}
+
+failure_tests! {
+    post_copy_and_failure,
+    post_copy_and_failed_connection: [Connection],
+    post_copy_and_failed_transfer: [Transfer],
+    post_copy_and_failed_unit: [Unit],
+    post_copy_and_failed_worker: [Worker],
+}
+
+#[test]
+fn post_copy_and_cancellation() {
+    explore_equal(&Limits {
+        cancellations: 1,
+        client_can_stop: true,
+        ..POST_COPY
+    });
+}
+
+#[test]
+fn post_copy_and_removed_vm() {
+    explore_equal(&Limits {
+        teardowns: 1,
+        ..POST_COPY
+    });
+}
+
+#[test]
+fn mistakes_of_post_copy_are_found() {
+    let mistakes = [
+        (Mistake::IgnoresMissingPages, 0, &[][..], 0),
+        (Mistake::KeepsUnitsWaiting, 1, &[Failure::Connection], 0),
+        (Mistake::CancelsWithoutAsking, 0, &[], 1),
+        (Mistake::LimitsTheMissingPages, 1, &[Failure::Transfer], 0),
+    ];
+    std::thread::scope(|scope| {
+        for (mistake, failures, kinds, cancellations) in mistakes {
+            scope.spawn(move || {
+                let limits = Limits {
+                    failures,
+                    kinds,
+                    cancellations,
+                    ..POST_COPY
+                };
+                let result = explore([Pair::new(Setup::Equal, &limits, Some(mistake))]);
+                let violation = result.expect_err(&format!("{mistake:?} is not found"));
+                tracing::info!(?mistake, ?violation, "found");
+            });
+        }
     });
 }
 
@@ -295,14 +372,62 @@ fn transitions_are_the_specified_ones() {
             ..PREPARED_PASSES
         },
         Limits {
-            memory: Memory::Once,
+            memory: Transfer::Once,
             ..PREPARED_PASSES
         },
     ];
-    let actual = std::thread::scope(|scope| {
-        let any_setup = any_setup.iter().map(|limits| (&SETUPS[..], limits));
-        let same_setup = same_setup.iter().map(|limits| (&SETUPS[..1], limits));
-        let threads = any_setup.chain(same_setup).map(|(setups, limits)| {
+    let any_setup = any_setup.iter().map(|limits| (&SETUPS[..], limits));
+    let same_setup = same_setup.iter().map(|limits| (&SETUPS[..1], limits));
+    let actual = all_transitions(any_setup.chain(same_setup));
+    let expected = expected_transitions(EXPECTED, EXPECTED_GROUPS);
+    assert_same(&actual, &expected);
+}
+
+/// An attempt with missing pages has these transitions in addition.
+#[test]
+fn post_copy_transitions_are_the_specified_ones() {
+    let limits = [
+        Limits {
+            failures: 1,
+            kinds: &[Failure::Transfer],
+            ..POST_COPY
+        },
+        Limits {
+            failures: 1,
+            kinds: &[Failure::Unit],
+            ..POST_COPY
+        },
+        Limits {
+            cancellations: 1,
+            ..POST_COPY
+        },
+        Limits {
+            teardowns: 1,
+            ..POST_COPY
+        },
+        Limits {
+            preparation: true,
+            ..POST_COPY
+        },
+    ];
+    let actual = all_transitions(limits.iter().map(|limits| (&SETUPS[..1], limits)));
+    // The expected transitions do not contain each possible removal of the VM.
+    let removed_vm = Limits {
+        teardowns: 1,
+        ..PASSES
+    };
+    let mut normal = all_transitions([(&SETUPS[..1], &removed_vm)].into_iter());
+    normal.extend(expected_transitions(EXPECTED, EXPECTED_GROUPS));
+    let actual = actual.difference(&normal).cloned().collect();
+    let expected = expected_transitions(EXPECTED_POST_COPY, EXPECTED_POST_COPY_GROUPS);
+    assert_same(&actual, &expected);
+}
+
+fn all_transitions<'a>(
+    limits: impl Iterator<Item = (&'static [Setup], &'a Limits)>,
+) -> BTreeSet<String> {
+    std::thread::scope(|scope| {
+        let threads = limits.map(|(setups, limits)| {
             scope.spawn(move || {
                 explore_setups(setups, limits);
                 transitions()
@@ -310,8 +435,10 @@ fn transitions_are_the_specified_ones() {
         });
         let threads = threads.collect::<Vec<_>>().into_iter();
         threads.flat_map(|thread| thread.join().unwrap()).collect()
-    });
-    let expected = expected_transitions();
+    })
+}
+
+fn assert_same(actual: &BTreeSet<String>, expected: &BTreeSet<String>) {
     let list = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
         a.difference(b).cloned().collect::<Vec<_>>().join("\n")
     };
@@ -319,8 +446,8 @@ fn transitions_are_the_specified_ones() {
         actual,
         expected,
         "\nnew:\n{}\nmissing:\n{}",
-        list(&actual, &expected),
-        list(&expected, &actual)
+        list(actual, expected),
+        list(expected, actual)
     );
 }
 
@@ -458,7 +585,43 @@ const EXPECTED_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
     ),
 ];
 
-fn expected_transitions() -> BTreeSet<String> {
+/// As [`EXPECTED`].
+const EXPECTED_POST_COPY: &str = "
+source Brownout PassPostCopy =
+source Brownout PassPostCopy Blackout
+source Blackout MapSent =
+source Ready RestoreComplete =
+source Ready BlackoutEnded =
+source Ready AllPagesPresent Waiting
+source Ready Cancelled =
+source Ready PagesLost Waiting
+
+destination Open CancellationRequest Ended
+destination Transfer CancellationRequest Ended
+destination Transfer CancellationRequest =
+destination Transfer MapComplete =
+destination Transfer UnitTimeout =
+destination Running MemoryComplete =
+destination Running CancellationRequest =
+";
+
+/// As [`EXPECTED_GROUPS`].
+const EXPECTED_POST_COPY_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
+    (
+        "source",
+        &["Recovering", "Cleanup"],
+        &["PassPostCopy", "MapSent"],
+        "=",
+    ),
+    (
+        "destination",
+        &["Running"],
+        &["Failed", "UnitFailed", "VmGone"],
+        "Lost",
+    ),
+];
+
+fn expected_transitions(rows: &str, groups: &[(&str, &[&str], &[&str], &str)]) -> BTreeSet<String> {
     let row = |node: &str, state: &str, event: &str, next: &str| {
         let event = event
             .replace('{', " { ")
@@ -467,23 +630,18 @@ fn expected_transitions() -> BTreeSet<String> {
         let next = if next == "=" { state } else { next };
         format!("{node} {state} {event} {next}")
     };
-    let single = EXPECTED
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let [node, state, event, next] = line.split(' ').collect::<Vec<_>>()[..] else {
-                panic!("invalid line: {line}");
-            };
-            row(node, state, event, next)
-        });
-    let groups = EXPECTED_GROUPS
-        .iter()
-        .flat_map(|(node, states, events, next)| {
-            states.iter().flat_map(move |state| {
-                events
-                    .iter()
-                    .map(move |event| row(node, state, event, next))
-            })
-        });
+    let single = rows.lines().filter(|line| !line.is_empty()).map(|line| {
+        let [node, state, event, next] = line.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("invalid line: {line}");
+        };
+        row(node, state, event, next)
+    });
+    let groups = groups.iter().flat_map(|(node, states, events, next)| {
+        states.iter().flat_map(move |state| {
+            events
+                .iter()
+                .map(move |event| row(node, state, event, next))
+        })
+    });
     single.chain(groups).collect()
 }

@@ -297,6 +297,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     let time = destination.end_blackout(tasks.processors_started());
                     session.event(MigrationEventKind::BlackoutEnded { running, time });
                 }
+                DestinationAction::ReportPostCopyStarted | DestinationAction::GiveUp => {
+                    unreachable!("no page is missing")
+                }
                 DestinationAction::Finish(outcome) => destination.finish(outcome),
                 DestinationAction::Complete => {
                     let sent = outbox.as_ref().map(|outbox| outbox.flushed());
@@ -436,6 +439,7 @@ impl DestinationIo {
     fn finish(&self, outcome: Outcome) {
         let result = match outcome {
             Outcome::Succeeded => TransferResult::Succeeded,
+            Outcome::Lost => unreachable!("only the source needs this"),
             Outcome::Failed => {
                 let error = self.error.get();
                 tracing::warn!(
@@ -523,6 +527,7 @@ impl DestinationIo {
             }
             ToSource::Comparison => ControlMessage::Comparison(self.comparison.lock().clone()),
             ToSource::RestoreComplete => ControlMessage::RestoreComplete,
+            ToSource::AllPagesPresent => unreachable!("no page is missing"),
             ToSource::BlackoutEnded => ControlMessage::BlackoutEnded(DestinationBlackoutEnded {
                 time: *self.blackout.lock(),
             }),

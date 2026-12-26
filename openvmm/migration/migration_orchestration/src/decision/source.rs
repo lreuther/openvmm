@@ -17,6 +17,8 @@ pub enum FromDestination {
     RestoreComplete,
     /// The VM runs on the destination.
     BlackoutEnded,
+    /// The destination has restored the VM, and all missing pages have arrived.
+    AllPagesPresent,
 }
 
 /// How long the blackout would take if the VM stopped now.
@@ -26,6 +28,9 @@ pub enum Estimate {
     Fits,
     /// Above the target.
     Above,
+    /// Above the target. But the VM can run on the destination before all of its memory
+    /// has arrived, and the policy allows this if a limit is reached.
+    PostCopy,
     /// So long that the policy wants to end the attempt if a limit is reached.
     TooLong,
 }
@@ -36,6 +41,8 @@ pub enum ToDestination {
     Description,
     Selection,
     OwnershipTransferReady,
+    /// Only the destination knows whether the VM can already run there.
+    CancellationRequest,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -60,6 +67,9 @@ pub enum SourceEvent {
     Unit(UnitStep),
     /// The guest did not change its power state before the VM stopped.
     NoGuestEvent,
+    /// The list of the missing pages is sent, and all other memory. The missing pages
+    /// follow.
+    MapSent,
     /// The guest changed its power state.
     Halted,
     /// The client wants to run the VM on this node, see
@@ -68,6 +78,8 @@ pub enum SourceEvent {
     Cancelled,
     /// Any operation failed, the other node aborted, or the connection is lost.
     Failed,
+    /// As `Failed`. The other node said that the VM ran there, and is lost.
+    PagesLost,
     /// The VM ends, because a client wants this.
     VmGone,
     /// The attempt left nothing behind.
@@ -100,12 +112,18 @@ pub enum SourceAction {
     /// Ask the owner of the VM whether the guest changed its power state.
     CheckGuest,
     /// Nothing changes the guest memory any more. Send what has changed.
-    SendMemory,
+    SendMemory {
+        /// Only send what the restore needs, and a list of the missing pages. Then send
+        /// these pages.
+        post_copy: bool,
+    },
     /// The state of all units is saved, so they may release their resources.
     AllowRelease,
     ReportSetupDone,
     ReportBlackoutStarted,
     ReportOwnershipTransferReady,
+    /// The VM can run on the destination while pages are missing.
+    ReportPostCopyStarted,
     /// The VM runs on the other node.
     ReportPeerBlackoutEnded,
     /// The units have the state from before the migration.
@@ -191,6 +209,13 @@ pub struct Source {
     no_guest_event: bool,
     /// The units were allowed to stop.
     blackout: bool,
+    /// Some of the memory follows after the blackout. Set at its start.
+    post_copy: bool,
+    map_sent: bool,
+    /// The destination has restored all units.
+    restored: bool,
+    /// The VM ran on the destination, as far as this node knows.
+    ran_on_destination: bool,
     result: Option<Outcome>,
     vm_is_gone: bool,
 }
@@ -212,6 +237,10 @@ impl Source {
             returned: 0,
             no_guest_event: false,
             blackout: false,
+            post_copy: false,
+            map_sent: false,
+            restored: false,
+            ran_on_destination: false,
             result: None,
             vm_is_gone: false,
         }
@@ -227,6 +256,9 @@ impl Source {
             State::Protocol => Some(SourceWait::Negotiation),
             State::Compare => Some(SourceWait::Comparison),
             State::Open => Some(SourceWait::Channels),
+            // The VM can already run on the destination, so a limit must not end the
+            // attempt.
+            State::Ready if self.post_copy => None,
             State::Ready => Some(SourceWait::Restore),
             State::Brownout
             | State::Blackout
@@ -240,7 +272,12 @@ impl Source {
 
     /// Whether the client may continue the VM on this node.
     pub fn accepts_resume(&self) -> bool {
-        self.state == State::Waiting
+        self.state == State::Waiting && self.result != Some(Outcome::Lost)
+    }
+
+    /// Whether the destination decides about a cancellation, and not this node.
+    pub fn asks_for_cancellation(&self) -> bool {
+        self.state == State::Ready && self.post_copy
     }
 
     /// Whether the destination may send `message` now. Everything else is a
@@ -249,13 +286,17 @@ impl Source {
         match message {
             FromDestination::Reply { .. } => self.state == State::Protocol,
             FromDestination::Comparison { .. } => self.state == State::Compare,
-            FromDestination::RestoreComplete => self.state == State::Ready,
+            FromDestination::RestoreComplete => self.state == State::Ready && !self.restored,
+            FromDestination::AllPagesPresent => {
+                self.state == State::Ready && self.post_copy && self.restored
+            }
             // Only if a client runs the VM on both nodes, the message can arrive
             // after the state `Waiting`.
-            FromDestination::BlackoutEnded => matches!(
-                self.state,
-                State::Waiting | State::Returning | State::Recovering | State::Cleanup
-            ),
+            FromDestination::BlackoutEnded => match self.state {
+                State::Ready => self.post_copy && self.restored,
+                State::Waiting | State::Returning | State::Recovering | State::Cleanup => true,
+                _ => false,
+            },
         }
     }
 
@@ -311,7 +352,8 @@ impl Source {
             (
                 State::Blackout,
                 Event::Unit(UnitStep::Stopped | UnitStep::Saved | UnitStep::Released)
-                | Event::NoGuestEvent,
+                | Event::NoGuestEvent
+                | Event::MapSent,
             ) => self.blackout_event(event),
             (
                 State::Protocol
@@ -319,17 +361,32 @@ impl Source {
                 | State::Open
                 | State::Brownout
                 | State::Blackout,
-                Event::Halted | Event::Cancelled | Event::Failed,
+                Event::Halted | Event::Cancelled | Event::Failed | Event::PagesLost,
             ) => recover(),
 
             // The handover. From here on, the destination could run the VM.
             (State::Ready, Event::Peer(FromDestination::RestoreComplete)) => {
+                self.restored = true;
+                match self.post_copy {
+                    true => return Vec::new(),
+                    false => (State::Waiting, vec![self.finish(Outcome::Succeeded)]),
+                }
+            }
+            (State::Ready, Event::Peer(FromDestination::BlackoutEnded)) => {
+                self.ran_on_destination = true;
+                (State::Ready, vec![Action::ReportPeerBlackoutEnded])
+            }
+            (State::Ready, Event::Peer(FromDestination::AllPagesPresent)) => {
                 (State::Waiting, vec![self.finish(Outcome::Succeeded)])
             }
-            (State::Ready, Event::Cancelled | Event::Failed) => (
-                State::Waiting,
-                vec![Action::Abort, self.finish(Outcome::Failed)],
+            (State::Ready, Event::Cancelled) if self.asks_for_cancellation() => (
+                State::Ready,
+                vec![Action::Send(ToDestination::CancellationRequest)],
             ),
+            (State::Ready, Event::Cancelled | Event::Failed | Event::PagesLost) => {
+                self.ran_on_destination |= event == Event::PagesLost;
+                (State::Waiting, vec![Action::Abort, self.fail()])
+            }
             (State::Waiting, Event::Peer(FromDestination::BlackoutEnded)) => {
                 (State::Waiting, vec![Action::ReportPeerBlackoutEnded])
             }
@@ -379,11 +436,7 @@ impl Source {
             ),
             (State::Ready, Event::VmGone) => (
                 State::Recovering,
-                vec![
-                    Action::Abort,
-                    self.finish(Outcome::Failed),
-                    Action::StopUnits,
-                ],
+                vec![Action::Abort, self.fail(), Action::StopUnits],
             ),
             (State::Waiting, Event::VmGone) => (State::Recovering, vec![Action::StopUnits]),
             (State::Returning | State::Recovering | State::Cleanup, Event::VmGone) => {
@@ -394,7 +447,7 @@ impl Source {
             // direction, or its result is final.
             (
                 State::Recovering | State::Returning | State::Cleanup | State::Waiting,
-                Event::Failed | Event::Cancelled,
+                Event::Failed | Event::PagesLost | Event::Cancelled,
             )
             // The owner of the VM handles this as soon as it controls the units.
             | (State::Recovering | State::Returning | State::Cleanup, Event::Halted)
@@ -403,7 +456,8 @@ impl Source {
                 Event::ChannelsOpen
                 | Event::PassDone { .. }
                 | Event::Prepared
-                | Event::NoGuestEvent,
+                | Event::NoGuestEvent
+                | Event::MapSent,
             )
             | (
                 State::Blackout
@@ -442,6 +496,7 @@ impl Source {
             ]);
             State::Recovering
         } else if self.preparation == Preparation::Done {
+            self.post_copy = estimate == Estimate::PostCopy;
             self.stop(&mut actions)
         } else {
             self.prepare(&mut actions);
@@ -471,9 +526,18 @@ impl Source {
         SourceAction::Finish(outcome)
     }
 
-    /// Whether the state of all units is saved, and the guest did not halt.
+    /// The transfer failed after the ownership transfer.
+    fn fail(&mut self) -> SourceAction {
+        self.finish(match self.ran_on_destination {
+            true => Outcome::Lost,
+            false => Outcome::Failed,
+        })
+    }
+
+    /// Whether the state of all units is saved, and the guest did not halt. The
+    /// destination also knows which pages are missing.
     fn state_saved(&self) -> bool {
-        self.saved == self.units && self.no_guest_event
+        self.saved == self.units && self.no_guest_event && (self.map_sent || !self.post_copy)
     }
 
     fn blackout_event(&mut self, event: SourceEvent) -> (State, Vec<SourceAction>) {
@@ -490,7 +554,12 @@ impl Source {
             SourceEvent::Unit(UnitStep::Released) => self.released += 1,
             SourceEvent::NoGuestEvent => {
                 self.no_guest_event = true;
-                actions.push(SourceAction::SendMemory);
+                let post_copy = self.post_copy;
+                actions.push(SourceAction::SendMemory { post_copy });
+            }
+            SourceEvent::MapSent => {
+                self.map_sent = true;
+                actions.push(SourceAction::ReportPostCopyStarted);
             }
             event => unreachable!("{event:?}"),
         }
