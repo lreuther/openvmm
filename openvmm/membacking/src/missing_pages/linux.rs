@@ -13,6 +13,7 @@ use super::GuestView;
 use crate::mapping_manager::VaMapper;
 use memory_range::MemoryRange;
 use pal_event::Event;
+use parking_lot::RwLock;
 use std::io;
 use std::os::fd::AsFd;
 use std::os::fd::AsRawFd;
@@ -22,7 +23,8 @@ use std::thread::JoinHandle;
 use userfaultfd::Userfaultfd;
 
 pub(crate) struct View {
-    uffd: Arc<Userfaultfd>,
+    /// `None` after all memory is released. Then nobody waits any more.
+    uffd: RwLock<Option<Arc<Userfaultfd>>>,
     /// The host address of the first guest page. The owner of the mapping also owns
     /// this object.
     base: usize,
@@ -49,7 +51,7 @@ impl View {
             unsafe { uffd.register(address, range.len() as usize) }?;
         }
         Ok(Self {
-            uffd: Arc::new(uffd),
+            uffd: RwLock::new(Some(Arc::new(uffd))),
             base,
             install: Arc::downgrade(install),
         })
@@ -59,9 +61,26 @@ impl View {
         (self.base + range.start() as usize, range.len() as usize)
     }
 
+    /// Runs `change` on the host address and the size of the range, unless nobody can
+    /// wait for it any more.
+    fn change(
+        &self,
+        range: MemoryRange,
+        change: impl FnOnce(&Userfaultfd, usize, usize) -> io::Result<()>,
+    ) -> io::Result<()> {
+        match &*self.uffd.read() {
+            Some(uffd) => {
+                let (address, len) = self.address(range);
+                change(uffd, address, len)
+            }
+            None => Ok(()),
+        }
+    }
+
     /// Returns a function that starts the thread that handles the faults.
     pub fn reader(&self) -> impl FnOnce(Arc<Core>) -> io::Result<FaultReader> + use<> {
-        let (uffd, base) = (self.uffd.clone(), self.base);
+        let uffd = self.uffd.read().clone().expect("the memory is closed");
+        let base = self.base;
         move |core| {
             let stop = Arc::new(Event::new());
             let thread = std::thread::Builder::new()
@@ -82,33 +101,37 @@ impl GuestView for View {
     fn activated(&self, ram: &[MemoryRange]) -> io::Result<()> {
         // An access that came too early waits, although its event is processed.
         for &range in ram {
-            let (address, len) = self.address(range);
-            self.uffd.wake(address, len)?;
+            self.change(range, |uffd, address, len| uffd.wake(address, len))?;
         }
         Ok(())
     }
 
     fn open(&self, range: MemoryRange) -> io::Result<()> {
-        let (address, len) = self.address(range);
-        match self.uffd.open(address, len) {
-            // The memory object has a hole. Such a page is present, and contains zeros.
-            Err(error) if error.raw_os_error() == Some(libc::EFAULT) => {
-                let install = self.install.upgrade();
-                install.ok_or(error)?.populate(range)?;
-                self.uffd.open(address, len)
+        self.change(range, |uffd, address, len| {
+            match uffd.open(address, len) {
+                // The memory object has a hole. Such a page is present, and contains
+                // zeros.
+                Err(error) if error.raw_os_error() == Some(libc::EFAULT) => {
+                    let install = self.install.upgrade();
+                    install.ok_or(error)?.populate(range)?;
+                    uffd.open(address, len)
+                }
+                result => result,
             }
-            result => result,
-        }
+        })
     }
 
     fn release(&self, range: MemoryRange) -> io::Result<()> {
-        let (address, len) = self.address(range);
-        self.uffd.unregister(address, len)
+        self.change(range, |uffd, address, len| uffd.unregister(address, len))
     }
 
     fn poison(&self, range: MemoryRange) -> io::Result<()> {
-        let (address, len) = self.address(range);
-        self.uffd.poison(address, len)
+        self.change(range, |uffd, address, len| uffd.poison(address, len))
+    }
+
+    fn all_released(&self) {
+        // The thread that handles the faults closes the descriptor when it ends.
+        *self.uffd.write() = None;
     }
 }
 

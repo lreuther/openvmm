@@ -78,15 +78,38 @@ pub struct GuestMemoryManager {
 /// Why the RAM cannot be closed.
 #[derive(Debug, Error)]
 pub enum CloseRamError {
-    /// The content of this RAM cannot arrive later.
-    #[error("{0}")]
-    NotSupported(&'static str),
     /// The second mapping does not exist.
     #[error("the second mapping of the RAM cannot be created")]
     InstallView(#[source] VaMapperError),
     /// The operating system did not close the mapping.
     #[error("the mapping of the RAM cannot be closed")]
     Close(#[source] io::Error),
+}
+
+/// RAM whose content can arrive while the VM already runs.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct ClosableRam {
+    guest: Arc<VaMapper>,
+    mapping_manager: MappingManagerClient,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl ClosableRam {
+    /// Closes `ram`, which must be all RAM in ascending order. Nobody may have used it
+    /// yet, neither this process nor the VM.
+    ///
+    /// Also returns the ranges that somebody waits for.
+    pub async fn close(
+        self,
+        ram: Vec<MemoryRange>,
+        handling: FaultHandling,
+    ) -> Result<(MissingPages, mesh::Receiver<MemoryRange>), CloseRamError> {
+        let install = self.mapping_manager.new_install_mapper().await;
+        let install = install.map_err(CloseRamError::InstallView)?;
+        let (send, requests) = mesh::channel();
+        let missing = MissingPages::close(ram, handling, self.guest, install, send);
+        Ok((missing.map_err(CloseRamError::Close)?, requests))
+    }
 }
 
 /// Properties of the RAM that matter for whoever tracks its changes.
@@ -1048,30 +1071,21 @@ impl GuestMemoryManager {
         ChangeTracking::new(ram, write_log, hypervisor)
     }
 
-    /// Closes `ram`, which must be all RAM in ascending order. Its content can then
-    /// arrive while the VM already runs. Nobody may have used it yet, neither this
-    /// process nor the VM.
-    ///
-    /// Also returns the ranges that somebody waits for.
+    /// Returns an object that can close the RAM, so that its content can arrive while the
+    /// VM already runs. Otherwise, returns why this is not possible.
     #[cfg(any(windows, target_os = "linux"))]
-    pub async fn close_ram(
-        &self,
-        ram: Vec<MemoryRange>,
-        handling: FaultHandling,
-    ) -> Result<(MissingPages, mesh::Receiver<MemoryRange>), CloseRamError> {
-        if let Some(reason) = self.cannot_close_ram() {
-            return Err(CloseRamError::NotSupported(reason));
+    pub fn closable_ram(&self) -> Result<ClosableRam, &'static str> {
+        match self.cannot_close_ram() {
+            Some(reason) => Err(reason),
+            None => Ok(ClosableRam {
+                guest: self.va_mapper.clone(),
+                mapping_manager: self.mapping_manager.client().clone(),
+            }),
         }
-        let install = self.mapping_manager.client().new_install_mapper();
-        let install = install.await.map_err(CloseRamError::InstallView)?;
-        let (send, requests) = mesh::channel();
-        let guest = self.va_mapper.clone();
-        let missing = MissingPages::close(ram, handling, guest, install, send);
-        Ok((missing.map_err(CloseRamError::Close)?, requests))
     }
 
     /// Returns why the content of the RAM cannot arrive later, if this is so.
-    pub fn cannot_close_ram(&self) -> Option<&'static str> {
+    fn cannot_close_ram(&self) -> Option<&'static str> {
         let any = |property: fn(&RamBacking) -> bool| self.guest_ram.iter().any(property);
         let shared = |ram: &RamBacking| {
             ram.mappable.is_some() && ram.file_mapping_mode == FileMappingMode::Shared
