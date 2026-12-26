@@ -57,6 +57,8 @@ pub struct State {
     /// The guest changes these pages again directly after somebody has collected
     /// them, i.e. as fast as possible.
     pub rewritten: BTreeSet<u64>,
+    /// The restore of the VM accesses these pages.
+    pub restored: BTreeSet<u64>,
 }
 
 impl TestMemory {
@@ -234,6 +236,13 @@ impl MemoryChanges for Changes {
 
     fn collect_final(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError> {
         self.pages(block, true)
+    }
+
+    fn restore_pages(&self) -> Result<Vec<MemoryRange>, TrackingError> {
+        let state = self.0.state();
+        let pages = state.restored.iter();
+        let pages = pages.map(|&page| MemoryRange::from_4k_gpn_range(page..page + 1));
+        Ok(memory_range::flatten_ranges(pages).collect())
     }
 
     fn late_changes(&self) -> Vec<MemoryRange> {

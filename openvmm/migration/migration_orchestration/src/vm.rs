@@ -64,6 +64,11 @@ pub trait MemoryChanges: Send + Sync {
     /// Returns the pages of a block that nobody has collected yet. Only for the
     /// final pass.
     fn collect_final(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError>;
+    /// Returns the memory that the VM accesses when its state is restored, in ascending
+    /// order. Only after [`Self::begin_final`].
+    ///
+    /// If this is not complete, a restore has to wait for the rest.
+    fn restore_pages(&self) -> Result<Vec<MemoryRange>, TrackingError>;
     /// Returns some of the memory that has changed since the final pass. This only
     /// contains the changes by this process.
     fn late_changes(&self) -> Vec<MemoryRange>;

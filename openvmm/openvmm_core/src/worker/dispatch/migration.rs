@@ -122,9 +122,15 @@ impl migration_orchestration::UnitControl for MigratedUnit {
 }
 
 /// Finds the changes of the guest memory for the orchestration.
-struct MemoryTracking(membacking::ChangeTracking);
+struct MemoryTracking {
+    changes: membacking::ChangeTracking,
+    partition: Arc<dyn HvlitePartition>,
+}
 
-struct MemoryChanges(membacking::ChangeTracker);
+struct MemoryChanges {
+    changes: membacking::ChangeTracker,
+    partition: Arc<dyn HvlitePartition>,
+}
 
 struct CollectedPages<'a>(membacking::CollectedPages<'a>);
 
@@ -133,7 +139,7 @@ const MAX_LATE_CHANGES: usize = 16;
 
 impl migration_orchestration::MemoryTracking for MemoryTracking {
     fn capabilities(&self) -> Option<DirtyTrackingCapabilities> {
-        self.0.hypervisor()
+        self.changes.hypervisor()
     }
 
     fn start(
@@ -141,10 +147,10 @@ impl migration_orchestration::MemoryTracking for MemoryTracking {
         vm_runs: bool,
     ) -> Result<Box<dyn migration_orchestration::MemoryChanges>, MigrationError> {
         let started = match vm_runs {
-            true => self.0.start(),
-            false => self.0.start_without_vm(),
+            true => self.changes.start(),
+            false => self.changes.start_without_vm(),
         };
-        let tracker = started.map_err(|error| {
+        let changes = started.map_err(|error| {
             let reason = match &error {
                 ChangeTrackingError::Untracked(_) | ChangeTrackingError::NotSupported => {
                     MigrationErrorReason::UnsupportedVm
@@ -155,11 +161,14 @@ impl migration_orchestration::MemoryTracking for MemoryTracking {
             rejected(reason, Role::Source, message)
                 .with(MigrationErrorItem::from_error("tracking", &error))
         })?;
-        Ok(Box::new(MemoryChanges(tracker)))
+        Ok(Box::new(MemoryChanges {
+            changes,
+            partition: self.partition.clone(),
+        }))
     }
 
     fn vm_ends(&self) {
-        self.0.vm_ends();
+        self.changes.vm_ends();
     }
 }
 
@@ -169,7 +178,7 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
             hypervisor,
             marked_pages,
             held_pages,
-        } = self.0.refresh(RefreshDetail::Ranges)?;
+        } = self.changes.refresh(RefreshDetail::Ranges)?;
         Ok(PassEstimate {
             hypervisor,
             marked_pages,
@@ -181,11 +190,11 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
         &self,
         block: Block,
     ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
-        Ok(Box::new(CollectedPages(self.0.collect(block)?)))
+        Ok(Box::new(CollectedPages(self.changes.collect(block)?)))
     }
 
     fn begin_final(&self) -> Result<(), TrackingError> {
-        self.0.begin_final()?;
+        self.changes.begin_final()?;
         Ok(())
     }
 
@@ -193,11 +202,16 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
         &self,
         block: Block,
     ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
-        Ok(Box::new(CollectedPages(self.0.collect_final(block)?)))
+        Ok(Box::new(CollectedPages(self.changes.collect_final(block)?)))
+    }
+
+    fn restore_pages(&self) -> Result<Vec<MemoryRange>, TrackingError> {
+        let hypervisor = self.partition.hypervisor_accessed_pages()?;
+        Ok(self.changes.restore_pages(hypervisor))
     }
 
     fn late_changes(&self) -> Vec<MemoryRange> {
-        self.0.late_changes(MAX_LATE_CHANGES)
+        self.changes.late_changes(MAX_LATE_CHANGES)
     }
 }
 
@@ -326,7 +340,10 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
         processors: vm.inner.processor_topology.vp_count(),
         units: units.collect(),
         running: vm.running,
-        memory_tracking: Arc::new(MemoryTracking(tracking)),
+        memory_tracking: Arc::new(MemoryTracking {
+            changes: tracking,
+            partition: vm.inner.partition.clone(),
+        }),
     };
     (session, migrated)
 }
