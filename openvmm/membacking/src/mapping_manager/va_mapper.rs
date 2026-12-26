@@ -147,6 +147,9 @@ pub(crate) enum MapperRole {
     },
     /// Any other mapper; plain read-write 4 KB pages.
     Secondary,
+    /// As `Secondary`, but nobody can use it to change the memory of a running VM. It only
+    /// receives content that the VM does not have yet.
+    Install,
 }
 
 pub(crate) struct VaMapperConfig {
@@ -1301,7 +1304,7 @@ impl VaMapper {
             MapperRole::Primary {
                 supports_memory_fault_resolution,
             } => (true, supports_memory_fault_resolution),
-            MapperRole::Secondary => (false, false),
+            MapperRole::Secondary | MapperRole::Install => (false, false),
         };
         let mapping = match &remote_process {
             None => SparseMapping::new_with_minimum_alignment(
@@ -1372,7 +1375,11 @@ impl VaMapper {
             .req_send
             .call(
                 MappingRequest::AddMapper,
-                super::manager::AddMapperParams { send, eager },
+                super::manager::AddMapperParams {
+                    send,
+                    eager,
+                    changes_memory: role != MapperRole::Install,
+                },
             )
             .await
         {

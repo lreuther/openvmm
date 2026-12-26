@@ -104,6 +104,8 @@ pub use change_tracker::CollectedPages;
 pub use change_tracker::PassEstimate;
 pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
+#[cfg(any(windows, target_os = "linux"))]
+pub use memory_manager::ClosableRam;
 pub use memory_manager::CloseRamError;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;

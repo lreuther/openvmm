@@ -256,7 +256,8 @@ async fn close_ram<P: 'static + Partition + PartitionMemoryMapper>(
         .await?;
     anyhow::ensure!(partition.supports_missing_pages());
     let ram = vec![MemoryRange::new(0..RAM)];
-    Ok(manager.close_ram(ram, fault_handling()?).await?)
+    let closable = manager.closable_ram().map_err(anyhow::Error::msg)?;
+    Ok(closable.close(ram, fault_handling()?).await?)
 }
 
 impl TestVm {

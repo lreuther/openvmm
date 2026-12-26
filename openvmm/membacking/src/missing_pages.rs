@@ -86,6 +86,14 @@ pub(crate) trait GuestView: Send + Sync {
     fn release(&self, range: MemoryRange) -> io::Result<()>;
     /// Lets each access to a page fail that is not open, and wakes its waiters.
     fn poison(&self, range: MemoryRange) -> io::Result<()>;
+    /// All memory is released, so nobody needs this object any more.
+    fn all_released(&self) {}
+    /// Nobody handles faults any more. All missing pages are poisoned, and stay so. The
+    /// others must be accessible without help from now on.
+    fn abandoned(&self, ram: &[MemoryRange]) -> io::Result<()> {
+        let _ = ram;
+        Ok(())
+    }
 }
 
 /// Why an operation on missing pages failed.
@@ -388,8 +396,10 @@ impl Core {
             }
         }
         // Several threads can release a block, which has no effect.
-        if !self.released[block.index()].swap(true, Ordering::AcqRel) {
-            self.closed.fetch_sub(1, Ordering::AcqRel);
+        if !self.released[block.index()].swap(true, Ordering::AcqRel)
+            && self.closed.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            self.view.all_released();
         }
         Ok(true)
     }
@@ -622,9 +632,17 @@ impl FaultHandling {
 
 /// The missing pages of the RAM, for the owner of the installation.
 ///
-/// If this is dropped while pages are missing, they are lost.
+/// If this is dropped while pages are missing, they are lost. Otherwise, the rest of the
+/// memory still opens in the background.
 pub struct MissingPages {
     core: Arc<Core>,
+    resources: Arc<Resources>,
+    /// The next step of the threads that open present memory.
+    next: Arc<AtomicUsize>,
+}
+
+/// What accesses need until all memory is open.
+struct Resources {
     install_view: GuestMemory,
     #[cfg(target_os = "linux")]
     _reader: linux::FaultReader,
@@ -632,9 +650,22 @@ pub struct MissingPages {
 
 impl Drop for MissingPages {
     fn drop(&mut self) {
-        if self.core.missing() != 0 || !self.core.is_open() {
+        if self.core.missing() != 0 || self.core.phase() != Phase::Active {
             // The process must not continue with memory whose content is not known.
             let _ = self.core.give_up(|| ());
+            // While the devices end, they can still use other memory.
+            if let Err(error) = self.core.view.abandoned(&self.core.ram) {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "the memory of a lost VM cannot be opened"
+                );
+            }
+        } else if let Err(error) = self.core.open_present_memory(&self.next) {
+            // Usually, the threads have already done everything.
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "present memory cannot be opened"
+            );
         }
     }
 }
@@ -654,7 +685,10 @@ impl MissingPages {
         guest.set_missing_pages(core.clone());
         Ok(Self {
             core,
-            install_view: GuestMemory::new("install", install),
+            resources: Arc::new(Resources {
+                install_view: GuestMemory::new("install", install),
+            }),
+            next: Default::default(),
         })
     }
 
@@ -673,15 +707,18 @@ impl MissingPages {
         let core = Arc::new(Core::new(ram, Box::new(view), requests));
         guest.set_missing_pages(core.clone());
         Ok(Self {
-            _reader: start_reader(core.clone())?,
+            resources: Arc::new(Resources {
+                _reader: start_reader(core.clone())?,
+                install_view,
+            }),
             core,
-            install_view,
+            next: Default::default(),
         })
     }
 
     /// The mapping for everything that arrives before the activation.
     pub fn install_view(&self) -> &GuestMemory {
-        &self.install_view
+        &self.resources.install_view
     }
 
     /// Adds the missing pages of a block. Only before [`Self::activate`].
@@ -692,11 +729,12 @@ impl MissingPages {
     /// The list is complete. From now on, accesses open pages, or wait.
     pub fn activate(&self) -> Result<(), MissingPagesError> {
         self.core.activate()?;
-        let next = Arc::new(AtomicUsize::new(0));
         for index in 0..OPENERS {
-            let (core, next) = (self.core.clone(), next.clone());
+            let (core, next) = (self.core.clone(), self.next.clone());
+            let resources = self.resources.clone();
             let thread = std::thread::Builder::new().name(format!("open-memory-{index}"));
             let opener = thread.spawn(move || {
+                let _resources = resources;
                 if let Err(error) = core.open_present_memory(&next) {
                     tracing::error!(
                         error = &error as &dyn std::error::Error,
@@ -732,7 +770,7 @@ impl MissingPages {
         assert_eq!(range.len(), content.len() as u64);
         self.core.install(range, |part, offset| {
             let content = &content[offset..offset + part.len() as usize];
-            self.install_view.write_at(part.start(), content)
+            self.install_view().write_at(part.start(), content)
         })
     }
 
@@ -1090,7 +1128,10 @@ mod view_tests {
                 .supports_memory_fault_resolution(cfg!(windows))
                 .add_backing(RamBackingRequest::new(ram.clone()).transparent_hugepages(true));
             let manager = builder.build(PAGES * PAGE_SIZE).await.unwrap();
-            let (missing, requests) = manager.close_ram(ram, handling()).await.unwrap();
+            let closable = manager.closable_ram().unwrap();
+            let (missing, requests) = closable.close(ram, handling()).await.unwrap();
+            // The next migration of the VM must know who can change its memory.
+            assert_eq!(manager.untracked_access().users(), [""; 0]);
             for page in 0..PAGES - 1 {
                 missing
                     .install_view()
@@ -1180,6 +1221,42 @@ mod view_tests {
         assert!(pages.eq((0..PAGES).map(|page| u64::from(page != PAGES - 1))));
     }
 
+    /// The owner does not wait until everything is open.
+    #[async_test]
+    async fn memory_stays_usable_after_the_last_installation() {
+        let Test {
+            guest,
+            missing,
+            requests: _requests,
+            _manager,
+        } = Test::new().await;
+        let mut bitmap = PageBitmap::default();
+        bitmap.insert(5..6);
+        missing.set_missing(Block::containing(0), &bitmap).unwrap();
+        missing.activate().unwrap();
+        assert!(
+            missing
+                .install(page(5), &[2; PAGE_SIZE as usize])
+                .unwrap()
+                .complete
+        );
+        let resources = Arc::downgrade(&missing.resources);
+        drop(missing);
+        let content = |page| match page {
+            5 => 0x0202_0202_0202_0202,
+            page => u64::from(page != PAGES - 1),
+        };
+        for page in 0..PAGES {
+            let number = guest.read_plain::<u64>(page * PAGE_SIZE).unwrap();
+            assert_eq!(number, content(page));
+        }
+        let start = Instant::now();
+        while resources.strong_count() != 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
     #[async_test]
     async fn loss_ends_all_waits_without_old_content() {
         let test = Test::new().await;
@@ -1196,9 +1273,24 @@ mod view_tests {
         for page in [5, 6, 700] {
             test.read(page).unwrap_err();
         }
-        // The devices can still use the other pages while they end.
-        for page in [0, 7, 1000] {
+        // The devices can still use the other pages while they end, also in a window that
+        // nobody has used.
+        for page in [0, 7] {
             assert_eq!(test.read(page).unwrap(), 1);
+        }
+        let Test {
+            guest,
+            missing,
+            requests: _requests,
+            _manager,
+        } = test;
+        drop(missing);
+        let read = |page| guest.read_plain::<u64>(page * PAGE_SIZE);
+        for page in [5, 6, 700] {
+            read(page).unwrap_err();
+        }
+        for page in [4, 699, 1000, 1500] {
+            assert_eq!(read(page).unwrap(), 1);
         }
     }
 
@@ -1208,6 +1300,6 @@ mod view_tests {
         let backing = RamBackingRequest::new(ram.clone()).private_memory(true);
         let builder = GuestMemoryBuilder::new().add_backing(backing);
         let manager = builder.build(PAGES * PAGE_SIZE).await.unwrap();
-        assert!(manager.close_ram(ram, handling()).await.is_err());
+        assert!(manager.closable_ram().is_err());
     }
 }
