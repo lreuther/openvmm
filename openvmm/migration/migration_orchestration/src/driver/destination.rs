@@ -370,6 +370,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     Ok(Completed::Event(DestinationEvent::Acknowledged))
                 }),
                 DestinationAction::AllowStart => {
+                    if let Some(receiver) = &page_receiver {
+                        receiver.processors_run();
+                    }
                     tasks.allow_start(destination.handover.lock().running);
                 }
                 DestinationAction::ReportBlackoutEnded => {
@@ -385,7 +388,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::GiveUp => {
                     let receiver = page_receiver.as_ref().expect("pages are missing");
-                    let MissingPages { pages, requested } = receiver.missing_pages();
+                    let MissingPages {
+                        pages, requested, ..
+                    } = receiver.missing_pages();
                     tracing::warn!(pages, requested, "the missing pages will not arrive");
                     gave_up = Some(receiver.give_up());
                 }

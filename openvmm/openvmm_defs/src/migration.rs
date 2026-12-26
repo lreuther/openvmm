@@ -202,6 +202,9 @@ pub struct MissingPages {
     pub pages: u64,
     /// The pages that somebody on the destination had to wait for, since the start.
     pub requested: u64,
+    /// The ones of these that somebody requested before the VM ran. Only known on the
+    /// destination.
+    pub requested_in_blackout: u64,
 }
 
 /// The time from the stop of the first virtual processor on the source to the

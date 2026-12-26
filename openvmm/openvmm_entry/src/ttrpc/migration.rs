@@ -951,11 +951,16 @@ impl Attempt {
                 });
                 Kind::PostCopyStarted
             }
-            MigrationEventKind::MissingPages(MissingPages { pages, requested }) => {
+            MigrationEventKind::MissingPages(MissingPages {
+                pages,
+                requested,
+                requested_in_blackout,
+            }) => {
                 let start = self.post_copy_start.map_or(0, unix_ms);
                 if let Some(status) = &mut self.status.post_copy {
                     status.missing_pages = pages;
                     status.requested_pages = requested;
+                    status.requested_pages_in_blackout = requested_in_blackout;
                     status.duration_ms = unix_ms(time).saturating_sub(start);
                 }
                 return None;
@@ -1569,10 +1574,15 @@ mod tests {
             assert_eq!(attempt.status.allowed_actions().count(), 0);
             let events = attempt.events.len();
             for (pages, requested) in [(60, 2), (0, 3)] {
-                let progress = Event::MissingPages(MissingPages { pages, requested });
+                let progress = Event::MissingPages(MissingPages {
+                    pages,
+                    requested,
+                    requested_in_blackout: 1,
+                });
                 attempt.apply(update_after(progress, 1000));
                 status.missing_pages = pages;
                 status.requested_pages = requested;
+                status.requested_pages_in_blackout = 1;
                 let current = attempt.status.post_copy.clone().unwrap();
                 assert!((900..60_000).contains(&current.duration_ms));
                 status.duration_ms = current.duration_ms;

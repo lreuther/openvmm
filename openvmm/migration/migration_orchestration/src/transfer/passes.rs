@@ -33,6 +33,7 @@ use crate::protocol::encode_header;
 use crate::session::PageChannels;
 use crate::session::Session;
 use crate::session::violation;
+use crate::test_switches::TestSwitches;
 use crate::timeline::Timeline;
 use crate::vm::MemoryChanges;
 use crate::vm::MemoryTracking;
@@ -81,6 +82,7 @@ pub struct MemorySource<'a> {
     page_channels: Mutex<Option<PageChannels>>,
     /// The memory that the destination does not have at the end of the blackout.
     missing: OnceLock<Missing>,
+    switches: TestSwitches,
     started: Gate,
     is_sent: AtomicBool,
     /// The VM can change its memory again.
@@ -155,6 +157,7 @@ impl<'a> MemorySource<'a> {
             changes: Default::default(),
             page_channels: Default::default(),
             missing: OnceLock::new(),
+            switches: TestSwitches::from_environment(),
             started: Default::default(),
             is_sent: AtomicBool::new(false),
             vm_returns: AtomicBool::new(false),
@@ -378,8 +381,16 @@ impl<'a> MemorySource<'a> {
                 changes.restore_pages()
             };
             let restore = self.walkers().run(prepare).await;
-            let restore = restore.map_err(|error| self.tracking_failed(error))?;
-            let pass = self.new_pass(PassKind::Restore(RestorePages::new(restore)));
+            let mut restore = restore.map_err(|error| self.tracking_failed(error))?;
+            if self.switches.no_restore_pages {
+                restore.clear();
+            }
+            let unchanged = match self.switches.all_pages_missing {
+                true => self.ram.to_vec(),
+                false => Vec::new(),
+            };
+            let pass = PassKind::Restore(RestorePages::new(restore, unchanged));
+            let pass = self.new_pass(pass);
             let result = self.run(&pass).await?;
             let blocks = pass.take_missing_pages();
             let header = ResidencyMapComplete {
@@ -396,8 +407,10 @@ impl<'a> MemorySource<'a> {
         };
         let sent = self.timeline.time("send the missing list", sent);
         let (PassResult { pages, query, .. }, blocks, marker) = sent.await?;
+        let mut list = MissingList::new(blocks);
+        list.repeats = self.switches.repeated_pages;
         let missing = Missing {
-            list: Arc::new(MissingList::new(blocks)),
+            list: Arc::new(list),
             marker: Mutex::new(Some(marker)),
             service: Default::default(),
         };

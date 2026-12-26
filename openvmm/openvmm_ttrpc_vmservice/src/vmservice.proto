@@ -1673,6 +1673,10 @@ message MigrationPostCopyStatus {
     uint64 requested_pages = 3;
     // How long pages were missing until this update.
     uint64 duration_ms = 4;
+    // The requested pages that a device needed before the VM ran, which extends the
+    // blackout. Only set on the destination. Usually 0, because the source sends the
+    // pages that it knows of before the others.
+    uint64 requested_pages_in_blackout = 5;
 }
 
 // How long no virtual processor could run. This is only information. The nodes
