@@ -29,13 +29,21 @@ use memory_range::MemoryRange;
 use pal_async::DefaultDriver;
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
+use virt::BindProcessor;
 use virt::Hv1;
 use virt::Hypervisor;
 use virt::Partition;
+use virt::PartitionAccessState;
 use virt::PartitionMemoryMapper;
+use virt::Processor;
 use virt::VpIndex;
+use virt::vm;
+use virt::vm::AccessVmState as _;
+use virt::vp::AccessVpState as _;
 use virt::x86::vp::Registers;
 use vm_topology::memory::MemoryLayout;
 use x86defs::LargePde;
@@ -214,6 +222,43 @@ fn new_content(page: u64) -> anyhow::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Creates RAM that can be closed.
+async fn new_ram(
+    driver: DefaultDriver,
+    large_pages: bool,
+) -> anyhow::Result<(Fixture, GuestMemoryManager)> {
+    let layout = MemoryLayout::new(RAM, &[], &[], &[], None)?;
+    let backing = RamBackingRequest::new(vec![MemoryRange::new(0..RAM)]);
+    let manager = GuestMemoryBuilder::new()
+        .supports_memory_fault_resolution(true)
+        .add_backing(backing.transparent_hugepages(large_pages))
+        .build(RAM)
+        .await?;
+    let memory = manager.client().guest_memory().await?;
+    let resolver = Some(manager.memory_fault_resolver());
+    let fixture = Fixture::with_memory(driver, VPS as u32, layout, memory, resolver).await?;
+    Ok((fixture, manager))
+}
+
+/// Maps the RAM into the partition, and closes it.
+async fn close_ram<P: 'static + Partition + PartitionMemoryMapper>(
+    manager: &mut GuestMemoryManager,
+    partition: &Arc<P>,
+) -> anyhow::Result<(MissingPages, mesh::Receiver<MemoryRange>)> {
+    manager
+        .attach_partition(
+            Vtl::Vtl0,
+            &partition.memory_mapper(Vtl::Vtl0),
+            None,
+            partition.host_access(),
+            partition.supports_device_memory(),
+        )
+        .await?;
+    anyhow::ensure!(partition.supports_missing_pages());
+    let ram = vec![MemoryRange::new(0..RAM)];
+    Ok(manager.close_ram(ram, fault_handling()?).await?)
+}
+
 impl TestVm {
     async fn new<H: Hypervisor>(
         driver: DefaultDriver,
@@ -223,32 +268,12 @@ impl TestVm {
     where
         H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
     {
-        let layout = MemoryLayout::new(RAM, &[], &[], &[], None)?;
-        let ram = vec![MemoryRange::new(0..RAM)];
-        let backing = RamBackingRequest::new(ram.clone()).transparent_hugepages(large_pages);
-        let mut manager = GuestMemoryBuilder::new()
-            .supports_memory_fault_resolution(true)
-            .add_backing(backing)
-            .build(RAM)
-            .await?;
+        let (fixture, mut manager) = new_ram(driver, large_pages).await?;
         let memory = manager.client().guest_memory().await?;
-        let resolver = Some(manager.memory_fault_resolver());
-        let fixture =
-            Fixture::with_memory(driver, VPS as u32, layout, memory.clone(), resolver).await?;
         let (partition, binders) = fixture.build_with_vps(hv, false)?;
         let partition = Arc::new(partition);
-        manager
-            .attach_partition(
-                Vtl::Vtl0,
-                &partition.memory_mapper(Vtl::Vtl0),
-                None,
-                partition.host_access(),
-                partition.supports_device_memory(),
-            )
-            .await?;
-        anyhow::ensure!(partition.supports_missing_pages());
         // A migration also closes the memory of a complete VM.
-        let (missing, requests) = manager.close_ram(ram, fault_handling()?).await?;
+        let (missing, requests) = close_ram(&mut manager, &partition).await?;
         let registers = prepare(missing.install_view())?;
         let mut bitmap = PageBitmap::default();
         missing_pages().for_each(|page| bitmap.insert(page as usize..page as usize + 1));
@@ -349,6 +374,76 @@ impl TestVm {
         }
         Ok(())
     }
+}
+
+backend_test!(pages_of_the_hypervisor_are_known, creates_partition, hv1: true, requires: [missing_pages, hv1]);
+/// The restore of a VM must not have to wait for a page that is not known before.
+async fn pages_of_the_hypervisor_are_known<H: Hypervisor>(
+    driver: DefaultDriver,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: 'static + Partition + PartitionAccessState + PartitionMemoryMapper + Hv1,
+{
+    let (fixture, mut manager) = new_ram(driver, false).await?;
+    let (partition, mut binders) = fixture.build_with_vps(hv, true)?;
+    let partition = Arc::new(partition);
+    let (missing, mut requests) = close_ram(&mut manager, &partition).await?;
+    let mut all = PageBitmap::default();
+    all.insert(0..(RAM / PAGE) as usize);
+    missing.set_missing(Block::containing(0), &all)?;
+    missing.activate()?;
+
+    let binders = binders.iter_mut().map(|binder| binder.bind());
+    let mut processors = binders.collect::<Result<Vec<_>, _>>()?;
+    // The first two belong to the VM.
+    let pages = (3..).step_by(2).take(2 + processors.len());
+    let pages = pages.collect::<Vec<u64>>();
+    let mut set_pages = |enable: u64| {
+        let mut values = pages.iter().map(|page| (page * PAGE) | enable);
+        let mut access = partition.access_state(Vtl::Vtl0);
+        access.set_hypercall(&vm::HypercallMsrs {
+            guest_os_id: 1,
+            hypercall: values.next().unwrap(),
+        })?;
+        access.set_reference_tsc_page(&vm::ReferenceTscPage {
+            tsc_reference_page: values.next().unwrap(),
+        })?;
+        for processor in &mut processors {
+            let mut access = processor.access_state(Vtl::Vtl0);
+            let mut msrs = access.synic_msrs()?;
+            msrs.vp_assist_page = values.next().unwrap();
+            access.set_synic_msrs(&msrs)?;
+        }
+        anyhow::Ok(partition.hypervisor_accessed_pages()?)
+    };
+    let done = AtomicBool::new(false);
+    let (enabled, requested) = std::thread::scope(|scope| {
+        let pages = scope.spawn(|| {
+            let mut requested = Vec::new();
+            while !done.load(Ordering::Acquire) {
+                if let Ok(range) = requests.try_recv() {
+                    missing.install(range, &[0; PAGE as usize])?;
+                    requested.push(range.start_4k_gpn());
+                }
+                std::thread::yield_now();
+            }
+            anyhow::Ok(requested)
+        });
+        let enabled = set_pages(1);
+        done.store(true, Ordering::Release);
+        anyhow::Ok((enabled?, pages.join().unwrap()?))
+    })?;
+    tracing::info!(?enabled, ?requested);
+    // The Windows hypervisor accesses these pages only if the guest does.
+    let expected: &[u64] = if cfg!(windows) { &[] } else { &pages };
+    anyhow::ensure!(enabled == expected, "{enabled:?}");
+    let unknown = requested.iter().find(|page| !enabled.contains(page));
+    anyhow::ensure!(unknown.is_none(), "{requested:?}");
+    anyhow::ensure!(requested.is_empty() == cfg!(windows), "{requested:?}");
+    let disabled = set_pages(0)?;
+    anyhow::ensure!(disabled.is_empty(), "{disabled:?}");
+    Ok(())
 }
 
 backend_test!(vps_wait_for_missing_pages, creates_partition, hv1: false, requires: [missing_pages]);
