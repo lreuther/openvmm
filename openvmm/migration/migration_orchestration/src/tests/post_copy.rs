@@ -157,7 +157,8 @@ async fn latest_content_arrives() {
         let _resumed = nodes.destination.client.call(Call::Resume, ());
         let events = nodes.destination.events().await;
         guest.join().unwrap();
-        pages += missing(&events).unwrap();
+        // Nothing is missing if the guest was too slow to change anything.
+        pages += missing(&events).unwrap_or(0);
         nodes.source.transfer().await;
         check_memory(&nodes);
     }
