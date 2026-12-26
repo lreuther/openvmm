@@ -91,12 +91,20 @@ const MESSAGES: &[MessageType] = &[
     MessageType::DESTINATION_BLACKOUT_ENDED,
 ];
 
-/// The protocol of this build. Different builds are not compatible yet, so each
-/// message type is required.
+/// Only for the feature [`POST_COPY`](super::POST_COPY).
+const POST_COPY_MESSAGES: &[MessageType] = &[
+    MessageType::ALL_PAGES_PRESENT,
+    MessageType::CANCELLATION_REQUEST,
+    MessageType::PAGE_REQUEST,
+    MessageType::RESIDENCY_MAP_BLOCK,
+    MessageType::RESIDENCY_MAP_COMPLETE,
+];
+
+/// The protocol of this build. Each message type of the first revision is required.
 pub const PROTOCOL: Protocol = Protocol {
     groups: &[GroupDefinition {
         id: 1,
-        revisions: &[MESSAGES],
+        revisions: &[MESSAGES, POST_COPY_MESSAGES],
     }],
     message_types: &[],
     excluded_types: &[],

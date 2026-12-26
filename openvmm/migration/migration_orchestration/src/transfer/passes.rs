@@ -10,9 +10,13 @@ use super::checksums::checksum;
 use super::memory::STEP;
 use super::memory::chunks;
 use super::memory::memory_error;
+use super::page_service::MissingList;
+use super::page_service::PageService;
 use super::walkers::Pass;
 use super::walkers::PassError;
+use super::walkers::PassKind;
 use super::walkers::PassResult;
+use super::walkers::RestorePages;
 use super::walkers::Walkers;
 use crate::decision::readiness::Assessment;
 use crate::decision::readiness::PassReport;
@@ -23,8 +27,12 @@ use crate::protocol::Checksum;
 use crate::protocol::GuestMemoryChecksums;
 use crate::protocol::MAX_CHECKSUMS;
 use crate::protocol::MessageType;
+use crate::protocol::REQUEST_CHANNEL;
+use crate::protocol::ResidencyMapComplete;
 use crate::protocol::encode_header;
+use crate::session::PageChannels;
 use crate::session::Session;
+use crate::session::violation;
 use crate::timeline::Timeline;
 use crate::vm::MemoryChanges;
 use crate::vm::MemoryTracking;
@@ -37,10 +45,12 @@ use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
 use migration_transport::Message;
 use migration_transport::SendOptions;
+use migration_transport::SendTicket;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::ReadinessPolicy;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -67,11 +77,24 @@ pub struct MemorySource<'a> {
     /// Set by the thread that starts the tracking, also if nobody waits for this
     /// any more.
     changes: Arc<Mutex<Option<Arc<dyn MemoryChanges>>>>,
+    /// Only if the VM can run on the destination before all memory has arrived.
+    page_channels: Mutex<Option<PageChannels>>,
+    /// The memory that the destination does not have at the end of the blackout.
+    missing: OnceLock<Missing>,
     started: Gate,
     is_sent: AtomicBool,
     /// The VM can change its memory again.
     vm_returns: AtomicBool,
     state: Mutex<State>,
+}
+
+/// The memory that follows when the VM can run on the destination.
+struct Missing {
+    list: Arc<MissingList>,
+    /// The end of the list that the destination has.
+    marker: Mutex<Option<SendTicket>>,
+    /// Drops its result if it ends without an error.
+    service: Mutex<Option<PageService>>,
 }
 
 /// The progress while the VM runs.
@@ -81,6 +104,8 @@ struct State {
     expected: PassEstimate,
     /// The number of the current pass, or of the last one.
     number: u32,
+    /// The pages that all passes have sent. A page counts each time.
+    sent_pages: u64,
     phase: Phase,
     /// The result of the last pass.
     last: Option<Assessment>,
@@ -128,6 +153,8 @@ impl<'a> MemorySource<'a> {
             channel: OnceLock::new(),
             walkers: Default::default(),
             changes: Default::default(),
+            page_channels: Default::default(),
+            missing: OnceLock::new(),
             started: Default::default(),
             is_sent: AtomicBool::new(false),
             vm_returns: AtomicBool::new(false),
@@ -135,16 +162,18 @@ impl<'a> MemorySource<'a> {
                 readiness: Readiness::new(policy, capabilities, walkers, size),
                 expected: PassEstimate::default(),
                 number: 0,
+                sent_pages: 0,
                 phase: Phase::Starting { ends: false },
                 last: None,
             }),
         }
     }
 
-    /// Sets the channel, as soon as it is open.
-    pub fn open(&self, channel: Channel) {
+    /// Sets the channels, as soon as they are open.
+    pub fn open(&self, channel: Channel, pages: Option<PageChannels>) {
         let result = self.channel.set(channel.split());
         assert!(result.is_ok(), "the channel opens once");
+        *self.page_channels.lock() = pages;
     }
 
     fn sender(&self) -> &ChannelSender {
@@ -205,7 +234,7 @@ impl<'a> MemorySource<'a> {
     pub async fn pass(&self, paced: bool) -> Result<SourceEvent, MigrationError> {
         // PHASE 3: a paced pass waits until there are enough changes.
         let start = Instant::now();
-        let pass = self.new_pass(false);
+        let pass = self.new_pass(PassKind::Changes);
         let (number, expected) = {
             let mut state = self.state.lock();
             if let Phase::Starting { ends: true } = state.phase {
@@ -237,6 +266,7 @@ impl<'a> MemorySource<'a> {
         let refresh = start.elapsed();
         let mut state = self.state.lock();
         state.expected = next;
+        state.sent_pages += pages;
         let result = state.readiness.pass_done(&PassReport {
             pages,
             duration,
@@ -307,7 +337,7 @@ impl<'a> MemorySource<'a> {
             let prepared = self.walkers().run(move || changes.begin_final()).await;
             prepared.map_err(|error| self.tracking_failed(error))?;
             let refresh = start.elapsed();
-            let result = self.run(&self.new_pass(true)).await?;
+            let result = self.run(&self.new_pass(PassKind::Final)).await?;
             self.session.step(STEP, self.sender().flush()).await?;
             Ok((refresh, result))
         };
@@ -334,6 +364,126 @@ impl<'a> MemorySource<'a> {
         self.session.step(STEP, self.sender().finish()).await
     }
 
+    /// Sends the pages that the restore of the VM needs, after the VM has stopped, and a
+    /// list of the other ones that changed. These are missing on the destination at first.
+    ///
+    /// All passes before are complete, so the destination cannot confuse their pages with
+    /// the current ones.
+    pub async fn send_missing_list(&self) -> Result<SourceEvent, MigrationError> {
+        let start = Instant::now();
+        let sent = async {
+            let changes = self.changes();
+            let prepare = move || {
+                changes.begin_final()?;
+                changes.restore_pages()
+            };
+            let restore = self.walkers().run(prepare).await;
+            let restore = restore.map_err(|error| self.tracking_failed(error))?;
+            let pass = self.new_pass(PassKind::Restore(RestorePages::new(restore)));
+            let result = self.run(&pass).await?;
+            let blocks = pass.take_missing_pages();
+            let header = ResidencyMapComplete {
+                sent_pages: self.state.lock().sent_pages + result.pages,
+                blocks: blocks.len() as u32,
+                missing_pages: blocks.iter().map(|(_, pages)| pages.count() as u64).sum(),
+            };
+            let data = encode_header(MessageType::RESIDENCY_MAP_COMPLETE, header);
+            let message = Message::new().copy(&data);
+            let options = SendOptions::default();
+            let marker = self.sender().send(message, &options);
+            let marker = self.session.step(STEP, marker).await?;
+            Ok((result, blocks, marker))
+        };
+        let sent = self.timeline.time("send the missing list", sent);
+        let (PassResult { pages, query, .. }, blocks, marker) = sent.await?;
+        let missing = Missing {
+            list: Arc::new(MissingList::new(blocks)),
+            marker: Mutex::new(Some(marker)),
+            service: Default::default(),
+        };
+        tracing::info!(
+            restore_pages = pages,
+            missing_pages = missing.list.unsent(),
+            duration = ?start.elapsed(),
+            ?query,
+            "the rest of the memory is missing at first"
+        );
+        assert!(self.missing.set(missing).is_ok(), "only once");
+        Ok(SourceEvent::MapSent)
+    }
+
+    fn missing(&self) -> &Missing {
+        self.missing.get().expect("the list is sent")
+    }
+
+    /// Returns the list of the missing pages, if this blackout has one.
+    fn missing_list(&self) -> Option<&MissingList> {
+        Some(&self.missing.get()?.list)
+    }
+
+    /// Returns what nobody has sent yet, if this blackout has missing pages.
+    pub fn missing_pages(&self) -> MissingPages {
+        let list = self.missing_list();
+        list.map_or_else(MissingPages::default, |list| MissingPages {
+            pages: list.unsent(),
+            requested: list.requested(),
+        })
+    }
+
+    /// See [`Readiness::set_installation_rate`].
+    pub fn set_installation_rate(&self, rate: u64) {
+        self.state.lock().readiness.set_installation_rate(rate);
+    }
+
+    /// Sends the missing pages in the background. Completes when the destination has
+    /// written them. There is no time limit, because the VM can already run there.
+    pub async fn send_missing_pages(&self) -> Result<(), MigrationError> {
+        let Missing { list, marker, .. } = self.missing();
+        let marker = marker.lock().take().expect("only once");
+        // The destination could mistake an earlier page for one of the others.
+        let sent = async {
+            marker.completed().await.map_err(PassError::Transport)?;
+            let walkers = self.walkers();
+            let reporter = self.session.reporter();
+            let sender = self.sender();
+            walkers.send_missing_pages(list, sender, reporter).await?;
+            sender.finish().await.map_err(PassError::Transport)
+        };
+        let sent = self.timeline.time("send the missing pages", sent).await;
+        if let Err(error) = sent {
+            return Err(self.pass_failed(error).await);
+        }
+        self.check_late_changes().await;
+        Ok(())
+    }
+
+    /// Answers the requests of the destination for missing pages, until the attempt ends.
+    pub async fn serve_requests(&self) -> Result<(), MigrationError> {
+        let Missing { list, service, .. } = self.missing();
+        let channels = self.page_channels.lock().take();
+        let channels = channels.expect("the nodes have agreed on this");
+        let (send, failed) = mesh::oneshot();
+        let started = PageService::start(list.clone(), channels, send).map_err(|error| {
+            self.session
+                .local(
+                    MigrationErrorReason::Internal,
+                    "the thread for the missing pages cannot be created",
+                )
+                .with(MigrationErrorItem::from_error("thread", &error))
+        })?;
+        *service.lock() = Some(started);
+        match failed.await {
+            Ok(error) => Err(self.pass_failed(error).await),
+            // The destination has closed its channel.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether the destination can have received all missing pages.
+    pub fn missing_pages_are_sent(&self) -> bool {
+        self.missing_list().is_some_and(|list| list.unsent() == 0)
+    }
+
     /// Whether the destination can have received everything.
     pub fn is_sent(&self) -> bool {
         self.is_sent.load(Ordering::Relaxed)
@@ -343,6 +493,9 @@ impl<'a> MemorySource<'a> {
     /// have ended, and the tracking is off. The VM can run.
     pub async fn clean_up(&self) {
         self.state.lock().phase = Phase::Other;
+        if let Some(missing) = self.missing.get() {
+            drop(missing.service.lock().take());
+        }
         let walkers = self.walkers.lock().take();
         let changes = self.changes.clone();
         let Some(walkers) = walkers else {
@@ -393,24 +546,39 @@ impl<'a> MemorySource<'a> {
                 .field("bytes_per_second", last.throughput.map(|rate| rate as u64))
                 .display_debug("transfer_time", &last.time);
         }
+        if let Some(list) = self.missing_list() {
+            resp.field("unsent_missing_pages", list.unsent())
+                .field("requested_pages", list.requested());
+        }
     }
 
-    fn new_pass(&self, is_final: bool) -> Arc<Pass> {
+    fn new_pass(&self, kind: PassKind) -> Arc<Pass> {
         self.walkers().pass(
             self.changes(),
             self.sender().clone(),
             self.session.reporter().clone(),
             self.session.timeouts().step,
-            is_final,
+            kind,
         )
     }
 
     async fn run(&self, pass: &Arc<Pass>) -> Result<PassResult, MigrationError> {
         match self.walkers().run_pass(pass).await {
             Ok(result) => Ok(result),
-            Err(PassError::Tracking(error)) => Err(self.tracking_failed(error)),
-            Err(PassError::Transport(error)) => Err(self.session.failed_step(STEP, error).await),
-            Err(PassError::Timeout) => Err(self.session.step_timed_out(STEP)),
+            Err(error) => Err(self.pass_failed(error).await),
+        }
+    }
+
+    async fn pass_failed(&self, error: PassError) -> MigrationError {
+        match error {
+            PassError::Tracking(error) => self.tracking_failed(error),
+            PassError::Transport(error) => self.session.failed_step(STEP, error).await,
+            PassError::Timeout => self.session.step_timed_out(STEP),
+            PassError::InvalidRequest(error) => self.session.invalid_data(REQUEST_CHANNEL, &error),
+            PassError::NeverMissing(range) => {
+                let error = format!("the range {range} is not in the list of missing pages");
+                violation(self.session, REQUEST_CHANNEL, error)
+            }
         }
     }
 

@@ -21,17 +21,28 @@ mod negotiation;
 pub use content::Checksum;
 pub use content::GuestMemoryChecksums;
 pub use content::GuestMemoryPages;
+pub use content::InvalidContent;
 pub use content::MAX_CHECKSUMS;
 pub use content::MAX_CONTENT_HEADER;
+pub use content::MAX_MAP_BLOCK;
+pub use content::MAX_REQUEST_RANGES;
 pub use content::MEMORY_CHUNK;
 pub use content::MemoryContent;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzzing"))]
 pub use content::PageRange;
+pub use content::ResidencyMapComplete;
 pub use content::StateUnitData;
 pub use content::decode_memory;
+pub use content::decode_request;
 pub use content::decode_state;
 pub use content::encode_header;
+pub use content::encode_map_block;
+#[cfg(feature = "fuzzing")]
+pub use content::encode_map_header;
+pub use content::encode_request;
 pub use description::Comparison;
+pub use description::POST_COPY;
+pub use description::PostCopySupport;
 pub use description::Selection;
 pub use description::VmDescription;
 pub use error::ErrorDetails;
@@ -54,6 +65,10 @@ pub const CONTROL_CHANNEL: &str = "vm/control";
 /// Its messages can be larger than the ones of the control channel.
 pub const SETUP_CHANNEL: &str = "vm/setup";
 pub const MEMORY_CHANNEL: &str = "mem/0";
+/// The requests of the destination for missing pages.
+pub const REQUEST_CHANNEL: &str = "mem/request";
+/// The pages that the destination has requested.
+pub const URGENT_CHANNEL: &str = "mem/urgent";
 
 /// Returns the channel for the state of a unit. The number is the position of the
 /// unit in the description of the source.
@@ -62,6 +77,10 @@ pub fn unit_channel(unit: usize) -> String {
 }
 
 pub const MEMORY_WINDOW: u32 = 16;
+/// The messages of [`REQUEST_CHANNEL`] and [`URGENT_CHANNEL`] in transfer.
+pub const REQUEST_WINDOW: u32 = 8;
+/// The pages in a message of [`URGENT_CHANNEL`], which has the limit [`MAX_CONTROL`].
+pub const URGENT_PAGES: usize = 3;
 /// The part of the state in one message.
 pub const STATE_CHUNK: usize = 64 * 1024;
 pub const STATE_WINDOW: u32 = 4;

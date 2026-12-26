@@ -88,6 +88,12 @@ pub(crate) trait GuestView: Send + Sync {
     fn poison(&self, range: MemoryRange) -> io::Result<()>;
     /// All memory is released, so nobody needs this object any more.
     fn all_released(&self) {}
+    /// Nobody handles faults any more. All missing pages are poisoned, and stay so. The
+    /// others must be accessible without help from now on.
+    fn abandoned(&self, ram: &[MemoryRange]) -> io::Result<()> {
+        let _ = ram;
+        Ok(())
+    }
 }
 
 /// Why an operation on missing pages failed.
@@ -647,6 +653,13 @@ impl Drop for MissingPages {
         if self.core.missing() != 0 || self.core.phase() != Phase::Active {
             // The process must not continue with memory whose content is not known.
             let _ = self.core.give_up(|| ());
+            // While the devices end, they can still use other memory.
+            if let Err(error) = self.core.view.abandoned(&self.core.ram) {
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "the memory of a lost VM cannot be opened"
+                );
+            }
         } else if let Err(error) = self.core.open_present_memory(&self.next) {
             // Usually, the threads have already done everything.
             tracing::error!(
@@ -1258,9 +1271,24 @@ mod view_tests {
         for page in [5, 6, 700] {
             test.read(page).unwrap_err();
         }
-        // The devices can still use the other pages while they end.
-        for page in [0, 7, 1000] {
+        // The devices can still use the other pages while they end, also in a window that
+        // nobody has used.
+        for page in [0, 7] {
             assert_eq!(test.read(page).unwrap(), 1);
+        }
+        let Test {
+            guest,
+            missing,
+            requests: _requests,
+            _manager,
+        } = test;
+        drop(missing);
+        let read = |page| guest.read_plain::<u64>(page * PAGE_SIZE);
+        for page in [5, 6, 700] {
+            read(page).unwrap_err();
+        }
+        for page in [4, 699, 1000, 1500] {
+            assert_eq!(read(page).unwrap(), 1);
         }
     }
 

@@ -11,8 +11,6 @@
 //! - An event that the driver can never create in a state is a bug, and causes a
 //!   panic. Data of the other node must never cause such an event.
 
-#![expect(dead_code, reason = "nobody uses missing pages yet")]
-
 pub mod destination;
 pub mod readiness;
 #[cfg(test)]

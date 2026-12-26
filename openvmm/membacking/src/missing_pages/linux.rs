@@ -129,6 +129,13 @@ impl GuestView for View {
         self.change(range, |uffd, address, len| uffd.poison(address, len))
     }
 
+    fn abandoned(&self, ram: &[MemoryRange]) -> io::Result<()> {
+        // This keeps the markers of the poisoned pages.
+        let result = ram.iter().try_for_each(|&range| self.release(range));
+        *self.uffd.write() = None;
+        result
+    }
+
     fn all_released(&self) {
         // The thread that handles the faults closes the descriptor when it ends.
         *self.uffd.write() = None;

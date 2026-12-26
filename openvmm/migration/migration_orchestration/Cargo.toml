@@ -6,6 +6,10 @@ name = "migration_orchestration"
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+# Expose the parsers of the messages, used for fuzzing.
+fuzzing = []
+
 [dependencies]
 migration_transport.workspace = true
 migration_transport_defs.workspace = true
@@ -34,6 +38,12 @@ inspect = { workspace = true, features = ["initiate"] }
 pal_async.workspace = true
 test_with_tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+membacking.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+userfaultfd.workspace = true
 
 [target.'cfg(target_arch = "x86_64")'.dev-dependencies]
 loom = { workspace = true, features = ["futures"] }

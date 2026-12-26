@@ -76,6 +76,10 @@ pub struct Comparison {
     /// The number of differences that do not fit into the message.
     #[mesh(3)]
     pub omitted_differences: u32,
+    /// How many bytes per second the destination can add to the memory of a running VM,
+    /// if the source requires [`POST_COPY`]. 0 if this is not known, or not a limit.
+    #[mesh(4)]
+    pub installation_rate: u64,
 }
 
 /// What the source uses.
@@ -89,11 +93,25 @@ pub struct Selection {
     pub channels: Vec<String>,
 }
 
-/// The features that this build supports.
+/// The VM can run on the destination before all of its memory has arrived.
+pub const POST_COPY: u32 = 1;
+
+/// The features that this build supports, unless the source requires them.
 const FEATURES: &[u32] = &[];
 
+/// Whether the destination can run its VM before all memory has arrived.
+pub enum PostCopySupport {
+    Supported {
+        /// See [`Comparison::installation_rate`].
+        installation_rate: u64,
+    },
+    /// The reasons why this is not possible.
+    NotSupported(Vec<MigrationErrorItem>),
+}
+
 impl VmDescription {
-    pub fn new(vm: &Vm, settings: VmSettings) -> Self {
+    /// `required_features` is only for the source.
+    pub fn new(vm: &Vm, settings: VmSettings, required_features: Vec<u32>) -> Self {
         let units = vm.units.iter().map(|unit| UnitDescription {
             name: unit.name.clone(),
         });
@@ -104,9 +122,15 @@ impl VmDescription {
             ram: vm.ram.iter().map(Range::from).collect(),
             settings,
             units: units.collect(),
-            required_features: Vec::new(),
+            required_features,
             optional_features: FEATURES.to_vec(),
         }
+    }
+
+    /// Whether the source wants to be able to run the VM on the destination before all
+    /// memory has arrived.
+    pub fn requires_post_copy(&self) -> bool {
+        self.required_features.contains(&POST_COPY)
     }
 
     /// Returns the position of each unit of the source in the units of the
@@ -128,9 +152,15 @@ impl VmDescription {
     }
 
     /// Compares the VM of the source with the one of the destination.
-    pub fn compare(&self, destination: &Self) -> Comparison {
+    pub fn compare(&self, destination: &Self, post_copy: &PostCopySupport) -> Comparison {
+        let installation_rate = match post_copy {
+            PostCopySupport::Supported { installation_rate } if self.requires_post_copy() => {
+                *installation_rate
+            }
+            _ => 0,
+        };
         let mut comparison = Comparison {
-            differences: self.differences(destination),
+            differences: self.differences(destination, post_copy),
             optional_features: self
                 .optional_features
                 .iter()
@@ -138,6 +168,7 @@ impl VmDescription {
                 .filter(|feature| FEATURES.contains(feature))
                 .collect(),
             omitted_differences: 0,
+            installation_rate,
         };
         // The texts contain values of the source, which can have any size.
         for item in &mut comparison.differences {
@@ -151,7 +182,11 @@ impl VmDescription {
         comparison
     }
 
-    fn differences(&self, destination: &Self) -> Vec<MigrationErrorItem> {
+    fn differences(
+        &self,
+        destination: &Self,
+        post_copy: &PostCopySupport,
+    ) -> Vec<MigrationErrorItem> {
         let mut items = Vec::new();
         let mut compare = |name: &str, source: String, destination: String| {
             if source != destination {
@@ -197,8 +232,13 @@ impl VmDescription {
             let error = "the source does not have this state unit";
             items.push(MigrationErrorItem::new(name, error));
         }
+        if let PostCopySupport::NotSupported(reasons) = post_copy
+            && self.requires_post_copy()
+        {
+            items.extend(reasons.iter().cloned());
+        }
         for feature in &self.required_features {
-            if !FEATURES.contains(feature) {
+            if *feature != POST_COPY && !FEATURES.contains(feature) {
                 let error = "the source requires it, and the destination does not support it";
                 items.push(MigrationErrorItem::new(format!("feature {feature}"), error));
             }
@@ -242,6 +282,7 @@ mod tests {
     /// The nodes can create their units in a different order.
     #[test]
     fn units_must_be_the_same() {
+        let post_copy = PostCopySupport::NotSupported(Vec::new());
         for (source, matches, differences) in [
             (&["a", "b"][..], Some(vec![0, 1]), &[][..]),
             (&["b", "a"], Some(vec![1, 0]), &[]),
@@ -254,7 +295,7 @@ mod tests {
                 ..description()
             };
             assert_eq!(source.match_units(&description()), matches);
-            let comparison = source.compare(&description());
+            let comparison = source.compare(&description(), &post_copy);
             let names = comparison.differences.iter().map(|item| item.name.as_str());
             assert!(names.eq(differences.iter().copied()), "{comparison:?}");
         }
@@ -265,13 +306,39 @@ mod tests {
         let mut source = description();
         source.required_features = vec![7];
         source.optional_features = vec![8];
-        let comparison = source.compare(&description());
+        let post_copy = PostCopySupport::NotSupported(Vec::new());
+        let comparison = source.compare(&description(), &post_copy);
         assert_eq!(comparison.optional_features, []);
         let [item] = comparison.differences.as_slice() else {
             panic!("{comparison:?}");
         };
         assert_eq!(item.name, "feature 7");
-        assert_eq!(description().compare(&description()), Comparison::default());
+        assert_eq!(
+            description().compare(&description(), &post_copy),
+            Comparison::default()
+        );
+    }
+
+    /// The reasons only matter if the source needs the feature.
+    #[test]
+    fn reasons_against_post_copy_are_differences() {
+        let mut source = description();
+        let reason = MigrationErrorItem::new("RAM", "it is not shared");
+        let not_supported = PostCopySupport::NotSupported(vec![reason.clone()]);
+        let supported = PostCopySupport::Supported {
+            installation_rate: 5,
+        };
+        for post_copy in [&not_supported, &supported] {
+            let comparison = source.compare(&description(), post_copy);
+            assert_eq!(comparison, Comparison::default());
+        }
+        source.required_features = vec![POST_COPY];
+        let comparison = source.compare(&description(), &not_supported);
+        assert_eq!(comparison.differences, [reason]);
+        assert_eq!(comparison.installation_rate, 0);
+        let comparison = source.compare(&description(), &supported);
+        assert_eq!(comparison.differences, []);
+        assert_eq!(comparison.installation_rate, 5);
     }
 
     /// The result must fit into a message, whatever the source sends.
@@ -279,8 +346,9 @@ mod tests {
     fn size_of_the_result_is_limited() {
         let mut source = description();
         source.architecture = "x".repeat(MAX_SETUP as usize);
-        source.required_features = (0..100_000).collect();
-        let comparison = source.compare(&description());
+        source.required_features = (2..100_002).collect();
+        let post_copy = PostCopySupport::NotSupported(Vec::new());
+        let comparison = source.compare(&description(), &post_copy);
         assert_eq!(
             comparison.differences.len() as u32 + comparison.omitted_differences,
             100_001

@@ -6,9 +6,11 @@
 use futures::future::BoxFuture;
 use guestmem::GuestMemory;
 use guestmem::page_bitmap::Block;
+use guestmem::page_bitmap::PageBitmap;
 use memory_range::MemoryRange;
 use mesh::rpc::Rpc;
 use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use std::sync::Arc;
 use thiserror::Error;
@@ -29,6 +31,69 @@ pub struct Vm {
     pub running: bool,
     /// Finds the changes of the guest memory. Only used on the source.
     pub memory_tracking: Arc<dyn MemoryTracking>,
+    /// Lets the VM run before all of its memory has arrived. Otherwise, the reasons why
+    /// this is not possible. Only used on the destination.
+    pub closable_memory: Result<Box<dyn ClosableMemory>, Vec<MigrationErrorItem>>,
+}
+
+/// Guest memory that nobody has used yet. Accesses to it can wait for its content.
+pub trait ClosableMemory: Send {
+    /// How many bytes per second can arrive if the VM uses all of the memory. 0 if this
+    /// is not known, or not a limit.
+    fn installation_rate(&self) -> u64;
+    /// Closes the memory. Nobody can use it until [`MissingPages::activate`].
+    fn close(self: Box<Self>) -> BoxFuture<'static, Result<ClosedMemory, MigrationError>>;
+}
+
+/// The guest memory of the destination, before it is complete.
+pub struct ClosedMemory {
+    /// The content that is still missing.
+    pub pages: Arc<dyn MissingPages>,
+    /// The missing pages that somebody waits for. Each page is requested once.
+    pub requests: mesh::Receiver<MemoryRange>,
+}
+
+/// Guest memory whose content still arrives. Different threads can use this, and none of
+/// them may use the guest memory in the normal way.
+///
+/// If this is dropped while pages are missing, all accesses to them fail.
+pub trait MissingPages: Send + Sync {
+    /// The memory for everything that arrives before the activation.
+    fn install_view(&self) -> &GuestMemory;
+    /// Adds the missing pages of a block. Only before the activation.
+    fn set_missing(&self, block: Block, pages: &PageBitmap) -> Result<(), MissingPagesError>;
+    /// The list of the missing pages is complete, and all other content has arrived. An
+    /// access to a missing page now waits for it.
+    fn activate(&self) -> Result<(), MissingPagesError>;
+    /// Writes the content of all pages in `range` that are still missing.
+    fn install(
+        &self,
+        range: MemoryRange,
+        content: &[u8],
+    ) -> Result<InstalledPages, MissingPagesError>;
+    /// The missing pages will never arrive. From now on, all accesses to them fail. This
+    /// blocks until nobody waits for them any more.
+    fn give_up(&self);
+}
+
+/// What an installation did.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct InstalledPages {
+    /// The pages that were missing. The others have the current content already.
+    pub installed: u64,
+    /// No page is missing any more. Only one thread gets this.
+    pub complete: bool,
+}
+
+/// Why an operation on missing pages failed.
+#[derive(Debug, Error)]
+pub enum MissingPagesError {
+    /// The other node sent something that is not possible.
+    #[error(transparent)]
+    Invalid(Box<dyn std::error::Error + Send + Sync>),
+    /// This node cannot continue.
+    #[error(transparent)]
+    Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Finds the changes of the guest memory on request.

@@ -2862,6 +2862,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_migration_orchestration"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "libfuzzer-sys",
+ "migration_orchestration",
+ "xtask_fuzz",
+]
+
+[[package]]
 name = "fuzz_migration_transport"
 version = "0.0.0"
 dependencies = [
@@ -5111,6 +5121,7 @@ dependencies = [
  "guestmem",
  "inspect",
  "loom",
+ "membacking",
  "memory_range",
  "mesh",
  "migration_transport",
@@ -5125,6 +5136,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicycle",
+ "userfaultfd",
  "virt",
  "vm_resource",
 ]

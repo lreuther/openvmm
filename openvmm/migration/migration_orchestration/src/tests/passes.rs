@@ -74,7 +74,7 @@ fn check_memory(nodes: &Nodes) {
 }
 
 /// A guest that changes memory until its processors stop.
-fn run_guest(nodes: &Nodes) -> std::thread::JoinHandle<u64> {
+pub fn run_guest(nodes: &Nodes) -> std::thread::JoinHandle<u64> {
     let (memory, units) = (nodes.source.memory.clone(), nodes.source.units.clone());
     std::thread::spawn(move || {
         let pages = memory.pages().collect::<Vec<_>>();

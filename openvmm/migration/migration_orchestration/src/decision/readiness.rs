@@ -10,6 +10,14 @@
 //! ```text
 //! time = max(pages / throughput, search / walkers) + preparation of the search
 //! ```
+//!
+//! If the policy allows this, the VM can also run on the destination before all of its
+//! memory has arrived. The blackout then only sends the pages that the restore needs, and
+//! a list of the missing ones. The search does not become shorter:
+//!
+//! ```text
+//! time = search / walkers + (restore pages + list) / throughput + preparation
+//! ```
 
 use super::source::Estimate;
 use crate::vm::PassEstimate;
@@ -69,9 +77,25 @@ pub struct Assessment {
     pub exact: bool,
     /// How long the transfer would take. Unknown if no pass sent anything.
     pub time: Option<Duration>,
+    /// The same if the VM runs before all memory has arrived.
+    pub post_copy: Option<PostCopyTimes>,
     /// Bytes per second.
     pub throughput: Option<f64>,
 }
+
+/// The expected times if the VM runs before all of its memory has arrived.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct PostCopyTimes {
+    /// How long the transfer would take that the restore has to wait for.
+    pub blackout: Duration,
+    /// How long pages would be missing afterwards.
+    pub missing: Duration,
+}
+
+/// The size of a range in the list of missing pages, and of the list for a block that
+/// has many ranges.
+const LIST_RANGE: u64 = 8;
+const LIST_BLOCK: u64 = guestmem::page_bitmap::BLOCK_PAGES as u64 / 8;
 
 /// What a pass measured.
 #[derive(Debug, Copy, Clone)]
@@ -98,6 +122,9 @@ pub struct Readiness {
     rest: u64,
     rates: Option<Rates>,
     limits: BTreeSet<&'static str>,
+    /// How many bytes per second the destination can add to the memory of a running VM,
+    /// if this is limited.
+    installation_rate: Option<f64>,
 }
 
 impl Readiness {
@@ -119,7 +146,14 @@ impl Readiness {
             rest: pages,
             rates: None,
             limits: BTreeSet::new(),
+            installation_rate: None,
         }
+    }
+
+    /// Sets a limit of the destination for missing pages, in bytes per second. 0 is no
+    /// limit.
+    pub fn set_installation_rate(&mut self, rate: u64) {
+        self.installation_rate = (rate != 0).then_some(rate as f64);
     }
 
     /// The time for the passes is over.
@@ -157,7 +191,7 @@ impl Readiness {
         self.rest = rest;
 
         // A pass that sent nothing says nothing.
-        let time = self.rates.map(|rates| {
+        let times = self.rates.map(|rates| {
             // The changes since the last visit of a page, i.e. on average for half
             // of the pass. They continue until the VM has stopped.
             let growth = 1.0 + STOP_TIME.div_duration_f64(report.duration.max(MIN_PASS) / 2);
@@ -172,24 +206,54 @@ impl Readiness {
                 true => self.walkers,
                 false => 1,
             };
-            let time = transfer.max(search / f64::from(walkers)) + preparation;
-            Duration::try_from_secs_f64(time).unwrap_or(Duration::MAX)
+            let search = search / f64::from(walkers);
+            let duration = |seconds| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
+            // The source sends these before the restore starts.
+            let needed = report.next.held_pages.min(pages);
+            let missing = pages - needed;
+            let blocks = self
+                .pages
+                .div_ceil(guestmem::page_bitmap::BLOCK_PAGES as u64);
+            let list = (missing * LIST_RANGE).min(blocks * LIST_BLOCK);
+            let needed = (needed * PAGE_SIZE + list) as f64 / rates.bytes_per_second;
+            let rate = self.installation_rate.unwrap_or(f64::INFINITY);
+            let rate = rate.min(rates.bytes_per_second);
+            let post_copy = PostCopyTimes {
+                blackout: duration(search + needed + preparation),
+                missing: duration((missing * PAGE_SIZE) as f64 / rate),
+            };
+            (duration(transfer.max(search) + preparation), post_copy)
         });
-        let above = |limit| time.is_none_or(|time| time > limit);
-        let gives_up = match self.policy.not_ready_action {
-            NotReadyAction::Abort => true,
-            NotReadyAction::StartBlackout => self.policy.max_transfer.is_some_and(above),
+        let time = times.map(|(time, _)| time);
+        let post_copy = times
+            .map(|(_, times)| times)
+            .filter(|_| self.policy.not_ready_action == NotReadyAction::PostCopy);
+        let above = |time: Option<Duration>, limit| time.is_none_or(|time| time > limit);
+        let above_max = |time, limit: Option<Duration>| limit.is_some_and(|max| above(time, max));
+        let otherwise = match self.policy.not_ready_action {
+            NotReadyAction::Abort => Estimate::TooLong,
+            NotReadyAction::StartBlackout if above_max(time, self.policy.max_transfer) => {
+                Estimate::TooLong
+            }
+            NotReadyAction::StartBlackout => Estimate::Above,
+            NotReadyAction::PostCopy
+                if above_max(post_copy.map(|t| t.blackout), self.policy.max_transfer)
+                    || above_max(post_copy.map(|t| t.missing), self.policy.max_post_copy) =>
+            {
+                Estimate::TooLong
+            }
+            NotReadyAction::PostCopy => Estimate::PostCopy,
         };
         Assessment {
-            estimate: match above(self.policy.target_transfer) {
+            estimate: match above(time, self.policy.target_transfer) {
                 false => Estimate::Fits,
-                true if gives_up => Estimate::TooLong,
-                true => Estimate::Above,
+                true => otherwise,
             },
             limit: !self.limits.is_empty(),
             rest: rest * PAGE_SIZE,
             exact: hypervisor.pages.is_some(),
             time,
+            post_copy,
             throughput: self.rates.map(|rates| rates.bytes_per_second),
         }
     }
@@ -239,7 +303,7 @@ impl Readiness {
         let rest = assessment.rest.div_ceil(1 << 20);
         let about = if assessment.exact { "" } else { "about " };
         let limits = self.limits.iter().copied().collect::<Vec<_>>();
-        [
+        let mut items = vec![
             ("limit", limits.join(", ")),
             ("passes", self.passes.to_string()),
             ("remaining memory", format!("{about}{rest} MiB")),
@@ -247,9 +311,27 @@ impl Readiness {
                 "estimated transfer time",
                 format!("{time}, the target is {target} ms"),
             ),
-        ]
-        .map(|(name, text)| MigrationErrorItem::new(name, text))
-        .into()
+        ];
+        if let Some(PostCopyTimes { blackout, missing }) = assessment.post_copy {
+            let time = |time: Duration, max: Option<Duration>| match max {
+                Some(max) => format!("{} ms of at most {} ms", time.as_millis(), max.as_millis()),
+                None => format!("{} ms", time.as_millis()),
+            };
+            items.extend([
+                (
+                    "estimated transfer time with missing pages",
+                    time(blackout, self.policy.max_transfer),
+                ),
+                (
+                    "estimated time until no page is missing",
+                    time(missing, self.policy.max_post_copy),
+                ),
+            ]);
+        }
+        let items = items.into_iter();
+        items
+            .map(|(name, text)| MigrationErrorItem::new(name, text))
+            .collect()
     }
 }
 
@@ -271,6 +353,7 @@ mod tests {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            max_post_copy: None,
             blackout_warning: ms(8000),
         }
     }
@@ -451,6 +534,45 @@ mod tests {
             };
             let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
             assert_eq!(readiness.pass_done(&report).estimate, expected);
+        }
+    }
+
+    #[test]
+    fn missing_pages_shorten_the_blackout() {
+        let log = tracking(FinalQuery::Ranges, false);
+        // 1 GiB is left. The restore needs 16 MiB of it.
+        let mut report = pass(2 * GIB / 4096, exact(GIB / 4096 - 4096));
+        report.next.held_pages = 4096;
+        // 4 ms for these pages, 0.1 ms for the list, and 3 ms for the refresh.
+        for (max_transfer, max_post_copy, rate, expected) in [
+            (None, None, 0, Estimate::PostCopy),
+            (Some(8), Some(270), 0, Estimate::PostCopy),
+            (Some(6), None, 0, Estimate::TooLong),
+            (None, Some(240), 0, Estimate::TooLong),
+            // The destination needs 1 s for them.
+            (None, Some(1100), GIB, Estimate::PostCopy),
+            (None, Some(900), GIB, Estimate::TooLong),
+            // This is faster than the connection.
+            (None, Some(270), 100 * GIB, Estimate::PostCopy),
+        ] {
+            let policy = ReadinessPolicy {
+                not_ready_action: NotReadyAction::PostCopy,
+                max_transfer: max_transfer.map(ms),
+                max_post_copy: max_post_copy.map(ms),
+                ..policy()
+            };
+            let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
+            readiness.set_installation_rate(rate);
+            let result = readiness.pass_done(&report);
+            // The changes grow by 4% until the VM stops.
+            check_time(result, ms(250 * 104 / 100 + 3));
+            assert_eq!(result.estimate, expected, "{result:?}");
+            assert_eq!(readiness.describe(&result).len(), 6);
+            // Nothing is missing if the target can be reached without this.
+            report.next = exact(1000);
+            assert_eq!(readiness.pass_done(&report).estimate, Estimate::Fits);
+            report.next = exact(GIB / 4096 - 4096);
+            report.next.held_pages = 4096;
         }
     }
 

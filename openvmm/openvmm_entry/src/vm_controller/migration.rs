@@ -290,6 +290,7 @@ mod tests {
                 step_timeout: None,
                 verify_memory_checksums: false,
                 verify_received_pages: true,
+                allow_post_copy: false,
                 readiness: Default::default(),
                 memory_walkers: 4,
                 settings: VmSettings {

@@ -19,6 +19,7 @@ use mesh::rpc::Rpc;
 use migration_transport_defs::Role;
 use openvmm_defs::migration::GuestEvent;
 use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use parking_lot::Mutex;
@@ -43,6 +44,8 @@ pub enum Behavior {
     Block(Arc<crate::gate::Gate>),
     /// Writes to this guest physical address.
     Write(u64),
+    /// Reads this value from an address. The thread of the nodes does not wait for it.
+    Read(u64, u64),
 }
 
 /// The state of the units, which the test can see at any time.
@@ -77,6 +80,8 @@ pub struct VmBuilder {
     /// The guest changes its power state before the VM can stop.
     pub halts: bool,
     pub ram: Vec<MemoryRange>,
+    /// The memory of the destination can wait for its content.
+    pub closable: bool,
 }
 
 impl Default for VmBuilder {
@@ -88,6 +93,7 @@ impl Default for VmBuilder {
             behaviors: Vec::new(),
             halts: false,
             ram: vec![MemoryRange::new(0..4 * 4096)],
+            closable: false,
         }
     }
 }
@@ -119,6 +125,14 @@ impl VmBuilder {
 
     pub fn memory(&self) -> Arc<TestMemory> {
         TestMemory::new(&self.ram)
+    }
+
+    pub fn destination_memory(&self) -> Arc<TestMemory> {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.closable {
+            return TestMemory::closable(&self.ram);
+        }
+        self.memory()
     }
 
     /// Returns the VM and the state of its units. The units of a destination are
@@ -165,6 +179,10 @@ impl VmBuilder {
             units,
             running,
             memory_tracking: Arc::new(memory.clone()),
+            closable_memory: memory.take_closable().ok_or_else(|| {
+                let reason = "the content of this memory cannot arrive later";
+                vec![MigrationErrorItem::new("RAM", reason)]
+            }),
         };
         (vm, state)
     }
@@ -236,6 +254,15 @@ impl SimulatedUnit {
                 }
                 Behavior::Block(gate) => gate.wait().await,
                 Behavior::Write(gpa) => self.memory.write(*gpa, 1),
+                &Behavior::Read(gpa, expected) => {
+                    let memory = self.memory.guest_memory().clone();
+                    let (send, value) = mesh::oneshot();
+                    std::thread::spawn(move || send.send(memory.read_plain::<u64>(gpa)));
+                    match value.await.unwrap() {
+                        Ok(value) => assert_eq!(value, expected, "address {gpa:#x}"),
+                        Err(error) => result = Err(UnitError::Failed(error.into())),
+                    }
+                }
             }
         }
         let mut state = self.state.lock();
