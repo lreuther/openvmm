@@ -33,6 +33,7 @@ members = [
   # hyper-v tooling
   "hyperv/tools/hypestv",
   # fuzzing
+  "openvmm/migration/migration_orchestration/fuzz",
   "openvmm/migration/migration_transport/fuzz",
   "openvmm/migration/migration_transport_protocol/fuzz",
   "support/inspect/fuzz",

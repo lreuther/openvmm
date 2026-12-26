@@ -7,6 +7,8 @@ mod memory;
 mod observability;
 mod other_node;
 mod passes;
+#[cfg(any(windows, target_os = "linux"))]
+mod post_copy;
 mod simulation;
 
 use crate::gate::Gate;
@@ -145,6 +147,7 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
             },
             verify_memory_checksums: false,
             verify_received_pages: true,
+            allow_post_copy: false,
             // Other tests set this.
             readiness: ReadinessPolicy {
                 max_passes: 0,
@@ -306,7 +309,7 @@ impl Nodes {
             }
         }
         prepare(&memory);
-        let empty = destination_vm.memory();
+        let empty = destination_vm.destination_memory();
         Self {
             source: Node::start(&driver, source, source_vm, memory),
             destination: Node::start(&driver, destination, destination_vm, empty),
@@ -393,16 +396,17 @@ async fn set_up_as_source(
     description: VmDescription,
 ) -> Result<DataChannels, MigrationError> {
     let units = description.units.len();
+    let features = description.required_features.clone();
     send(session, channels, ControlMessage::Offer(PROTOCOL.offer())).await?;
     receive(session, channels, MessageType::PROTOCOL_REPLY).await?;
     send(session, channels, ControlMessage::Description(description)).await?;
     receive(session, channels, MessageType::VM_AND_FEATURE_COMPARISON).await?;
     let selection = Selection {
-        features: Vec::new(),
-        channels: data_channels(units),
+        features: features.clone(),
+        channels: data_channels(units, !features.is_empty()),
     };
     send(session, channels, ControlMessage::Selection(selection)).await?;
-    session.open_data(units).await
+    session.open_data(units, !features.is_empty()).await
 }
 
 /// Completes the setup as the destination.
@@ -428,7 +432,8 @@ async fn set_up_as_destination(
         MessageType::FEATURE_AND_CHANNEL_SELECTION,
     )
     .await?;
-    session.open_data(description.units.len()).await
+    let post_copy = description.requires_post_copy();
+    session.open_data(description.units.len(), post_copy).await
 }
 
 #[async_test]
@@ -935,7 +940,11 @@ fn start_one(
     };
     let mut this = params(role, this);
     change(&mut this.start.request);
-    let node = Node::start(driver, this, vm, vm.memory());
+    let memory = match role {
+        Role::Source => vm.memory(),
+        Role::Destination => vm.destination_memory(),
+    };
+    let node = Node::start(driver, this, vm, memory);
     (node, params(role.peer(), other))
 }
 
@@ -1101,7 +1110,7 @@ async fn invalid_data_is_rejected() {
         let result = async {
             let Peer { session, channels } = &mut peer;
             let (described, _) = vm.build(Role::Source, &vm.memory());
-            let description = VmDescription::new(&described, settings);
+            let description = VmDescription::new(&described, settings, Vec::new());
             let data = set_up_as_source(session, channels, description).await?;
             // The handover can precede the content.
             let ready = OwnershipTransferReady {

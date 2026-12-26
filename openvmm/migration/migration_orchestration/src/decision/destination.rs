@@ -224,6 +224,21 @@ impl Destination {
         self.waits_for_pages()
     }
 
+    /// Whether the VM can run on this node, and the transfer has not ended.
+    pub fn runs_before_the_end(&self) -> bool {
+        self.state == State::Running && self.result.is_none()
+    }
+
+    /// Whether the units can use the memory only when it is complete.
+    pub fn expects_complete_memory(&self) -> bool {
+        self.memory == Memory::Incomplete
+    }
+
+    /// Whether a cancellation can still end the attempt.
+    pub fn accepts_cancellation(&self) -> bool {
+        self.result.is_none() && !self.processors_can_start
+    }
+
     /// Whether the source has given up the VM.
     pub fn source_is_ready(&self) -> bool {
         self.source_ready.is_some()

@@ -55,6 +55,10 @@ impl MemoryDestination<'_> {
                 Err(violation(session, MEMORY_CHANNEL, error))
             };
             match content {
+                MemoryContent::MissingPages(..) | MemoryContent::MapComplete(_) => {
+                    let error = "the nodes have not agreed on missing pages";
+                    return Err(violation(session, MEMORY_CHANNEL, error));
+                }
                 MemoryContent::Pages(parts) => {
                     for (range, content) in parts {
                         check(&range)?;

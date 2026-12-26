@@ -275,6 +275,11 @@ impl Source {
         self.state == State::Waiting && self.result != Some(Outcome::Lost)
     }
 
+    /// Whether the VM can run on the destination before all of its memory has arrived.
+    pub fn is_post_copy(&self) -> bool {
+        self.post_copy
+    }
+
     /// Whether the destination decides about a cancellation, and not this node.
     pub fn asks_for_cancellation(&self) -> bool {
         self.state == State::Ready && self.post_copy

@@ -103,6 +103,7 @@ fn code(reason: Reason) -> Code {
         | Reason::StopPending => Code::FailedPrecondition,
         Reason::Cancelled => Code::Cancelled,
         Reason::Incompatible
+        | Reason::PagesLost
         | Reason::SetupTimeout
         | Reason::ConnectionLost
         | Reason::ProtocolViolation
@@ -424,6 +425,7 @@ pub(super) fn parse_start(
         settings,
         verify_memory_checksums: source.verify_memory_checksums,
         verify_received_pages: destination.verify_received_pages.unwrap_or(true),
+        allow_post_copy: false,
         readiness,
         memory_walkers,
     })
@@ -474,6 +476,7 @@ fn readiness(
         max_brownout,
         not_ready_action,
         max_transfer,
+        max_post_copy: None,
         blackout_warning,
     })
 }
@@ -873,7 +876,9 @@ impl Attempt {
         let MigrationEvent { time, kind } = event;
         self.status.last_progress_unix_ms = unix_ms(time);
         let kind = match kind {
-            MigrationEventKind::Progress => return None,
+            MigrationEventKind::Progress
+            | MigrationEventKind::PostCopyStarted { .. }
+            | MigrationEventKind::MissingPages(_) => return None,
             MigrationEventKind::SetupDone => {
                 self.status.phase = Phase::Transfer as i32;
                 Kind::SetupDone
@@ -2240,6 +2245,7 @@ mod tests {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            max_post_copy: None,
             blackout_warning: ms(8000),
         };
         let all = MigrationReadinessPolicy {
@@ -2256,6 +2262,7 @@ mod tests {
             max_brownout: Some(ms(1)),
             not_ready_action: NotReadyAction::Abort,
             max_transfer: Some(ms(100)),
+            max_post_copy: None,
             blackout_warning: ms(50),
         };
         let explicit = MigrationReadinessPolicy {

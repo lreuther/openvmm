@@ -8,14 +8,18 @@ use crate::protocol::Comparison;
 use crate::protocol::ErrorDetails;
 use crate::protocol::MAX_CONTENT_HEADER;
 use crate::protocol::MAX_CONTROL;
+use crate::protocol::MAX_MAP_BLOCK;
 use crate::protocol::MAX_SETUP;
 use crate::protocol::MEMORY_CHANNEL;
 use crate::protocol::MEMORY_CHUNK;
 use crate::protocol::MEMORY_WINDOW;
+use crate::protocol::REQUEST_CHANNEL;
+use crate::protocol::REQUEST_WINDOW;
 use crate::protocol::SETUP_CHANNEL;
 use crate::protocol::SIGNAL_ERROR;
 use crate::protocol::STATE_CHUNK;
 use crate::protocol::STATE_WINDOW;
+use crate::protocol::URGENT_CHANNEL;
 use crate::protocol::limit_items;
 use crate::protocol::missing_items;
 use crate::protocol::unit_channel;
@@ -163,13 +167,23 @@ pub struct ControlChannels {
 /// The channels for the content of the VM.
 pub struct DataChannels {
     pub memory: Channel,
+    /// Only if the VM can run before all memory has arrived.
+    pub pages: Option<PageChannels>,
     /// In the order of the units of the source.
     pub units: Vec<Channel>,
 }
 
+/// The channels for the missing pages that somebody waits for.
+pub struct PageChannels {
+    pub request: Channel,
+    pub urgent: Channel,
+}
+
 /// Returns the channels that both nodes open after the comparison.
-pub fn data_channels(units: usize) -> Vec<String> {
+pub fn data_channels(units: usize, post_copy: bool) -> Vec<String> {
+    let pages = [REQUEST_CHANNEL, URGENT_CHANNEL].map(String::from);
     std::iter::once(MEMORY_CHANNEL.into())
+        .chain(pages.into_iter().filter(|_| post_copy))
         .chain((0..units).map(unit_channel))
         .collect()
 }
@@ -437,16 +451,36 @@ impl Session {
 
     /// Opens the channels for the content of the VM. Completes when both nodes
     /// have opened them.
-    pub async fn open_data(&self, units: usize) -> Result<DataChannels, MigrationError> {
+    pub async fn open_data(
+        &self,
+        units: usize,
+        post_copy: bool,
+    ) -> Result<DataChannels, MigrationError> {
         let source = self.role == Role::Source;
         let keys = (0..units).map(unit_channel).collect::<Vec<_>>();
         let units = keys.iter().map(|key| self.open(key, unit_config(source)));
-        let (memory, units) = futures::future::try_join(
-            self.open(MEMORY_CHANNEL, memory_config(source)),
+        let pages = async {
+            if !post_copy {
+                return Ok(None);
+            }
+            let (request, urgent) = futures::future::try_join(
+                self.open(REQUEST_CHANNEL, request_config(source)),
+                self.open(URGENT_CHANNEL, urgent_config(source)),
+            )
+            .await?;
+            Ok(Some(PageChannels { request, urgent }))
+        };
+        let (memory, pages, units) = futures::future::try_join3(
+            self.open(MEMORY_CHANNEL, memory_config(source, post_copy)),
+            pages,
             futures::future::try_join_all(units),
         )
         .await?;
-        Ok(DataChannels { memory, units })
+        Ok(DataChannels {
+            memory,
+            pages,
+            units,
+        })
     }
 
     async fn open(&self, key: &str, config: ChannelConfig) -> Result<Channel, MigrationError> {
@@ -583,6 +617,25 @@ pub fn cancelled(role: Role) -> MigrationError {
     )
 }
 
+/// Returns the error of an attempt whose VM ran on the destination while pages were
+/// missing. Both nodes report it.
+pub fn pages_lost(cause: MigrationError) -> MigrationError {
+    if cause.reason == Reason::PagesLost {
+        return cause;
+    }
+    let mut items = vec![Item::new("reason", &cause.message)];
+    items.extend(cause.items);
+    limit_items(MigrationError {
+        items,
+        omitted_items: cause.omitted_items,
+        ..MigrationError::new(
+            Reason::PagesLost,
+            cause.node,
+            "the VM is lost: it ran on the destination, but a part of its memory did not arrive",
+        )
+    })
+}
+
 /// Returns settings with which a node fails after `timeout`.
 fn failure_detection(timeout: Duration) -> FailureDetection {
     FailureDetection {
@@ -613,10 +666,15 @@ fn setup_config() -> ChannelConfig {
     }
 }
 
-fn memory_config(source: bool) -> ChannelConfig {
+fn memory_config(source: bool, post_copy: bool) -> ChannelConfig {
     let (receive, send) = if source {
+        // The guest memory itself does not need a buffer, but a list of pages does.
+        let size = match post_copy {
+            true => MAX_MAP_BLOCK,
+            false => MAX_CONTENT_HEADER,
+        };
         let mut send = SendConfig::buffers(MEMORY_WINDOW * 2);
-        send.buffer_size = Some(MAX_CONTENT_HEADER as u32);
+        send.buffer_size = Some(size as u32);
         (ReceiveConfig::none(), send)
     } else {
         let size = MEMORY_CHUNK as u32 + MAX_CONTENT_HEADER as u32;
@@ -629,6 +687,39 @@ fn memory_config(source: bool) -> ChannelConfig {
         receive,
         send,
         guest_memory: GuestMemoryMode::Buffered,
+        ..Default::default()
+    }
+}
+
+fn request_config(source: bool) -> ChannelConfig {
+    let (receive, send) = if source {
+        (
+            ReceiveConfig::window(REQUEST_WINDOW, MAX_CONTENT_HEADER as u32),
+            0,
+        )
+    } else {
+        (ReceiveConfig::none(), REQUEST_WINDOW)
+    };
+    ChannelConfig {
+        receive,
+        send: SendConfig::buffers(send),
+        class: TrafficClass::Control,
+        ..Default::default()
+    }
+}
+
+/// These pages must not wait behind the ones of the memory channel.
+fn urgent_config(source: bool) -> ChannelConfig {
+    let (receive, send) = if source {
+        (ReceiveConfig::none(), REQUEST_WINDOW)
+    } else {
+        (ReceiveConfig::window(REQUEST_WINDOW, MAX_CONTROL), 0)
+    };
+    ChannelConfig {
+        receive,
+        send: SendConfig::buffers(send),
+        guest_memory: GuestMemoryMode::Buffered,
+        class: TrafficClass::Control,
         ..Default::default()
     }
 }

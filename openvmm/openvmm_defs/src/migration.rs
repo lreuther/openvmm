@@ -35,6 +35,9 @@ pub struct StartMigration {
     pub verify_memory_checksums: bool,
     /// Destination: check that each page arrived.
     pub verify_received_pages: bool,
+    /// Destination: the VM may run before all of its memory has arrived. The source
+    /// decides whether this happens.
+    pub allow_post_copy: bool,
     /// Source: when the VM stops.
     pub readiness: ReadinessPolicy,
     /// Source: the number of threads that find and send changed memory.
@@ -55,6 +58,9 @@ pub struct ReadinessPolicy {
     pub not_ready_action: NotReadyAction,
     /// The attempt ends if a limit is reached, and the rest needs longer.
     pub max_transfer: Option<Duration>,
+    /// As `max_transfer`, for the expected time in which pages are still missing on the
+    /// destination. Only for [`NotReadyAction::PostCopy`].
+    pub max_post_copy: Option<Duration>,
     /// Both nodes write a warning to the log if the VM did not run for longer than
     /// this. This has no other effect.
     pub blackout_warning: Duration,
@@ -68,6 +74,7 @@ impl Default for ReadinessPolicy {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            max_post_copy: None,
             // The TCP connections of the guest can break after about this time.
             blackout_warning: Duration::from_secs(8),
         }
@@ -84,6 +91,9 @@ pub enum NotReadyAction {
     StartBlackout,
     /// The attempt ends, and the VM continues.
     Abort,
+    /// The VM stops, and runs on the destination before all of its memory has arrived. If
+    /// the transfer fails after this, the VM is lost.
+    PostCopy,
 }
 
 /// Starts one migration attempt in the VM worker.
@@ -155,6 +165,12 @@ pub enum MigrationEventKind {
     /// The transfer makes progress. Sent at most once per second.
     Progress,
     BlackoutStarted,
+    /// The VM can run on the destination, although these pages are missing there.
+    PostCopyStarted {
+        missing_pages: u64,
+    },
+    /// The progress after [`Self::PostCopyStarted`].
+    MissingPages(MissingPages),
     OwnershipTransferReady,
     TransferEnded(TransferResult),
     /// The VM is in the state from before the migration, on this node.
@@ -174,6 +190,14 @@ pub enum MigrationEventKind {
         /// Whether a virtual processor can have run on this node.
         processors_ran: bool,
     },
+}
+
+/// The memory that the destination does not have yet.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, MeshPayload)]
+pub struct MissingPages {
+    pub pages: u64,
+    /// The pages that somebody on the destination had to wait for, since the start.
+    pub requested: u64,
 }
 
 /// The time from the stop of the first virtual processor on the source to the
@@ -358,6 +382,7 @@ numbered_enum! {
         DeviceSetupFailed = 16,
         Internal = 17,
         NotConverged = 18,
+        PagesLost = 20,
         NotSupported = 100,
         MissingField = 101,
         InvalidValue = 102,

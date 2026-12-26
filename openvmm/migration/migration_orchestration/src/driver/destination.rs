@@ -26,7 +26,9 @@ use crate::protocol::ControlMessage;
 use crate::protocol::DestinationBlackoutEnded;
 use crate::protocol::MessageSet;
 use crate::protocol::OwnershipTransferReady;
+use crate::protocol::POST_COPY;
 use crate::protocol::PROTOCOL;
+use crate::protocol::PostCopySupport;
 use crate::protocol::ProtocolReply;
 use crate::protocol::Selection;
 use crate::protocol::VmDescription;
@@ -35,6 +37,7 @@ use crate::session::COMPARISON_STEP;
 use crate::session::ControlChannels;
 use crate::session::DataChannels;
 use crate::session::NEGOTIATION_STEP;
+use crate::session::PageChannels;
 use crate::session::Session;
 use crate::session::Timeouts;
 use crate::session::cancelled;
@@ -42,11 +45,16 @@ use crate::session::data_channels;
 use crate::session::different_vms;
 use crate::session::missing_message_types;
 use crate::session::not_waiting;
+use crate::session::pages_lost;
 use crate::session::violation;
 use crate::timeline::Timeline;
 use crate::transfer::memory::MemoryDestination;
+use crate::transfer::page_receiver::PageEvent;
+use crate::transfer::page_receiver::PageReceiver;
 use crate::transfer::units::DestinationTasks;
 use crate::transfer::units::Report;
+use crate::vm::ClosableMemory;
+use crate::vm::ClosedMemory;
 use crate::vm::Owner;
 use crate::vm::OwnerEvent;
 use crate::vm::OwnerRequest;
@@ -60,7 +68,10 @@ use migration_transport::Role;
 use migration_transport_defs::BackendHandle;
 use openvmm_defs::migration::BlackoutTime;
 use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem;
+use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
@@ -69,6 +80,9 @@ use std::time::Duration;
 /// How long the operations of the units can take after a failure. Afterwards,
 /// the VM ends anyway.
 const UNITS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long it can take until nobody waits for the missing pages of a VM that is lost.
+const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long the end of an attempt waits until the source knows that the VM runs.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -85,13 +99,24 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         requests: owner,
         events: mut owner_events,
     } = owner;
-    let description = VmDescription::new(&vm, request.settings.clone());
+    let description = VmDescription::new(&vm, request.settings.clone(), Vec::new());
     let Vm {
         ram,
         guest_memory,
         units,
+        closable_memory,
         ..
     } = vm;
+    let (closable_memory, post_copy) = match closable_memory {
+        Ok(memory) => {
+            let installation_rate = memory.installation_rate();
+            (
+                Some(memory),
+                PostCopySupport::Supported { installation_rate },
+            )
+        }
+        Err(reasons) => (None, PostCopySupport::NotSupported(reasons)),
+    };
     let destination = DestinationIo {
         session: Session::new(Role::Destination, Timeouts::new(&request), reports),
         timeline: Timeline::default(),
@@ -100,9 +125,13 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         description,
         ram,
         verify_pages: request.verify_received_pages,
+        post_copy,
+        closable_memory: Mutex::new(closable_memory),
+        closed_memory: Default::default(),
         message_types: Default::default(),
         reply: Default::default(),
         comparison: Default::default(),
+        required_features: Default::default(),
         positions: Default::default(),
         channels: Default::default(),
         handover: Default::default(),
@@ -122,6 +151,11 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
     let mut transferred = false;
     let mut vm_is_gone = false;
     let mut resume = None;
+    let (page_events, mut page_reports) = mesh::channel();
+    // Only if the VM can run before all of its memory has arrived.
+    let mut page_receiver = None::<PageReceiver>;
+    let mut memory_start = HostTime::now();
+    let mut gave_up = None;
     let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
     loop {
         let completed = futures::select_biased! {
@@ -131,8 +165,33 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 Report::UnitFailed(error) => {
                     destination.unit_failed(error, DestinationEvent::UnitFailed)
                 }
+                Report::UnitTimeout(error) if core.ignores_unit_limits() => {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "a state unit is slow, and can wait for missing guest memory"
+                    );
+                    continue;
+                }
                 Report::UnitTimeout(error) => {
                     destination.unit_failed(error, DestinationEvent::UnitTimeout)
+                }
+            },
+            // The last page can arrive directly before the connection is lost.
+            event = page_reports.recv().fuse() => match event.expect("the sender exists") {
+                PageEvent::MapComplete => {
+                    destination.timeline.record("receive the memory", memory_start);
+                    Completed::Event(DestinationEvent::MapComplete)
+                }
+                PageEvent::MemoryComplete => {
+                    if core.expects_complete_memory() {
+                        destination.timeline.record("receive the memory", memory_start);
+                    }
+                    Completed::Event(DestinationEvent::MemoryComplete)
+                }
+                PageEvent::Failed(error) => {
+                    let session = &destination.session;
+                    operations.start(async move { Err(error.into_error(session).await) });
+                    continue;
                 }
             },
             result = operations.next().fuse() => match result {
@@ -150,7 +209,8 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                         resp.display_debug("state", &core)
                             .display_debug("clocks", &destination.clocks.lock())
                             .field("timeline", &destination.timeline)
-                            .field("transport", destination.session.transport());
+                            .field("transport", destination.session.transport())
+                            .field("missing_pages", &page_receiver);
                         tasks.inspect(resp);
                     });
                     continue;
@@ -171,7 +231,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
             },
             _ = cancelled_or_never => {
-                if core.result().is_none() {
+                if core.accepts_cancellation() {
                     destination.error.record(cancelled(Role::Destination));
                 }
                 Completed::Event(DestinationEvent::Cancelled)
@@ -210,7 +270,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 let result = destination.interpret(message);
                 match result {
                     Ok((message, error)) if core.expects(message) => {
-                        if let Some(error) = error {
+                        let too_late = message == FromSource::CancellationRequest
+                            && !core.accepts_cancellation();
+                        if let Some(error) = error.filter(|_| !too_late) {
                             destination.error.record(error);
                         }
                         operations.start(destination.receive(inbox));
@@ -224,11 +286,15 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                                 violation(&destination.session, CONTROL_CHANNEL, error)
                             },
                         );
-                        destination.transfer_failed(core.result(), error)
+                        let vm_ran = core.runs_before_the_end() && tasks.processors_ran();
+                        destination.transfer_failed(core.result(), vm_ran, error)
                     }
                 }
             }
-            Completed::Failed(error) => destination.transfer_failed(core.result(), error),
+            Completed::Failed(error) => {
+                let vm_ran = core.runs_before_the_end() && tasks.processors_ran();
+                destination.transfer_failed(core.result(), vm_ran, error)
+            }
             Completed::Event(event) => event,
         };
         tracing::debug!(?event, "destination");
@@ -260,9 +326,20 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     let channels = destination.channels.lock().take();
                     let DataChannels {
                         memory,
+                        pages,
                         units: channels,
                     } = channels.expect("they are open");
-                    operations.start(destination.receive_memory(memory));
+                    memory_start = HostTime::now();
+                    match pages {
+                        None => operations.start(destination.receive_memory(memory)),
+                        Some(pages) => {
+                            let events = page_events.clone();
+                            match destination.receive_pages(memory, pages, events) {
+                                Ok(receiver) => page_receiver = Some(receiver),
+                                Err(error) => operations.start(async { Err(error) }),
+                            }
+                        }
+                    }
                     operations.start(async {
                         tasks.all_received().await;
                         Ok(Completed::Transferred)
@@ -297,8 +374,19 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     let time = destination.end_blackout(tasks.processors_started());
                     session.event(MigrationEventKind::BlackoutEnded { running, time });
                 }
-                DestinationAction::ReportPostCopyStarted | DestinationAction::GiveUp => {
-                    unreachable!("no page is missing")
+                DestinationAction::ReportPostCopyStarted => {
+                    let receiver = page_receiver.as_ref().expect("it sent the event");
+                    let MissingPages { pages, .. } = receiver.missing_pages();
+                    tracing::info!(pages, "the VM can use its memory, but pages are missing");
+                    session.event(MigrationEventKind::PostCopyStarted {
+                        missing_pages: pages,
+                    });
+                }
+                DestinationAction::GiveUp => {
+                    let receiver = page_receiver.as_ref().expect("pages are missing");
+                    let MissingPages { pages, requested } = receiver.missing_pages();
+                    tracing::warn!(pages, requested, "the missing pages will not arrive");
+                    gave_up = Some(receiver.give_up());
                 }
                 DestinationAction::Finish(outcome) => destination.finish(outcome),
                 DestinationAction::Complete => {
@@ -318,6 +406,8 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 DestinationAction::End => {
                     drop((operations, unit_tasks));
                     drop(tasks);
+                    // All pages are present.
+                    drop(page_receiver);
                     owner.send(OwnerRequest::UnitsReturned);
                     let session = destination.session;
                     session.attempt_ended(MigrationEventKind::AttemptEnded);
@@ -327,6 +417,16 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::EndWorker => {
                     tasks.end();
+                    if let Some(gave_up) = gave_up.take() {
+                        // Until then, a unit can wait for a page.
+                        let ended = CancelContext::new()
+                            .with_timeout(GIVE_UP_TIMEOUT)
+                            .until_cancelled(gave_up)
+                            .await;
+                        if ended.is_err() {
+                            tracing::error!("accesses to lost guest memory do not end");
+                        }
+                    }
                     let ended = CancelContext::new()
                         .with_timeout(UNITS_TIMEOUT)
                         .until_cancelled(unit_tasks.ended())
@@ -353,6 +453,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     }
                     drop((operations, unit_tasks));
                     drop(tasks);
+                    drop(page_receiver);
                     destination.session.close().await;
                     owner.send(OwnerRequest::Unusable(error));
                     return;
@@ -402,10 +503,17 @@ struct DestinationIo {
     description: VmDescription,
     ram: Vec<MemoryRange>,
     verify_pages: bool,
+    /// Whether the VM can run before all of its memory has arrived.
+    post_copy: PostCopySupport,
+    /// The memory, until somebody closes it.
+    closable_memory: Mutex<Option<Box<dyn ClosableMemory>>>,
+    closed_memory: Mutex<Option<ClosedMemory>>,
     /// The message types that both nodes know, after the negotiation.
     message_types: Mutex<Option<MessageSet>>,
     reply: Mutex<Option<ProtocolReply>>,
     comparison: Mutex<Comparison>,
+    /// The features that the source needs, and this node supports.
+    required_features: Mutex<Vec<u32>>,
     /// The position of each unit of the source in the units of this node.
     positions: Mutex<Vec<usize>>,
     channels: Mutex<Option<DataChannels>>,
@@ -418,9 +526,19 @@ struct DestinationIo {
 impl DestinationIo {
     /// A failure of a transfer step after the end of the transfer is late. It is
     /// not the reason if the VM cannot run.
-    fn transfer_failed(&self, result: Option<Outcome>, error: MigrationError) -> DestinationEvent {
+    ///
+    /// `vm_ran`: the VM ran before the end of the transfer, so it is lost.
+    fn transfer_failed(
+        &self,
+        result: Option<Outcome>,
+        vm_ran: bool,
+        error: MigrationError,
+    ) -> DestinationEvent {
         if result.is_none() {
-            self.error.record(error);
+            self.error.record(match vm_ran {
+                true => pages_lost(error),
+                false => error,
+            });
         }
         DestinationEvent::Failed
     }
@@ -492,20 +610,27 @@ impl DestinationIo {
                 (FromSource::Offer { complete }, error)
             }
             ControlMessage::Description(description) => {
-                let comparison = description.compare(&self.description);
+                let comparison = description.compare(&self.description, &self.post_copy);
                 let positions = description.match_units(&self.description);
                 let equal = comparison.differences.is_empty() && positions.is_some();
                 *self.positions.lock() = positions.unwrap_or_default();
                 let error = (!equal).then(|| different_vms(comparison.clone()));
                 *self.comparison.lock() = comparison;
+                *self.required_features.lock() = description.required_features;
                 (FromSource::Description { equal }, error)
             }
             ControlMessage::Selection(Selection { features, channels }) => {
-                let supported = &self.comparison.lock().optional_features;
-                if let Some(feature) = features.iter().find(|&f| !supported.contains(f)) {
+                let optional = &self.comparison.lock().optional_features;
+                let required = self.required_features.lock();
+                let known = |f| optional.contains(f) || required.contains(f);
+                if let Some(feature) = features.iter().find(|&f| !known(f)) {
                     return invalid(format!("the feature {feature} is not supported"));
                 }
-                if channels != data_channels(self.description.units.len()) {
+                if let Some(feature) = required.iter().find(|&f| !features.contains(f)) {
+                    return invalid(format!("the required feature {feature} is not selected"));
+                }
+                let post_copy = required.contains(&POST_COPY);
+                if channels != data_channels(self.description.units.len(), post_copy) {
                     return invalid(format!("{} channels do not match", channels.len()));
                 }
                 (FromSource::Selection, None)
@@ -515,6 +640,10 @@ impl DestinationIo {
                 *self.handover.lock() = handover;
                 (FromSource::OwnershipTransferReady { running }, None)
             }
+            ControlMessage::CancellationRequest => (
+                FromSource::CancellationRequest,
+                Some(cancelled(Role::Source)),
+            ),
             _ => return invalid(format!("unexpected message: {kind:?}")),
         })
     }
@@ -527,7 +656,7 @@ impl DestinationIo {
             }
             ToSource::Comparison => ControlMessage::Comparison(self.comparison.lock().clone()),
             ToSource::RestoreComplete => ControlMessage::RestoreComplete,
-            ToSource::AllPagesPresent => unreachable!("no page is missing"),
+            ToSource::AllPagesPresent => ControlMessage::AllPagesPresent,
             ToSource::BlackoutEnded => ControlMessage::BlackoutEnded(DestinationBlackoutEnded {
                 time: *self.blackout.lock(),
             }),
@@ -535,7 +664,15 @@ impl DestinationIo {
     }
 
     async fn open_channels(&self) -> Result<Completed, MigrationError> {
-        let channels = self.session.open_data(self.description.units.len()).await?;
+        let post_copy = self.required_features.lock().contains(&POST_COPY);
+        if post_copy {
+            // This precedes the first page, because nothing could be closed later.
+            let memory = self.closable_memory.lock().take();
+            let memory = memory.expect("the feature is supported").close().await?;
+            *self.closed_memory.lock() = Some(memory);
+        }
+        let units = self.description.units.len();
+        let channels = self.session.open_data(units, post_copy).await?;
         *self.channels.lock() = Some(channels);
         Ok(Completed::Event(DestinationEvent::ChannelsOpen))
     }
@@ -549,6 +686,28 @@ impl DestinationIo {
         };
         transfer.receive(channel, self.verify_pages).await?;
         Ok(Completed::Event(DestinationEvent::MemoryComplete))
+    }
+
+    /// As [`Self::receive_memory`], if pages can be missing for some time.
+    fn receive_pages(
+        &self,
+        memory: Channel,
+        pages: PageChannels,
+        events: mesh::Sender<PageEvent>,
+    ) -> Result<PageReceiver, MigrationError> {
+        let closed = self.closed_memory.lock().take().expect("only once");
+        let reporter = self.session.reporter().clone();
+        let verify = self.verify_pages;
+        PageReceiver::start(closed, &self.ram, verify, memory, pages, reporter, events).map_err(
+            |error| {
+                self.session
+                    .local(
+                        MigrationErrorReason::Internal,
+                        "the threads for the memory cannot be created",
+                    )
+                    .with(MigrationErrorItem::from_error("thread", &error))
+            },
+        )
     }
 
     /// Asks for the time of the source, unless this happened often enough.

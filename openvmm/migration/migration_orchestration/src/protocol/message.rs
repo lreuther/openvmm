@@ -29,9 +29,14 @@ open_enum! {
         OWNERSHIP_TRANSFER_READY = 21,
         VM_RESTORE_COMPLETE = 22,
         DESTINATION_BLACKOUT_ENDED = 23,
+        ALL_PAGES_PRESENT = 24,
+        CANCELLATION_REQUEST = 25,
+        PAGE_REQUEST = 26,
         GUEST_MEMORY_PAGES = 32,
         STATE_UNIT_DATA = 33,
         GUEST_MEMORY_CHECKSUMS = 35,
+        RESIDENCY_MAP_BLOCK = 36,
+        RESIDENCY_MAP_COMPLETE = 37,
     }
 }
 
@@ -51,10 +56,16 @@ pub enum ControlMessage {
     /// The source has released the VM. With this message, it gives up the right
     /// to continue the VM without its client.
     OwnershipTransferReady(OwnershipTransferReady),
-    /// The memory is complete, and all units are restored.
+    /// All units are restored. The memory is complete, unless the source has sent a list
+    /// of missing pages.
     RestoreComplete,
     /// The VM runs on the destination.
     BlackoutEnded(DestinationBlackoutEnded),
+    /// All units are restored, and no page is missing any more.
+    AllPagesPresent,
+    /// The client cancelled on the source after the ownership transfer. The destination
+    /// ignores this if the VM can already run there.
+    CancellationRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
@@ -121,6 +132,8 @@ impl ControlMessage {
             Self::OwnershipTransferReady(_) => MessageType::OWNERSHIP_TRANSFER_READY,
             Self::RestoreComplete => MessageType::VM_RESTORE_COMPLETE,
             Self::BlackoutEnded(_) => MessageType::DESTINATION_BLACKOUT_ENDED,
+            Self::AllPagesPresent => MessageType::ALL_PAGES_PRESENT,
+            Self::CancellationRequest => MessageType::CANCELLATION_REQUEST,
         }
     }
 
@@ -143,7 +156,7 @@ impl ControlMessage {
             Self::ClockRequest(content) => mesh::payload::encode(content),
             Self::ClockReply(content) => mesh::payload::encode(content),
             Self::OwnershipTransferReady(content) => mesh::payload::encode(content),
-            Self::RestoreComplete => Vec::new(),
+            Self::RestoreComplete | Self::AllPagesPresent | Self::CancellationRequest => Vec::new(),
             Self::BlackoutEnded(content) => mesh::payload::encode(content),
         });
         data
@@ -170,6 +183,8 @@ impl ControlMessage {
             }
             MessageType::VM_RESTORE_COMPLETE => Self::RestoreComplete,
             MessageType::DESTINATION_BLACKOUT_ENDED => Self::BlackoutEnded(content(kind, data)?),
+            MessageType::ALL_PAGES_PRESENT => Self::AllPagesPresent,
+            MessageType::CANCELLATION_REQUEST => Self::CancellationRequest,
             MessageType(unknown) => return Err(InvalidMessage::UnknownType(unknown)),
         })
     }

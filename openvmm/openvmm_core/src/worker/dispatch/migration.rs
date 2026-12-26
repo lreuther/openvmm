@@ -344,6 +344,7 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
             changes: tracking,
             partition: vm.inner.partition.clone(),
         }),
+        closable_memory: Err(vec![MigrationErrorItem::new("RAM", "not supported")]),
     };
     (session, migrated)
 }
