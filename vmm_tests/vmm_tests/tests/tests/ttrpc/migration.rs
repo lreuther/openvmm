@@ -272,9 +272,9 @@ impl Node {
     fn worker_process(&self) -> anyhow::Result<u32> {
         let parent = self.child.get().id();
         let children = if cfg!(windows) {
-            let script = format!(
-                "(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId"
-            );
+            // An unrelated process can have a parent that ended, and had the same ID.
+            let filter = format!("ParentProcessId={parent} and Name='openvmm.exe'");
+            let script = format!("(Get-CimInstance Win32_Process -Filter \"{filter}\").ProcessId");
             let output = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &script])
                 .output()?;
@@ -970,7 +970,13 @@ impl Relay {
 
     /// Closes all connections.
     fn disconnect(&self) {
-        for stream in self.streams.lock().iter() {
+        self.disconnect_after(0);
+    }
+
+    /// Closes all connections after the first ones. The clients of both nodes use the
+    /// first one to talk to each other.
+    fn disconnect_after(&self, count: usize) {
+        for stream in self.streams.lock().iter().skip(count * 2) {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         self.forward_all();

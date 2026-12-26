@@ -1500,6 +1500,8 @@ message MigrationReadinessPolicy {
     MigrationNotReadyAction not_ready_action = 4;
     // If a limit is reached, and the rest would need more than this time, the
     // attempt ends, and the VM continues on the source. The default is no limit.
+    // With POST_COPY, this only includes what the destination needs before the VM can
+    // run.
     optional uint32 max_transfer_ms = 5;
     // If the VM did not run for longer than this time, both nodes write a warning to
     // their logs. This has no other effect. The default is 8000, because the TCP

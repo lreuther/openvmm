@@ -185,6 +185,14 @@ impl<'a, N: Node> Attempt<'a, N> {
         error.is_some_and(|error| error.reason() == vmservice::MigrationErrorReason::PagesLost)
     }
 
+    /// Whether the VM ran on the destination, and ended before its memory was complete, for
+    /// any reason.
+    fn ran_without_all_memory(&self) -> bool {
+        self.status.vm_has_run
+            && self.status.post_copy.is_some()
+            && self.status.result() != vmservice::MigrationResult::Succeeded
+    }
+
     fn describe_failure(&self) -> String {
         match &self.status.error {
             Some(error) => describe_error(error),
@@ -561,7 +569,7 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
         };
     }
     let error = error.to_string();
-    if attempt.pages_are_lost() {
+    if attempt.pages_are_lost() || attempt.ran_without_all_memory() {
         Outcome::Lost { error }
     } else if attempt.has(MigrationEventKind::BlackoutEnded) {
         Outcome::Moved
@@ -918,6 +926,16 @@ mod tests {
         let nodes = [source(), destination];
         let calls: [&[&str]; 2] = [&["stop"], &["resume", "stop"]];
         check(&driver, nodes, [Verdict::Lost; 2], calls).await;
+        // The VM ended for another reason before all memory had arrived.
+        let mut destination = FakeNode::destination(
+            Err(call_error("the VM worker terminated")),
+            &[BlackoutEnded, TransferEnded, Ended],
+        );
+        let mut status = failed(MigrationPhase::Ended);
+        status.vm_has_run = true;
+        status.post_copy = Some(Default::default());
+        destination.resumed = Some(status);
+        check(&driver, [source(), destination], [Verdict::Lost; 2], calls).await;
         // The connection failed directly after the last memory.
         let nodes = [
             source(),

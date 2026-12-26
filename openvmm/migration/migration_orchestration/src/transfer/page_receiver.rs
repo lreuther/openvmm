@@ -56,6 +56,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -133,7 +134,14 @@ struct Shared {
     reporter: Arc<Reporter>,
     events: mesh::Sender<PageEvent>,
     stop: Gate,
+    /// An error was reported.
+    reported: AtomicBool,
+    /// What arrives cannot be trusted, or used, any more.
     failed: AtomicBool,
+    /// The threads that receive pages.
+    readers: AtomicUsize,
+    /// Everything that has arrived is processed, and nothing follows.
+    drained: Arc<Gate>,
     /// The memory is in use, so only missing pages can arrive.
     active: AtomicBool,
     progress: Mutex<Progress>,
@@ -197,7 +205,10 @@ impl PageReceiver {
             reporter,
             events,
             stop: Gate::default(),
+            reported: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            readers: AtomicUsize::new(2),
+            drained: Default::default(),
             active: AtomicBool::new(false),
             progress: Mutex::new(progress),
             missing_at_start: AtomicU64::new(0),
@@ -228,7 +239,10 @@ impl PageReceiver {
         let PageChannels { request, urgent } = channels;
         receiver.spawn("migration-urgent", {
             let shared = shared.clone();
-            move || shared.run(shared.receive_urgent(urgent))
+            move || {
+                shared.run(shared.receive_urgent(urgent));
+                shared.reader_ends();
+            }
         })?;
         receiver.spawn("migration-pages", move || {
             shared.run(shared.send_requests(requests, request));
@@ -240,6 +254,12 @@ impl PageReceiver {
         let thread = std::thread::Builder::new().name(name.into()).spawn(run)?;
         self.threads.push(thread);
         Ok(())
+    }
+
+    /// Completes when all pages that arrived before the end of the connection are in use.
+    pub fn drained(&self) -> impl 'static + Future<Output = ()> + Send {
+        let drained = self.shared.drained.clone();
+        async move { drained.wait().await }
     }
 
     /// The missing pages will never arrive. The result completes when nobody waits for
@@ -325,9 +345,19 @@ impl Shared {
     }
 
     fn fail(&self, error: ReceiveError) {
+        // If the connection is lost, the messages that arrived before are still valid.
+        if !matches!(error, ReceiveError::Transport(_)) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
         // Everything else is a consequence of the first error.
-        if !self.failed.swap(true, Ordering::Relaxed) {
+        if !self.reported.swap(true, Ordering::Relaxed) {
             self.events.send(PageEvent::Failed(error));
+        }
+    }
+
+    fn reader_ends(&self) {
+        if self.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drained.open();
         }
     }
 
@@ -354,20 +384,26 @@ impl Shared {
         // Dropping one direction would reset the channel.
         let (_sender, mut receiver) = channel.split();
         self.run(async {
-            while let Some(message) = receiver.recv().await.map_err(ReceiveError::Transport)? {
-                // The writers exist until the queue is dropped.
-                let _ = queue.send(message);
-            }
-            // The source has sent everything.
+            let result = loop {
+                match receiver.recv().await {
+                    // The writers exist until the queue is dropped.
+                    Ok(Some(message)) => drop(queue.send(message)),
+                    Ok(None) => break Ok(()),
+                    Err(error) => break Err(ReceiveError::Transport(error)),
+                }
+            };
+            // This precedes an error, because the last missing pages can have arrived.
             drop(queue);
             for writer in writers {
                 let _ = writer.join();
             }
+            result?;
             match self.failed.load(Ordering::Relaxed) {
                 true => Ok(()),
                 false => self.end_of_memory(),
             }
         });
+        self.reader_ends();
     }
 
     fn write_messages(&self, messages: &Mutex<mpsc::Receiver<ReceivedMessage>>) {
@@ -592,16 +628,19 @@ impl Shared {
         channel: Channel,
     ) -> Result<(), ReceiveError> {
         let (sender, _receiver) = channel.split();
+        let mut last_check = Instant::now();
         loop {
+            // Also if there are always new requests.
+            if last_check.elapsed() >= LONG_WAIT {
+                self.check_waits();
+                last_check = Instant::now();
+            }
             let mut limit = CancelContext::new().with_timeout(LONG_WAIT);
             let first = match limit.until_cancelled(requests.recv()).await {
                 Ok(Ok(first)) => first,
                 // No page is missing, or they are lost.
                 Ok(Err(_)) => return Ok(()),
-                Err(_) => {
-                    self.check_waits();
-                    continue;
-                }
+                Err(_) => continue,
             };
             // While the last message was sent, others can have started to wait.
             let mut ranges = vec![first];

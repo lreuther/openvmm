@@ -230,7 +230,14 @@ impl Readiness {
             .filter(|_| self.policy.not_ready_action == NotReadyAction::PostCopy);
         let above = |time: Option<Duration>, limit| time.is_none_or(|time| time > limit);
         let above_max = |time, limit: Option<Duration>| limit.is_some_and(|max| above(time, max));
-        let otherwise = match self.policy.not_ready_action {
+        // The search for the changes is a part of both blackouts. If it needs longer than the
+        // transfer, missing pages would only be a risk.
+        let is_shorter = times.is_none_or(|(time, post_copy)| post_copy.blackout < time);
+        let action = match self.policy.not_ready_action {
+            NotReadyAction::PostCopy if !is_shorter => NotReadyAction::StartBlackout,
+            action => action,
+        };
+        let otherwise = match action {
             NotReadyAction::Abort => Estimate::TooLong,
             NotReadyAction::StartBlackout if above_max(time, self.policy.max_transfer) => {
                 Estimate::TooLong
@@ -574,6 +581,37 @@ mod tests {
             report.next = exact(GIB / 4096 - 4096);
             report.next.held_pages = 4096;
         }
+    }
+
+    /// The search for the changes defines both blackouts.
+    #[test]
+    fn missing_pages_need_an_advantage() {
+        let log = tracking(FinalQuery::AllMemory, true);
+        let mut report = pass(2 * GIB / 4096, exact(1000));
+        report.refresh = ms(1200);
+        for (max_transfer, expected) in [
+            (None, Estimate::Above),
+            (Some(1000), Estimate::Above),
+            (Some(200), Estimate::TooLong),
+        ] {
+            let policy = ReadinessPolicy {
+                not_ready_action: NotReadyAction::PostCopy,
+                max_transfer: max_transfer.map(ms),
+                ..policy()
+            };
+            let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
+            let result = readiness.pass_done(&report);
+            check_time(result, ms(300));
+            assert_eq!(result.estimate, expected, "{result:?}");
+        }
+        // The transfer needs longer than the search.
+        report.next = exact(GIB / 1024);
+        let policy = ReadinessPolicy {
+            not_ready_action: NotReadyAction::PostCopy,
+            ..policy()
+        };
+        let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
+        assert_eq!(readiness.pass_done(&report).estimate, Estimate::PostCopy);
     }
 
     #[test]

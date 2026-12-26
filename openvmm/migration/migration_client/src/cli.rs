@@ -145,7 +145,8 @@ struct MemoryOptions {
     /// What happens if a limit is reached before the target
     #[clap(long, value_enum)]
     not_ready: Option<NotReady>,
-    /// Do not stop the VM if the rest of its memory needs more than this time
+    /// Do not stop the VM if the rest of its memory needs more than this time. With
+    /// "--not-ready post-copy", only the part counts that the restore needs
     #[clap(long, value_name = "MS")]
     max_transfer_ms: Option<u32>,
     /// With "--not-ready post-copy": do not stop the VM if memory would be missing on

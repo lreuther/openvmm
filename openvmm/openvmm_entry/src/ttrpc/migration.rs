@@ -746,12 +746,12 @@ impl Attempt {
             // The VM has run on the destination.
             (Role::Source, Phase::AwaitingFinalize) if self.pages_are_lost() => &[Action::Stop],
             (_, Phase::AwaitingFinalize) => &[Action::Resume, Action::Stop],
+            (
+                Role::Destination,
+                Phase::Setup | Phase::Transfer | Phase::Blackout | Phase::PostCopy,
+            ) if self.transfer_ended() => &[Action::Stop],
             (Role::Destination, Phase::Setup | Phase::Transfer | Phase::Blackout) => {
-                if self.transfer_ended() {
-                    &[Action::Stop]
-                } else {
-                    &[Action::Resume]
-                }
+                &[Action::Resume]
             }
             _ => &[],
         };
@@ -809,6 +809,14 @@ impl Attempt {
                 "the transfer is already complete",
             );
             Err(self.call_error(error))
+        } else if self.role == Role::Destination && self.status.vm_has_run {
+            // Success would mean that the VM never ran here. The worker reports at its end
+            // whether it did.
+            if !self.is_ended() {
+                return;
+            }
+            let message = "the VM ran on the destination before the transfer failed";
+            Err(self.call_error(rejected(Reason::TransferCompleted, message)))
         } else {
             Ok(())
         };
@@ -865,6 +873,7 @@ impl Attempt {
         self.status.phase = Phase::Ended as i32;
         self.status.pending_action = Action::Unspecified as i32;
         self.push(Kind::Ended, time);
+        self.complete_cancels();
     }
 
     /// Records what happened.
@@ -1185,6 +1194,7 @@ mod tests {
     use super::*;
     use crate::vm_controller::VmControllerEvent;
     use crate::vm_controller::VmControllerRpc;
+    use futures::FutureExt;
     use futures::StreamExt;
     use openvmm_defs::migration::GuestEvent;
     use pal_async::DefaultDriver;
@@ -1612,6 +1622,35 @@ mod tests {
         }
     }
 
+    /// If a cancellation succeeds on the destination, the client can continue the VM on the
+    /// source.
+    #[test]
+    fn cancellation_does_not_hide_that_the_vm_ran() {
+        for ran in [false, true] {
+            // The other units still start, so the client does not know that the VM runs.
+            let mut destination = post_copy(Role::Destination);
+            destination.apply(MigrationUpdate::Resuming);
+            destination.apply(MigrationUpdate::ProcessorsCanStart);
+            let (send, mut early) = mesh::oneshot();
+            assert!(destination.cancel(send));
+            destination.apply(ended(Reason::ConnectionLost, None));
+            assert!((&mut early).now_or_never().is_none());
+            let (send, late) = mesh::oneshot();
+            assert!(!destination.cancel(send));
+            destination.apply(update(Event::WorkerEnds {
+                processors_ran: ran,
+            }));
+            let item = Item::new("VM worker", "failed");
+            destination.apply(MigrationUpdate::WorkerEnded(Some(item)));
+            for reply in [early, late] {
+                match ran {
+                    true => assert_eq!(call_error(reply).reason, Reason::TransferCompleted),
+                    false => futures::executor::block_on(reply).unwrap().unwrap(),
+                }
+            }
+        }
+    }
+
     #[test]
     fn lost_vm_cannot_continue_on_the_source() {
         let mut source = post_copy(Role::Source);
@@ -1628,6 +1667,8 @@ mod tests {
         destination.apply(blackout_ended(Role::Destination));
         destination.apply(ended(Reason::PagesLost, None));
         assert_eq!(call_error(resume).reason, Reason::PagesLost);
+        // The client does not have to wait for the end of the worker.
+        destination.check_accepts(Action::Stop).unwrap();
         let end = Event::WorkerEnds {
             processors_ran: true,
         };

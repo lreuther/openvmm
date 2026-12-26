@@ -507,6 +507,32 @@ async fn migration_post_copy_loses_connection(lab: Lab) -> anyhow::Result<()> {
 }
 
 lab_test!(
+    migration_post_copy_client_reports_the_loss,
+    Protocol::Grpc,
+    MULTI_PROCESS,
+    ALL_PAGES
+);
+/// Both clients learn that the guest is lost, and leave nothing behind.
+async fn migration_post_copy_client_reports_the_loss(lab: Lab) -> anyhow::Result<()> {
+    let lab = lab.with_post_copy().await?;
+    let verdicts = lab.run_clients(async |relay| {
+        relay.slow_down();
+        let destination = &lab.destination.vmm;
+        let status = destination.properties().await?.migration;
+        let id = status.context("no migration")?.migration_id;
+        destination.events_until(&id, Event::BlackoutEnded).await?;
+        relay.disconnect_after(1);
+        Ok(())
+    });
+    assert_eq!(verdicts.await?, [Verdict::Lost; 2]);
+    for node in [&lab.source, &lab.destination] {
+        let state = node.vm_state().await?;
+        assert_eq!(state, vmservice::VmState::Uninitialized);
+    }
+    lab.quit().await
+}
+
+lab_test!(
     migration_post_copy_connection_is_silent,
     Protocol::Grpc,
     &[],
@@ -628,6 +654,10 @@ async fn migration_post_copy_fails_at_any_time(lab: Lab) -> anyhow::Result<()> {
         };
         let (resumed, ()) = futures::future::try_join(resume, disconnect).await?;
         source.events_until(id, Event::TransferEnded).await?;
+        if resumed.is_err() {
+            // Before the end, the status can be too pessimistic.
+            destination.events_until(id, Event::Ended).await?;
+        }
         let status = destination.status(id).await?;
         tracing::info!(step, ?resumed, ?status, "disconnected");
         match (resumed, status.vm_has_run) {

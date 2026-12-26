@@ -81,6 +81,9 @@ use std::time::Duration;
 /// the VM ends anyway.
 const UNITS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long it can take to use what arrived before the connection was lost.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// How long it can take until nobody waits for the missing pages of a VM that is lost.
 const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -159,6 +162,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
     let mut page_receiver = None::<PageReceiver>;
     let mut memory_start = HostTime::now();
     let mut gave_up = None;
+    let mut uses_the_rest = false;
     let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
     loop {
         let completed = futures::select_biased! {
@@ -296,11 +300,28 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
             }
             Completed::Failed(error) => {
                 let vm_ran = core.runs_before_the_end() && tasks.processors_ran();
+                if let (true, Some(receiver)) = (vm_ran, &page_receiver) {
+                    // The last pages can have arrived. Then the VM is not lost.
+                    if !std::mem::replace(&mut uses_the_rest, true) {
+                        let drained = receiver.drained();
+                        operations.start(async move {
+                            let mut limit = CancelContext::new().with_timeout(DRAIN_TIMEOUT);
+                            let _ = limit.until_cancelled(drained).await;
+                            Ok(Completed::Lost(error))
+                        });
+                    }
+                    continue;
+                }
+                destination.transfer_failed(core.result(), vm_ran, error)
+            }
+            Completed::Lost(error) => {
+                let vm_ran = core.runs_before_the_end() && tasks.processors_ran();
                 destination.transfer_failed(core.result(), vm_ran, error)
             }
             Completed::Event(event) => event,
         };
         tracing::debug!(?event, "destination");
+        let vm_ran = core.runs_before_the_end() && tasks.processors_ran();
         for action in core.handle(event) {
             tracing::debug!(?action, "destination");
             let session = &destination.session;
@@ -312,7 +333,12 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 DestinationAction::Abort => {
                     operations.clear();
                     outbox = None;
-                    session.abort(&destination.error.get());
+                    let error = destination.error.get();
+                    // Whatever the reason is, the source must not continue the VM.
+                    session.abort(&match vm_ran {
+                        true => pages_lost(Role::Destination, error),
+                        false => error,
+                    });
                 }
                 DestinationAction::ReportSetupDone => {
                     limits.setup_done();
@@ -500,6 +526,8 @@ enum Completed {
     Message(ControlMessage, Inbox),
     /// A step of the transfer failed.
     Failed(MigrationError),
+    /// As `Failed`, after everything that had arrived before was used.
+    Lost(MigrationError),
     Event(DestinationEvent),
 }
 
