@@ -548,6 +548,7 @@ impl VmController {
                     request,
                     cancel: cancel_context,
                     reports: send,
+                    userfaultfd: None,
                 }),
             )
             .await

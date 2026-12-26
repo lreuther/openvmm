@@ -30,9 +30,12 @@ mod allow_list;
 mod clock;
 mod decision;
 mod driver;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 mod gate;
 mod protocol;
 mod session;
+mod test_switches;
 #[cfg(test)]
 mod tests;
 mod timeline;
@@ -43,9 +46,14 @@ pub use allow_list::Inventory;
 pub use allow_list::is_classified;
 pub use driver::destination::run_destination;
 pub use driver::source::run_source;
+pub use vm::ClosableMemory;
+pub use vm::ClosedMemory;
 pub use vm::CollectedPages;
+pub use vm::InstalledPages;
 pub use vm::MemoryChanges;
 pub use vm::MemoryTracking;
+pub use vm::MissingPages;
+pub use vm::MissingPagesError;
 pub use vm::Owner;
 pub use vm::OwnerEvent;
 pub use vm::OwnerRequest;

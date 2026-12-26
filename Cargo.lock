@@ -2862,6 +2862,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fuzz_migration_orchestration"
+version = "0.0.0"
+dependencies = [
+ "arbitrary",
+ "libfuzzer-sys",
+ "migration_orchestration",
+ "xtask_fuzz",
+]
+
+[[package]]
 name = "fuzz_migration_transport"
 version = "0.0.0"
 dependencies = [
@@ -5111,6 +5121,7 @@ dependencies = [
  "guestmem",
  "inspect",
  "loom",
+ "membacking",
  "memory_range",
  "mesh",
  "migration_transport",
@@ -5122,9 +5133,11 @@ dependencies = [
  "parking_lot",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
  "tracing-subscriber",
  "unicycle",
+ "userfaultfd",
  "virt",
  "vm_resource",
 ]
@@ -6481,6 +6494,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "uefi_specs",
+ "userfaultfd",
  "vfio_assigned_device",
  "vfio_assigned_device_resources",
  "virt",

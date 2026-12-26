@@ -3,6 +3,7 @@
 
 //! Guest memory that knows which pages changed.
 
+use crate::ClosableMemory;
 use crate::CollectedPages;
 use crate::MemoryChanges;
 use crate::MemoryTracking;
@@ -20,6 +21,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::ThreadId;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
@@ -34,6 +36,12 @@ pub struct TestMemory {
     ram: Vec<MemoryRange>,
     memory: GuestMemory,
     state: Mutex<State>,
+    /// Only for [`TestMemory::closable`], and until somebody takes it.
+    closable: Mutex<Option<Box<dyn ClosableMemory>>>,
+    /// The installation of missing pages waits while this is set.
+    pub installs_wait: Arc<AtomicBool>,
+    /// The owner of the memory.
+    _manager: Option<Box<dyn Send + Sync>>,
 }
 
 /// What happens to the tracking.
@@ -57,6 +65,8 @@ pub struct State {
     /// The guest changes these pages again directly after somebody has collected
     /// them, i.e. as fast as possible.
     pub rewritten: BTreeSet<u64>,
+    /// The restore of the VM accesses these pages.
+    pub restored: BTreeSet<u64>,
 }
 
 impl TestMemory {
@@ -74,7 +84,42 @@ impl TestMemory {
             ram: ram.to_vec(),
             memory: GuestMemory::new_multi_region("test", 1 << 30, blocks).unwrap(),
             state: Default::default(),
+            closable: Default::default(),
+            installs_wait: Default::default(),
+            _manager: None,
         })
+    }
+
+    /// Returns the memory of a real VM. An access to a page waits until its content has
+    /// arrived.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn closable(ram: &[MemoryRange]) -> Arc<Self> {
+        let backing = membacking::RamBackingRequest::new(ram.to_vec());
+        let builder = membacking::GuestMemoryBuilder::new().add_backing(backing);
+        let end = ram.last().unwrap().end();
+        let (manager, memory) = block_on(async {
+            let manager = builder.build(end).await.unwrap();
+            let memory = manager.client().guest_memory().await.unwrap();
+            (manager, memory)
+        });
+        let installs_wait = Arc::new(AtomicBool::new(false));
+        let closable = real::Closable {
+            memory: manager.closable_ram().unwrap(),
+            ram: ram.to_vec(),
+            installs_wait: installs_wait.clone(),
+        };
+        Arc::new(Self {
+            ram: ram.to_vec(),
+            memory,
+            state: Default::default(),
+            closable: Mutex::new(Some(Box::new(closable))),
+            installs_wait,
+            _manager: Some(Box::new(Mutex::new(manager))),
+        })
+    }
+
+    pub fn take_closable(&self) -> Option<Box<dyn ClosableMemory>> {
+        self.closable.lock().take()
     }
 
     pub fn guest_memory(&self) -> &GuestMemory {
@@ -140,6 +185,91 @@ impl MemoryTracking for Arc<TestMemory> {
     fn vm_ends(&self) {
         if let Some(gate) = &self.state().start {
             gate.open();
+        }
+    }
+}
+
+/// The missing pages of a real VM.
+#[cfg(any(windows, target_os = "linux"))]
+mod real {
+    use crate::ClosableMemory;
+    use crate::ClosedMemory;
+    use crate::InstalledPages;
+    use crate::MissingPages;
+    use crate::MissingPagesError;
+    use futures::future::BoxFuture;
+    use guestmem::GuestMemory;
+    use guestmem::page_bitmap::Block;
+    use guestmem::page_bitmap::PageBitmap;
+    use memory_range::MemoryRange;
+    use openvmm_defs::migration::MigrationError;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    pub struct Closable {
+        pub memory: membacking::ClosableRam,
+        pub ram: Vec<MemoryRange>,
+        pub installs_wait: Arc<AtomicBool>,
+    }
+
+    impl ClosableMemory for Closable {
+        fn installation_rate(&self) -> u64 {
+            0
+        }
+
+        fn close(self: Box<Self>) -> BoxFuture<'static, Result<ClosedMemory, MigrationError>> {
+            let handling = cfg_select! {
+                windows => membacking::FaultHandling::new(),
+                _ => userfaultfd::Userfaultfd::new_for_user_mode().unwrap().into(),
+            };
+            Box::pin(async move {
+                let (pages, requests) = self.memory.close(self.ram, handling).await.unwrap();
+                Ok(ClosedMemory {
+                    pages: Arc::new(Real(pages, self.installs_wait)),
+                    requests,
+                })
+            })
+        }
+    }
+
+    struct Real(membacking::MissingPages, Arc<AtomicBool>);
+
+    fn failed(error: membacking::MissingPagesError) -> MissingPagesError {
+        MissingPagesError::Invalid(error.into())
+    }
+
+    impl MissingPages for Real {
+        fn install_view(&self) -> &GuestMemory {
+            self.0.install_view()
+        }
+
+        fn set_missing(&self, block: Block, pages: &PageBitmap) -> Result<(), MissingPagesError> {
+            self.0.set_missing(block, pages).map_err(failed)
+        }
+
+        fn activate(&self) -> Result<(), MissingPagesError> {
+            self.0.activate().map_err(failed)
+        }
+
+        fn install(
+            &self,
+            range: MemoryRange,
+            content: &[u8],
+        ) -> Result<InstalledPages, MissingPagesError> {
+            while self.1.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let installed = self.0.install(range, content).map_err(failed)?;
+            Ok(InstalledPages {
+                installed: installed.installed,
+                complete: installed.complete,
+            })
+        }
+
+        fn give_up(&self) {
+            self.0.give_up(|| ()).unwrap();
         }
     }
 }
@@ -236,6 +366,13 @@ impl MemoryChanges for Changes {
         self.pages(block, true)
     }
 
+    fn restore_pages(&self) -> Result<Vec<MemoryRange>, TrackingError> {
+        let state = self.0.state();
+        let pages = state.restored.iter();
+        let pages = pages.map(|&page| MemoryRange::from_4k_gpn_range(page..page + 1));
+        Ok(memory_range::flatten_ranges(pages).collect())
+    }
+
     fn late_changes(&self) -> Vec<MemoryRange> {
         let state = self.0.state();
         let changed = state.changed.as_ref().unwrap().iter();
@@ -257,8 +394,9 @@ impl CollectedPages for Pages<'_> {
 
     fn accepted(&mut self, group: &[MemoryRange]) {
         for range in group {
-            let pages = range.start_4k_gpn()..range.end_4k_gpn();
-            self.1.retain(|page| !pages.contains(page));
+            for page in range.start_4k_gpn()..range.end_4k_gpn() {
+                self.1.remove(&page);
+            }
         }
     }
 }

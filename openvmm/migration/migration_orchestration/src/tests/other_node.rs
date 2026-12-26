@@ -135,7 +135,7 @@ async fn destination_does_not_wait_forever_for_the_handover() {
     let mut peer = Peer::connect(peer.start, vm.memory().guest_memory().clone()).await;
     let Peer { session, channels } = &mut peer;
     let (described, _) = vm.build(Role::Source, &vm.memory());
-    let description = VmDescription::new(&described, settings);
+    let description = VmDescription::new(&described, settings, Vec::new());
     let data = set_up_as_source(session, channels, description).await;
     let mut data = data.unwrap();
 

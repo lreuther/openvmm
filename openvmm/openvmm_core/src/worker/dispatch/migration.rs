@@ -6,12 +6,15 @@
 //! The orchestration runs on its own thread, because it copies guest memory.
 //! The loop that owns the VM stays responsive.
 
+mod post_copy;
+
 use super::*;
 use futures::future::BoxFuture;
 use guestmem::page_bitmap::Block;
 use membacking::ChangeTrackingError;
 use memory_range::MemoryRange;
 use mesh::CancelContext;
+use migration_orchestration::ClosableMemory;
 use migration_orchestration::Inventory;
 use migration_orchestration::Owner;
 use migration_orchestration::OwnerEvent;
@@ -26,6 +29,7 @@ use openvmm_defs::migration::GuestEvent;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
+use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use openvmm_defs::migration::StartMigrationParams;
 use state_unit::MigrationSession;
@@ -122,9 +126,15 @@ impl migration_orchestration::UnitControl for MigratedUnit {
 }
 
 /// Finds the changes of the guest memory for the orchestration.
-struct MemoryTracking(membacking::ChangeTracking);
+struct MemoryTracking {
+    changes: membacking::ChangeTracking,
+    partition: Arc<dyn HvlitePartition>,
+}
 
-struct MemoryChanges(membacking::ChangeTracker);
+struct MemoryChanges {
+    changes: membacking::ChangeTracker,
+    partition: Arc<dyn HvlitePartition>,
+}
 
 struct CollectedPages<'a>(membacking::CollectedPages<'a>);
 
@@ -133,7 +143,7 @@ const MAX_LATE_CHANGES: usize = 16;
 
 impl migration_orchestration::MemoryTracking for MemoryTracking {
     fn capabilities(&self) -> Option<DirtyTrackingCapabilities> {
-        self.0.hypervisor()
+        self.changes.hypervisor()
     }
 
     fn start(
@@ -141,10 +151,10 @@ impl migration_orchestration::MemoryTracking for MemoryTracking {
         vm_runs: bool,
     ) -> Result<Box<dyn migration_orchestration::MemoryChanges>, MigrationError> {
         let started = match vm_runs {
-            true => self.0.start(),
-            false => self.0.start_without_vm(),
+            true => self.changes.start(),
+            false => self.changes.start_without_vm(),
         };
-        let tracker = started.map_err(|error| {
+        let changes = started.map_err(|error| {
             let reason = match &error {
                 ChangeTrackingError::Untracked(_) | ChangeTrackingError::NotSupported => {
                     MigrationErrorReason::UnsupportedVm
@@ -155,11 +165,14 @@ impl migration_orchestration::MemoryTracking for MemoryTracking {
             rejected(reason, Role::Source, message)
                 .with(MigrationErrorItem::from_error("tracking", &error))
         })?;
-        Ok(Box::new(MemoryChanges(tracker)))
+        Ok(Box::new(MemoryChanges {
+            changes,
+            partition: self.partition.clone(),
+        }))
     }
 
     fn vm_ends(&self) {
-        self.0.vm_ends();
+        self.changes.vm_ends();
     }
 }
 
@@ -169,7 +182,7 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
             hypervisor,
             marked_pages,
             held_pages,
-        } = self.0.refresh(RefreshDetail::Ranges)?;
+        } = self.changes.refresh(RefreshDetail::Ranges)?;
         Ok(PassEstimate {
             hypervisor,
             marked_pages,
@@ -181,11 +194,11 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
         &self,
         block: Block,
     ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
-        Ok(Box::new(CollectedPages(self.0.collect(block)?)))
+        Ok(Box::new(CollectedPages(self.changes.collect(block)?)))
     }
 
     fn begin_final(&self) -> Result<(), TrackingError> {
-        self.0.begin_final()?;
+        self.changes.begin_final()?;
         Ok(())
     }
 
@@ -193,11 +206,16 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
         &self,
         block: Block,
     ) -> Result<Box<dyn migration_orchestration::CollectedPages + '_>, TrackingError> {
-        Ok(Box::new(CollectedPages(self.0.collect_final(block)?)))
+        Ok(Box::new(CollectedPages(self.changes.collect_final(block)?)))
+    }
+
+    fn restore_pages(&self) -> Result<Vec<MemoryRange>, TrackingError> {
+        let hypervisor = self.partition.hypervisor_accessed_pages()?;
+        Ok(self.changes.restore_pages(hypervisor))
     }
 
     fn late_changes(&self) -> Vec<MemoryRange> {
-        self.0.late_changes(MAX_LATE_CHANGES)
+        self.changes.late_changes(MAX_LATE_CHANGES)
     }
 }
 
@@ -305,7 +323,10 @@ fn inventory(vm: &LoadedVm, hypervisor: ResourceName) -> Inventory {
 }
 
 /// Gives the control of all units to the orchestration.
-fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
+fn hand_over(
+    vm: &mut LoadedVm,
+    closable_memory: Result<Box<dyn ClosableMemory>, Vec<MigrationErrorItem>>,
+) -> (MigrationSession, Vm) {
     let session = vm.state_units.migration_session();
     let units = session.units().into_iter().map(|unit| Unit {
         name: unit.info().name.to_string(),
@@ -314,8 +335,7 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
         processors: *unit.info().name == *PARTITION_UNIT,
         control: Box::new(MigratedUnit(unit)),
     });
-    let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
-    let ram = ram.collect::<Vec<_>>();
+    let ram = ram(vm);
     let tracking = vm
         .inner
         .memory_manager
@@ -326,9 +346,18 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
         processors: vm.inner.processor_topology.vp_count(),
         units: units.collect(),
         running: vm.running,
-        memory_tracking: Arc::new(MemoryTracking(tracking)),
+        memory_tracking: Arc::new(MemoryTracking {
+            changes: tracking,
+            partition: vm.inner.partition.clone(),
+        }),
+        closable_memory,
     };
     (session, migrated)
+}
+
+fn ram(vm: &LoadedVm) -> Vec<MemoryRange> {
+    let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
+    ram.collect()
 }
 
 /// Takes the control of all units back. Fails if the VM cannot continue, because
@@ -479,11 +508,37 @@ impl Migration {
     pub fn start(
         &mut self,
         vm: &mut LoadedVm,
-        params: StartMigrationParams,
+        mut params: StartMigrationParams,
     ) -> Result<(), MigrationError> {
         let role = self.role;
-        check_start(role, params.request.role, self.attempt.is_some())?;
-        inventory(vm, self.hypervisor.clone()).check(role)?;
+        let StartMigrationParams {
+            request,
+            userfaultfd,
+            ..
+        } = &mut params;
+        check_start(role, request.role, self.attempt.is_some())?;
+        let inventory = inventory(vm, self.hypervisor.clone());
+        let cannot_wait = inventory.cannot_wait();
+        inventory.check(role)?;
+        let closable_memory = match role {
+            Role::Source => {
+                let post_copy = request.readiness.not_ready_action == NotReadyAction::PostCopy;
+                if post_copy && !cannot_wait.is_empty() {
+                    let message = "the VM needs all of its memory when it starts";
+                    let mut error = rejected(MigrationErrorReason::UnsupportedVm, role, message);
+                    error.items = cannot_wait;
+                    return Err(error);
+                }
+                Err(Vec::new())
+            }
+            Role::Destination if request.allow_post_copy => {
+                post_copy::closable_memory(vm, ram(vm), userfaultfd.take(), cannot_wait)
+            }
+            Role::Destination => Err(vec![MigrationErrorItem::new(
+                "destination.allow_post_copy",
+                "the client of the destination does not allow this",
+            )]),
+        };
         if let Some(error) = &self.guest_halted {
             return Err(error.clone());
         }
@@ -513,7 +568,7 @@ impl Migration {
         let id = params.request.migration_id.clone();
         let (request_send, requests) = mesh::channel();
         let (events, event_recv) = mesh::channel();
-        let (session, vm) = hand_over(vm);
+        let (session, vm) = hand_over(vm, closable_memory);
         let owner = Owner {
             requests: request_send,
             events: event_recv,

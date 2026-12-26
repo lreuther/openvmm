@@ -26,6 +26,7 @@ use crate::protocol::ControlMessage;
 use crate::protocol::DestinationBlackoutEnded;
 use crate::protocol::MessageSet;
 use crate::protocol::OwnershipTransferReady;
+use crate::protocol::POST_COPY;
 use crate::protocol::PROTOCOL;
 use crate::protocol::ReplyError;
 use crate::protocol::Selection;
@@ -42,6 +43,7 @@ use crate::session::data_channels;
 use crate::session::different_vms;
 use crate::session::missing_message_types;
 use crate::session::not_waiting;
+use crate::session::pages_lost;
 use crate::session::violation;
 use crate::timeline::Timeline;
 use crate::transfer::passes::MemorySource;
@@ -62,8 +64,10 @@ use migration_transport::Role;
 use migration_transport_defs::BackendHandle;
 use openvmm_defs::migration::BlackoutTime;
 use openvmm_defs::migration::MigrationError;
+use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
@@ -79,8 +83,16 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         request,
         mut cancel,
         reports,
+        userfaultfd: _,
     } = params;
-    let description = VmDescription::new(&vm, request.settings.clone());
+    let mut policy = request.readiness;
+    let post_copy = policy.not_ready_action == NotReadyAction::PostCopy;
+    if post_copy && !vm.running {
+        // The memory of this VM does not change, so nothing would have to be missing.
+        policy.not_ready_action = NotReadyAction::StartBlackout;
+    }
+    let features = post_copy.then_some(POST_COPY).into_iter().collect();
+    let description = VmDescription::new(&vm, request.settings.clone(), features);
     let Vm {
         ram,
         guest_memory,
@@ -89,7 +101,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         memory_tracking,
         ..
     } = vm;
-    let policy = request.readiness;
     let Owner {
         requests: owner,
         events: mut owner_events,
@@ -105,6 +116,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         stopped: Default::default(),
         blackout_warning: policy.blackout_warning,
         peer_blackout: Default::default(),
+        installation_rate: Default::default(),
         message_types: Default::default(),
         units: Default::default(),
         error: Default::default(),
@@ -138,6 +150,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
     // The destination asks for the clock after the selection.
     let mut clock_replies = 0;
     let mut peer_blackout_ended = false;
+    let mut handed_over = false;
     let mut vm_is_gone = false;
     let mut resume = None;
     // When the VM must not wait longer for the end of the passes.
@@ -195,7 +208,9 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
             },
             _ = cancelled_or_never => {
-                source.error.record(cancelled(Role::Source));
+                if !core.asks_for_cancellation() {
+                    source.error.record(cancelled(Role::Source));
+                }
                 Completed::Event(SourceEvent::Cancelled)
             }
             error = limits.expired(&source.session).fuse() => source.failed(error),
@@ -242,7 +257,12 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 Ok((message, error)) => {
                     let possible = match message {
                         // The destination cannot have the complete memory yet.
-                        FromDestination::RestoreComplete => memory.is_sent(),
+                        FromDestination::RestoreComplete => core.is_post_copy() || memory.is_sent(),
+                        FromDestination::AllPagesPresent => memory.missing_pages_are_sent(),
+                        FromDestination::Comparison { .. } => {
+                            memory.set_installation_rate(source.installation_rate());
+                            true
+                        }
                         // Each of these messages becomes an event, so there is only one.
                         FromDestination::BlackoutEnded => {
                             !std::mem::replace(&mut peer_blackout_ended, true)
@@ -294,6 +314,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::ReportOwnershipTransferReady => {
                     source.describe_handover();
+                    handed_over = true;
                     session.event(MigrationEventKind::OwnershipTransferReady);
                 }
                 SourceAction::ReportPeerBlackoutEnded => {
@@ -332,7 +353,11 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.stop_allowed.open();
                 }
                 SourceAction::CheckGuest => operations.start(source.check_guest()),
-                SourceAction::SendMemory => operations.start(async {
+                SourceAction::SendMemory { post_copy: true } => {
+                    operations
+                        .start(async { Ok(Completed::Event(memory.send_missing_list().await?)) });
+                }
+                SourceAction::SendMemory { post_copy: false } => operations.start(async {
                     let verify = request.verify_memory_checksums;
                     memory
                         .final_pass(verify.then_some(&tasks.state_saved))
@@ -342,8 +367,22 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     memory.check_late_changes().await;
                     Ok(Completed::Transferred)
                 }),
+                SourceAction::ReportPostCopyStarted => {
+                    let pages = memory.missing_pages().pages;
+                    session.post_copy_started(pages, memory.missing_pages_query());
+                    operations.start(async {
+                        memory.send_missing_pages().await?;
+                        Ok(Completed::Nothing)
+                    });
+                    operations.start(async {
+                        memory.serve_requests().await?;
+                        Ok(Completed::Nothing)
+                    });
+                }
                 SourceAction::AllowRelease => tasks.state_saved.open(),
-                SourceAction::Finish(outcome) => source.finish(outcome),
+                SourceAction::Finish(outcome) => {
+                    source.finish(outcome, core.is_post_copy() && handed_over);
+                }
                 SourceAction::Undo => {
                     memory.vm_returns();
                     tasks.end(Return::Original);
@@ -437,6 +476,7 @@ struct SourceIo {
     stopped: Mutex<Option<HostTime>>,
     blackout_warning: Duration,
     peer_blackout: Mutex<Option<BlackoutTime>>,
+    installation_rate: Mutex<u64>,
     /// The message types that both nodes know, after the negotiation.
     message_types: Mutex<Option<MessageSet>>,
     /// The channels, until somebody uses them.
@@ -446,8 +486,18 @@ struct SourceIo {
 
 impl SourceIo {
     fn failed(&self, error: MigrationError) -> Completed {
+        let event = match error.reason {
+            // Only the destination knows this.
+            MigrationErrorReason::PagesLost => SourceEvent::PagesLost,
+            _ => SourceEvent::Failed,
+        };
         self.error.record(error);
-        Completed::Event(SourceEvent::Failed)
+        Completed::Event(event)
+    }
+
+    /// See [`Comparison::installation_rate`](crate::protocol::Comparison).
+    fn installation_rate(&self) -> u64 {
+        *self.installation_rate.lock()
     }
 
     async fn connect(
@@ -492,10 +542,12 @@ impl SourceIo {
             ControlMessage::Comparison(comparison) => {
                 let equal =
                     comparison.differences.is_empty() && comparison.omitted_differences == 0;
+                *self.installation_rate.lock() = comparison.installation_rate;
                 let error = (!equal).then(|| different_vms(comparison));
                 (FromDestination::Comparison { equal }, error)
             }
             ControlMessage::RestoreComplete => (FromDestination::RestoreComplete, None),
+            ControlMessage::AllPagesPresent => (FromDestination::AllPagesPresent, None),
             ControlMessage::BlackoutEnded(DestinationBlackoutEnded { time }) => {
                 *self.peer_blackout.lock() = time;
                 (FromDestination::BlackoutEnded, None)
@@ -511,9 +563,13 @@ impl SourceIo {
         match message {
             ToDestination::Description => ControlMessage::Description(self.description.clone()),
             ToDestination::Selection => ControlMessage::Selection(Selection {
-                features: Vec::new(),
-                channels: data_channels(self.description.units.len()),
+                features: self.description.required_features.clone(),
+                channels: data_channels(
+                    self.description.units.len(),
+                    self.description.requires_post_copy(),
+                ),
             }),
+            ToDestination::CancellationRequest => ControlMessage::CancellationRequest,
             ToDestination::OwnershipTransferReady => {
                 ControlMessage::OwnershipTransferReady(OwnershipTransferReady {
                     running: self.running,
@@ -526,8 +582,13 @@ impl SourceIo {
 
     async fn open_channels(&self, source: &MemorySource<'_>) -> Result<Completed, MigrationError> {
         let units = self.description.units.len();
-        let DataChannels { memory, units } = self.session.open_data(units).await?;
-        source.open(memory);
+        let post_copy = self.description.requires_post_copy();
+        let DataChannels {
+            memory,
+            pages,
+            units,
+        } = self.session.open_data(units, post_copy).await?;
+        source.open(memory, pages);
         *self.units.lock() = units.into_iter().map(Some).collect();
         Ok(Completed::Event(SourceEvent::ChannelsOpen))
     }
@@ -580,12 +641,21 @@ impl SourceIo {
         }
     }
 
-    /// Reports the result of the transfer.
-    fn finish(&self, outcome: Outcome) {
+    /// Reports the result of the transfer. `could_run`: the VM could run on the
+    /// destination before the end of the transfer.
+    fn finish(&self, outcome: Outcome, could_run: bool) {
         let result = match outcome {
             Outcome::Succeeded => TransferResult::Succeeded,
-            Outcome::Failed => {
-                let error = self.error.get();
+            Outcome::Failed | Outcome::Lost => {
+                let mut error = self.error.get();
+                // The destination would have said so.
+                let knows = self.session.is_from_peer(&error);
+                if outcome == Outcome::Lost {
+                    error = pages_lost(Role::Source, error);
+                } else if could_run && !knows {
+                    let text = "this node does not know whether the VM ran there";
+                    error = error.with(MigrationErrorItem::new("destination", text));
+                }
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     reason = ?error.reason,
@@ -594,7 +664,6 @@ impl SourceIo {
                 TransferResult::Ended(error)
             }
         };
-        self.session
-            .event(MigrationEventKind::TransferEnded(result));
+        self.session.transfer_ended(result);
     }
 }

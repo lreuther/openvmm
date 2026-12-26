@@ -23,4 +23,7 @@ pub enum Outcome {
     Succeeded,
     /// The driver knows the error.
     Failed,
+    /// As `Failed`, but the VM already ran on the destination, so it cannot continue on
+    /// the source. Only the source uses this.
+    Lost,
 }

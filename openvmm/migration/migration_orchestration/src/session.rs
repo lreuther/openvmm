@@ -8,14 +8,18 @@ use crate::protocol::Comparison;
 use crate::protocol::ErrorDetails;
 use crate::protocol::MAX_CONTENT_HEADER;
 use crate::protocol::MAX_CONTROL;
+use crate::protocol::MAX_MAP_BLOCK;
 use crate::protocol::MAX_SETUP;
 use crate::protocol::MEMORY_CHANNEL;
 use crate::protocol::MEMORY_CHUNK;
 use crate::protocol::MEMORY_WINDOW;
+use crate::protocol::REQUEST_CHANNEL;
+use crate::protocol::REQUEST_WINDOW;
 use crate::protocol::SETUP_CHANNEL;
 use crate::protocol::SIGNAL_ERROR;
 use crate::protocol::STATE_CHUNK;
 use crate::protocol::STATE_WINDOW;
+use crate::protocol::URGENT_CHANNEL;
 use crate::protocol::limit_items;
 use crate::protocol::missing_items;
 use crate::protocol::unit_channel;
@@ -53,7 +57,9 @@ use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MigrationReport;
+use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::StartMigration;
+use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -106,6 +112,8 @@ pub struct Session {
     /// The transport delivers each signal once, but several operations can wait
     /// for the reason of the other node.
     peer_signals: futures::lock::Mutex<PeerSignals>,
+    /// What the other node said when it ended the transfer.
+    peer_reason: Mutex<Option<MigrationError>>,
 }
 
 /// Reports to the controller. The threads that send the memory share it.
@@ -115,7 +123,12 @@ pub struct Reporter {
     last_progress: Mutex<Instant>,
     /// When the last content was sent or received.
     last_activity: Mutex<Instant>,
+    /// Set while the destination does not have all memory, although the VM can run there.
+    missing_pages: Mutex<Option<MissingPagesQuery>>,
 }
+
+/// Returns `None` if nobody needs the numbers any more.
+type MissingPagesQuery = Box<dyn Fn() -> Option<MissingPages> + Send>;
 
 impl Reporter {
     fn event(&self, kind: MigrationEventKind) {
@@ -132,7 +145,11 @@ impl Reporter {
         let mut last_progress = self.last_progress.lock();
         if now.duration_since(*last_progress) >= Duration::from_secs(1) {
             *last_progress = now;
-            self.event(MigrationEventKind::Progress);
+            let missing_pages = self.missing_pages.lock().as_ref().and_then(|query| query());
+            self.event(missing_pages.map_or(
+                MigrationEventKind::Progress,
+                MigrationEventKind::MissingPages,
+            ));
         }
     }
 }
@@ -163,13 +180,23 @@ pub struct ControlChannels {
 /// The channels for the content of the VM.
 pub struct DataChannels {
     pub memory: Channel,
+    /// Only if the VM can run before all memory has arrived.
+    pub pages: Option<PageChannels>,
     /// In the order of the units of the source.
     pub units: Vec<Channel>,
 }
 
+/// The channels for the missing pages that somebody waits for.
+pub struct PageChannels {
+    pub request: Channel,
+    pub urgent: Channel,
+}
+
 /// Returns the channels that both nodes open after the comparison.
-pub fn data_channels(units: usize) -> Vec<String> {
+pub fn data_channels(units: usize, post_copy: bool) -> Vec<String> {
+    let pages = [REQUEST_CHANNEL, URGENT_CHANNEL].map(String::from);
     std::iter::once(MEMORY_CHANNEL.into())
+        .chain(pages.into_iter().filter(|_| post_copy))
         .chain((0..units).map(unit_channel))
         .collect()
 }
@@ -184,13 +211,35 @@ impl Session {
                 reports: Mutex::new(Some(reports)),
                 last_progress: Mutex::new(Instant::now()),
                 last_activity: Mutex::new(Instant::now()),
+                missing_pages: Default::default(),
             }),
             peer_signals: Default::default(),
+            peer_reason: Default::default(),
         }
     }
 
     pub fn event(&self, kind: MigrationEventKind) {
         self.reporter.event(kind);
+    }
+
+    /// From now on, the progress contains the missing pages. `query` must not keep the
+    /// memory.
+    pub fn post_copy_started(
+        &self,
+        missing_pages: u64,
+        query: impl 'static + Fn() -> Option<MissingPages> + Send,
+    ) {
+        self.event(MigrationEventKind::PostCopyStarted { missing_pages });
+        *self.reporter.missing_pages.lock() = Some(Box::new(query));
+    }
+
+    /// Reports the result of the transfer.
+    pub fn transfer_ended(&self, result: TransferResult) {
+        let query = self.reporter.missing_pages.lock().take();
+        if let Some(missing_pages) = query.and_then(|query| query()) {
+            self.event(MigrationEventKind::MissingPages(missing_pages));
+        }
+        self.event(MigrationEventKind::TransferEnded(result));
     }
 
     /// Reports the last event. A controller that stops the VM waits for the end
@@ -353,15 +402,18 @@ impl Session {
         }
         // The reason of the other node is more exact than the failure that
         // follows when it closes its connections.
-        known
-            .details
-            .clone()
-            .or_else(|| {
-                let AbortReason { code, text } = known.abort.clone()?;
-                let peer = Some(self.role.peer());
-                Some(MigrationError::new(code.into(), peer, text))
-            })
-            .or_else(|| known.failure.clone())
+        let reason = known.details.clone().or_else(|| {
+            let AbortReason { code, text } = known.abort.clone()?;
+            let peer = Some(self.role.peer());
+            Some(MigrationError::new(code.into(), peer, text))
+        });
+        *self.peer_reason.lock() = reason.clone();
+        reason.or_else(|| known.failure.clone())
+    }
+
+    /// Whether the other node ended the transfer with this error.
+    pub fn is_from_peer(&self, error: &MigrationError) -> bool {
+        self.peer_reason.lock().as_ref() == Some(error)
     }
 
     fn fatal(&self, error: &FatalError) -> MigrationError {
@@ -437,16 +489,36 @@ impl Session {
 
     /// Opens the channels for the content of the VM. Completes when both nodes
     /// have opened them.
-    pub async fn open_data(&self, units: usize) -> Result<DataChannels, MigrationError> {
+    pub async fn open_data(
+        &self,
+        units: usize,
+        post_copy: bool,
+    ) -> Result<DataChannels, MigrationError> {
         let source = self.role == Role::Source;
         let keys = (0..units).map(unit_channel).collect::<Vec<_>>();
         let units = keys.iter().map(|key| self.open(key, unit_config(source)));
-        let (memory, units) = futures::future::try_join(
-            self.open(MEMORY_CHANNEL, memory_config(source)),
+        let pages = async {
+            if !post_copy {
+                return Ok(None);
+            }
+            let (request, urgent) = futures::future::try_join(
+                self.open(REQUEST_CHANNEL, request_config(source)),
+                self.open(URGENT_CHANNEL, urgent_config(source)),
+            )
+            .await?;
+            Ok(Some(PageChannels { request, urgent }))
+        };
+        let (memory, pages, units) = futures::future::try_join3(
+            self.open(MEMORY_CHANNEL, memory_config(source, post_copy)),
+            pages,
             futures::future::try_join_all(units),
         )
         .await?;
-        Ok(DataChannels { memory, units })
+        Ok(DataChannels {
+            memory,
+            pages,
+            units,
+        })
     }
 
     async fn open(&self, key: &str, config: ChannelConfig) -> Result<Channel, MigrationError> {
@@ -583,6 +655,28 @@ pub fn cancelled(role: Role) -> MigrationError {
     )
 }
 
+/// Returns the error of an attempt whose VM ran on the destination while pages were
+/// missing.
+pub fn pages_lost(role: Role, cause: MigrationError) -> MigrationError {
+    if cause.reason == Reason::PagesLost {
+        return cause;
+    }
+    let mut items = vec![Item::new("reason", &cause.message)];
+    items.extend(cause.items);
+    let message = match role {
+        // The connection can fail directly after the last page.
+        Role::Source => {
+            "the VM ran on the destination, which did not confirm that it has all memory"
+        }
+        Role::Destination => "the VM is lost, because a part of its memory did not arrive",
+    };
+    limit_items(MigrationError {
+        items,
+        omitted_items: cause.omitted_items,
+        ..MigrationError::new(Reason::PagesLost, cause.node, message)
+    })
+}
+
 /// Returns settings with which a node fails after `timeout`.
 fn failure_detection(timeout: Duration) -> FailureDetection {
     FailureDetection {
@@ -613,10 +707,15 @@ fn setup_config() -> ChannelConfig {
     }
 }
 
-fn memory_config(source: bool) -> ChannelConfig {
+fn memory_config(source: bool, post_copy: bool) -> ChannelConfig {
     let (receive, send) = if source {
+        // The guest memory itself does not need a buffer, but a list of pages does.
+        let size = match post_copy {
+            true => MAX_MAP_BLOCK,
+            false => MAX_CONTENT_HEADER,
+        };
         let mut send = SendConfig::buffers(MEMORY_WINDOW * 2);
-        send.buffer_size = Some(MAX_CONTENT_HEADER as u32);
+        send.buffer_size = Some(size as u32);
         (ReceiveConfig::none(), send)
     } else {
         let size = MEMORY_CHUNK as u32 + MAX_CONTENT_HEADER as u32;
@@ -629,6 +728,39 @@ fn memory_config(source: bool) -> ChannelConfig {
         receive,
         send,
         guest_memory: GuestMemoryMode::Buffered,
+        ..Default::default()
+    }
+}
+
+fn request_config(source: bool) -> ChannelConfig {
+    let (receive, send) = if source {
+        (
+            ReceiveConfig::window(REQUEST_WINDOW, MAX_CONTENT_HEADER as u32),
+            0,
+        )
+    } else {
+        (ReceiveConfig::none(), REQUEST_WINDOW)
+    };
+    ChannelConfig {
+        receive,
+        send: SendConfig::buffers(send),
+        class: TrafficClass::Control,
+        ..Default::default()
+    }
+}
+
+/// These pages must not wait behind the ones of the memory channel.
+fn urgent_config(source: bool) -> ChannelConfig {
+    let (receive, send) = if source {
+        (ReceiveConfig::none(), REQUEST_WINDOW)
+    } else {
+        (ReceiveConfig::window(REQUEST_WINDOW, MAX_CONTROL), 0)
+    };
+    ChannelConfig {
+        receive,
+        send: SendConfig::buffers(send),
+        guest_memory: GuestMemoryMode::Buffered,
+        class: TrafficClass::Control,
         ..Default::default()
     }
 }
