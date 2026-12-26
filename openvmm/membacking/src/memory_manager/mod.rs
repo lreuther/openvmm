@@ -1019,6 +1019,15 @@ impl GuestMemoryManager {
         Ok(())
     }
 
+    /// Waits until the memory manager has finished its work for the partition.
+    ///
+    /// It removes regions on its own thread, and refers to the partition during this. It
+    /// could thus be the last one that uses the partition. If nobody else refers to the
+    /// partition any more, the partition is gone when this completes.
+    pub async fn finish_partition_use(&self) {
+        self.region_manager.client().flush().await;
+    }
+
     /// Returns an object to access guest memory.
     pub fn client(&self) -> GuestMemoryClient {
         GuestMemoryClient {

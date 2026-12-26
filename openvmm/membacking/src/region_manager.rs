@@ -300,6 +300,8 @@ enum RegionRequest {
     ),
     AddDmaMapper(LocalOnly<Rpc<(Arc<dyn DmaTarget>, bool), anyhow::Result<DmaMapperId>>>),
     RemoveDmaMapper(LocalOnly<DmaMapperId>),
+    /// Completes when all earlier requests are complete.
+    Flush(Rpc<(), ()>),
     Inspect(inspect::Deferred),
 }
 
@@ -406,6 +408,7 @@ impl RegionManagerTask {
                     rpc.handle(async |id| self.unmap_region(id, false).await)
                         .await
                 }
+                RegionRequest::Flush(rpc) => rpc.complete(()),
                 RegionRequest::Inspect(deferred) => {
                     deferred.inspect(&mut *self);
                 }
@@ -1004,6 +1007,12 @@ impl RegionManagerClient {
             .unwrap()
     }
 
+    /// Waits until all earlier requests are complete, also the ones that did not wait.
+    pub async fn flush(&self) {
+        // The region manager lives longer than its clients, except for a crash.
+        let _ = self.req_send.call(RegionRequest::Flush, ()).await;
+    }
+
     /// Creates a new, empty, unmapped region.
     ///
     /// Returns a handle that will remove the region on drop.
@@ -1354,6 +1363,40 @@ mod tests {
         t.task.unmap_region(device, true).await;
         assert!(t.task.regions[t.task.region_index(ram)].is_active);
         assert!(dma.take_events().is_empty());
+    }
+
+    /// The removal of a region uses the partition, but nobody waits for it.
+    #[async_test]
+    async fn flush_waits_for_dropped_regions(spawn: impl Spawn) {
+        let mapping_manager = DmaTestTask::new(&spawn).task.inner.mapping_manager.clone();
+        let regions = super::RegionManager::new(&spawn, mapping_manager.clone(), None);
+        let backend = Arc::new(RecordingPartition::default());
+        let partition: Arc<dyn PartitionMemoryMap> = backend.clone();
+        let options = PartitionMapperOptions {
+            pin_mappings: false,
+            supports_device_memory: true,
+        };
+        let mapper = mapping_manager.new_mapper(true).await.unwrap();
+        let mapper = PartitionMapper::new(&partition, mapper, 0, options);
+        regions.client().add_partition(mapper).await.unwrap();
+        let range = MemoryRange::new(0x1000..0x2000);
+        let region = regions
+            .client()
+            .new_region("device".into(), range, 0, MappingType::Device)
+            .await
+            .unwrap();
+        let params = MapParams {
+            writable: true,
+            executable: false,
+            prefetch: false,
+        };
+        region.map(params).await.unwrap();
+        backend.events.lock().clear();
+
+        drop(region);
+        assert!(backend.events.lock().is_empty());
+        regions.client().flush().await;
+        assert_eq!(*backend.events.lock(), [PartitionEvent::Unmap(range)]);
     }
 
     #[async_test]

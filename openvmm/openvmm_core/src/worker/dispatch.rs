@@ -429,7 +429,7 @@ impl Worker for VmWorker {
     }
 
     fn run(self, worker_rpc: mesh::Receiver<WorkerRpc<Self::State>>) -> anyhow::Result<()> {
-        let result = DefaultPool::run_with(async |driver| {
+        let (result, memory) = DefaultPool::run_with(async |driver| {
             let driver = driver;
             LOADED_VM.store(&self.vm);
             self.vm
@@ -437,6 +437,12 @@ impl Worker for VmWorker {
                 .await
         });
         self.device_thread.join().unwrap();
+        // The end of the worker tells the controller that a new VM can use this process.
+        // On Windows, this fails if the old partition still exists. Release the memory only
+        // afterwards. Otherwise, the memory manager would remove all of it from the partition.
+        if let Some(memory) = memory {
+            block_on(memory.finish_partition_use());
+        }
         result
     }
 }
@@ -3916,13 +3922,16 @@ impl LoadedVm {
     }
 
     /// Runs until the worker must stop. Returns an error if the VM is unusable.
+    ///
+    /// Also returns the memory of the VM, unless another worker continues the VM. It must
+    /// exist until the partition is gone.
     async fn run(
         mut self,
         driver: &impl Spawn,
         mut migration: Migration,
         mut rpc_recv: mesh::Receiver<VmRpc>,
         mut worker_rpc: mesh::Receiver<WorkerRpc<RestartState>>,
-    ) -> anyhow::Result<()> {
+    ) -> (anyhow::Result<()>, Option<GuestMemoryManager>) {
         enum Event {
             WorkerRpc(Result<WorkerRpc<RestartState>, mesh::RecvError>),
             VmRpc(Result<VmRpc, mesh::RecvError>),
@@ -4053,7 +4062,7 @@ impl LoadedVm {
                                     .serialize(rpc_recv, shared_memory, saved_state)
                                     .await));
 
-                                return Ok(());
+                                return (Ok(()), None);
                             }
                             Err(err) => {
                                 if stopped {
@@ -4546,7 +4555,7 @@ impl LoadedVm {
         if let Some(vmbus) = self.inner.vmbus_server {
             vmbus.remove().await.shutdown().await;
         }
-        result
+        (result, Some(self.inner.memory_manager))
     }
 
     async fn teardown_chipset_devices(&mut self) {
