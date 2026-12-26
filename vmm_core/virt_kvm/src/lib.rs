@@ -258,6 +258,16 @@ impl KvmPartitionInner {
         self.vps.get(vp_index.index() as usize)
     }
 
+    #[cfg(guest_arch = "x86_64")]
+    fn prevent_vp_entry(&self) {
+        // A stop needs less than 1 ms. If the kernel itself waits for guest memory, only
+        // the end of this wait helps, which the caller causes afterwards.
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+        if !self.kvm.prevent_entry(TIMEOUT) {
+            tracing::warn!("a virtual processor does not leave the kernel");
+        }
+    }
+
     fn evaluate_vp(&self, vp_index: VpIndex) {
         let Some(vp) = self.vp(vp_index) else { return };
         vp.set_eval(true, Ordering::Relaxed);

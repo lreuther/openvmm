@@ -668,6 +668,11 @@ impl virt::Partition for WhpPartition {
         &self.inner.caps
     }
 
+    fn supports_missing_pages(&self) -> bool {
+        // The resolver decides about the wait, and VTL2 does not use it.
+        self.inner.fault_resolver.is_some() && self.inner.vtl2_emulation.is_none()
+    }
+
     fn request_yield(&self, vp_index: VpIndex) {
         if self
             .inner

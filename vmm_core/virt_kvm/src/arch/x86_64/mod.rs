@@ -830,6 +830,15 @@ impl Partition for KvmPartition {
             self.inner.evaluate_vp(vp_index);
         }
     }
+
+    fn supports_missing_pages(&self) -> bool {
+        // The memory of an isolated VM is not accessible for this process.
+        self.inner.snp_config.is_none()
+    }
+
+    fn prevent_vp_entry(&self) {
+        self.inner.prevent_vp_entry();
+    }
 }
 
 impl virt::X86Partition for KvmPartition {
@@ -1620,7 +1629,7 @@ impl<'p> Processor for KvmProcessor<'p> {
 
     async fn run_vp(
         &mut self,
-        stop: StopVp<'_>,
+        mut stop: StopVp<'_>,
         dev: &impl CpuIo,
     ) -> Result<Infallible, VpHaltReason> {
         // The VP state may have changed while the VP was stopped (e.g., by a
@@ -1640,6 +1649,10 @@ impl<'p> Processor for KvmProcessor<'p> {
         loop {
             self.inner.needs_yield.maybe_yield().await;
             stop.check()?;
+            if self.partition.kvm.is_entry_prevented() {
+                // Only a stop can follow. The state of the VP does not matter any more.
+                stop.until_stop(std::future::pending::<()>()).await?;
+            }
 
             if self.partition.hv1_enabled {
                 // Deliver pending synic messages now, while KVM is not
@@ -1717,6 +1730,9 @@ impl<'p> Processor for KvmProcessor<'p> {
                 match exit {
                     kvm::Exit::Interrupted => {
                         tracing::trace!("interrupted");
+                        if self.partition.kvm.is_entry_prevented() {
+                            break;
+                        }
                         pending_exit = false;
                     }
                     kvm::Exit::InterruptWindow => {

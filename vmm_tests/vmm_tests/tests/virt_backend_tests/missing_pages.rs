@@ -1,0 +1,464 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Tests that VPs wait for memory whose content arrives while they run.
+//!
+//! Each VP accesses missing pages in another way, and a thread of this process
+//! accesses pages between them, as a device does. None of them must ever see the
+//! content that the pages had before.
+
+use super::dirty_tracking::MIB;
+use super::dirty_tracking::PAGE;
+use super::dirty_tracking::VpThread;
+use super::dirty_tracking::long_mode;
+use super::dirty_tracking::while_running;
+use super::fixture::Fixture;
+use super::native::backend_test;
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
+use guestmem::GuestMemory;
+use guestmem::page_bitmap::Block;
+use guestmem::page_bitmap::PageBitmap;
+use hvdef::Vtl;
+use membacking::FaultHandling;
+use membacking::GuestMemoryBuilder;
+use membacking::GuestMemoryManager;
+use membacking::MissingPages;
+use membacking::RamBackingRequest;
+use memory_range::MemoryRange;
+use pal_async::DefaultDriver;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+use virt::Hv1;
+use virt::Hypervisor;
+use virt::Partition;
+use virt::PartitionMemoryMapper;
+use virt::VpIndex;
+use virt::x86::vp::Registers;
+use vm_topology::memory::MemoryLayout;
+use x86defs::LargePde;
+use x86defs::Pte;
+
+const RAM: u64 = 64 * MIB;
+
+/// Everything below this address is present.
+const PAGE_TABLES: u64 = PAGE;
+const CODE: u64 = 0x10000;
+const LISTS: u64 = 0x20000;
+const RESULTS: u64 = 0x40000;
+const STACK: u64 = 0x60000;
+/// The upper levels of a second page table. They are missing.
+const MISSING_TABLES: u64 = 2 * MIB;
+/// The second page table maps the same memory again at this address.
+const ALIAS: u64 = 1 << 39;
+/// The pages that a VP accesses. They are in different windows, and between pages
+/// that are present.
+const PAGES_PER_VP: u64 = 100;
+const STRIDE: u64 = 9;
+
+const OLD: u64 = 0x1111;
+const NEW: u64 = 0x2222;
+/// The offsets in each page of a number, a counter, and a function that returns.
+const COUNTER: u64 = 8;
+const FUNCTION: u64 = 16;
+const RET: u8 = 0xc3;
+
+/// How long a wait can take that must end.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Copies the number in each page of the list at RSI to the results at RBX.
+const READ: &[u8] = &[
+    0x48, 0xad, // next: lodsq
+    0x48, 0x85, 0xc0, // test rax, rax
+    0x74, 0x0c, // jz end
+    0x48, 0x8b, 0x08, // mov rcx, [rax]
+    0x48, 0x89, 0x0b, // mov [rbx], rcx
+    0x48, 0x83, 0xc3, 0x08, // add rbx, 8
+    0xeb, 0xed, // jmp next
+    0xeb, 0xfe, // end: jmp end
+];
+
+/// Increments the counter in each page of the list, and then the one at RBX.
+const WRITE: &[u8] = &[
+    0x48, 0xad, // next: lodsq
+    0x48, 0x85, 0xc0, // test rax, rax
+    0x74, 0x09, // jz end
+    0xf0, 0xff, 0x40, 0x08, // lock inc dword ptr [rax + 8]
+    0xf0, 0xff, 0x03, // lock inc dword ptr [rbx]
+    0xeb, 0xf0, // jmp next
+    0xeb, 0xfe, // end: jmp end
+];
+
+/// Calls the function in each page of the list, and increments the counter at RBX.
+const FETCH: &[u8] = &[
+    0x48, 0xad, // next: lodsq
+    0x48, 0x85, 0xc0, // test rax, rax
+    0x74, 0x0b, // jz end
+    0x48, 0x8d, 0x50, 0x10, // lea rdx, [rax + 16]
+    0xff, 0xd2, // call rdx
+    0xf0, 0xff, 0x03, // lock inc dword ptr [rbx]
+    0xeb, 0xee, // jmp next
+    0xeb, 0xfe, // end: jmp end
+];
+
+/// What each VP does. The last one uses the second page table.
+const PROGRAMS: [&[u8]; 4] = [READ, WRITE, FETCH, READ];
+const VPS: u64 = PROGRAMS.len() as u64;
+/// The thread of this process, in the numbers of the accessors after the VPs.
+///
+/// On WHP, a VP exits at its first access to each page. So only this thread notices if
+/// a missing page is open.
+const DEVICE: u64 = VPS;
+const ACCESSORS: u64 = VPS + 1;
+
+/// The number of a missing page.
+fn page(accessor: u64, index: u64) -> u64 {
+    let first = 4 * MIB / PAGE;
+    first + (index * ACCESSORS + accessor) * STRIDE
+}
+
+fn results(vp: u64) -> u64 {
+    RESULTS + vp * 2 * PAGE
+}
+
+struct TestVm {
+    memory: GuestMemory,
+    missing: MissingPages,
+    requests: Mutex<mesh::Receiver<MemoryRange>>,
+    vps: Vec<VpThread>,
+    /// See [`Partition::prevent_vp_entry`].
+    prevent_entry: Box<dyn Fn()>,
+    _manager: GuestMemoryManager,
+}
+
+/// This never skips a test. Without the permission, nobody would notice that the most
+/// important part is not tested.
+fn fault_handling() -> anyhow::Result<FaultHandling> {
+    cfg_select! {
+        windows => Ok(FaultHandling::new()),
+        _ => {
+            let device = userfaultfd::Device::open()
+                .context("the tests need access to /dev/userfaultfd, see the Guide")?;
+            Ok(device.create()?.into())
+        }
+    }
+}
+
+/// Writes what is present, and the old content of the missing pages.
+fn prepare(memory: &GuestMemory) -> anyhow::Result<Vec<Registers>> {
+    let table = |gpa| {
+        let entry = Pte::new().with_present(true).with_read_write(true);
+        entry.with_address(gpa)
+    };
+    let directory = PAGE_TABLES + PAGE;
+    memory.write_plain(PAGE_TABLES, &table(directory))?;
+    memory.write_plain(PAGE_TABLES + 8, &table(MISSING_TABLES))?;
+    memory.write_plain(directory, &table(directory + PAGE))?;
+    write_large_pages(memory, directory + PAGE)?;
+    for page in 4 * MIB / PAGE..RAM / PAGE {
+        memory.write_plain(page * PAGE, &OLD)?;
+    }
+    let registers = (0..VPS).map(|vp| {
+        let code = CODE + vp * PAGE;
+        memory.write_at(code, PROGRAMS[vp as usize])?;
+        let list = LISTS + vp * PAGE;
+        let alias = if vp == 3 { ALIAS } else { 0 };
+        for index in 0..PAGES_PER_VP {
+            let address = alias + page(vp, index) * PAGE;
+            memory.write_plain(list + index * 8, &address)?;
+        }
+        Ok(Registers {
+            rip: code,
+            rsi: list,
+            rbx: results(vp),
+            rsp: STACK + (vp + 1) * PAGE,
+            ..long_mode(PAGE_TABLES)
+        })
+    });
+    registers.collect()
+}
+
+/// Fills a page directory that maps the first 1 GiB.
+fn write_large_pages(memory: &GuestMemory, directory: u64) -> anyhow::Result<()> {
+    for index in 0..512 {
+        let page = LargePde::new().with_present(true).with_read_write(true);
+        let page = page.with_large_page(true).with_large_page_base(index);
+        memory.write_plain(directory + index * 8, &page)?;
+    }
+    Ok(())
+}
+
+fn missing_pages() -> impl Iterator<Item = u64> {
+    let tables = [0, 1].map(|index| MISSING_TABLES / PAGE + index);
+    let pages = (0..ACCESSORS)
+        .flat_map(|accessor| (0..PAGES_PER_VP).map(move |index| page(accessor, index)));
+    tables.into_iter().chain(pages)
+}
+
+/// Returns the content of a missing page.
+fn new_content(page: u64) -> anyhow::Result<Vec<u8>> {
+    let content = GuestMemory::allocate(PAGE as usize);
+    if page == MISSING_TABLES / PAGE {
+        let entry = Pte::new().with_present(true).with_read_write(true);
+        content.write_plain(0, &entry.with_address(MISSING_TABLES + PAGE))?;
+    } else if page == MISSING_TABLES / PAGE + 1 {
+        write_large_pages(&content, 0)?;
+    } else {
+        content.write_plain(0, &NEW)?;
+        content.write_plain(FUNCTION, &RET)?;
+    }
+    let mut data = vec![0; PAGE as usize];
+    content.read_at(0, &mut data)?;
+    Ok(data)
+}
+
+impl TestVm {
+    async fn new<H: Hypervisor>(
+        driver: DefaultDriver,
+        hv: &mut H,
+        large_pages: bool,
+    ) -> anyhow::Result<Self>
+    where
+        H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
+    {
+        let layout = MemoryLayout::new(RAM, &[], &[], &[], None)?;
+        let ram = vec![MemoryRange::new(0..RAM)];
+        let backing = RamBackingRequest::new(ram.clone()).transparent_hugepages(large_pages);
+        let mut manager = GuestMemoryBuilder::new()
+            .supports_memory_fault_resolution(true)
+            .add_backing(backing)
+            .build(RAM)
+            .await?;
+        let memory = manager.client().guest_memory().await?;
+        let resolver = Some(manager.memory_fault_resolver());
+        let fixture =
+            Fixture::with_memory(driver, VPS as u32, layout, memory.clone(), resolver).await?;
+        let (partition, binders) = fixture.build_with_vps(hv, false)?;
+        let partition = Arc::new(partition);
+        manager
+            .attach_partition(
+                Vtl::Vtl0,
+                &partition.memory_mapper(Vtl::Vtl0),
+                None,
+                partition.host_access(),
+                partition.supports_device_memory(),
+            )
+            .await?;
+        anyhow::ensure!(partition.supports_missing_pages());
+        // A migration also closes the memory of a complete VM.
+        let (missing, requests) = manager.close_ram(ram, fault_handling()?).await?;
+        let registers = prepare(missing.install_view())?;
+        let mut bitmap = PageBitmap::default();
+        missing_pages().for_each(|page| bitmap.insert(page as usize..page as usize + 1));
+        missing.set_missing(Block::containing(0), &bitmap)?;
+        missing.activate()?;
+        let vps = binders.into_iter().zip(registers).zip(0..);
+        let vps = vps.map(|((binder, registers), index)| {
+            VpThread::new(partition.clone(), VpIndex::new(index), binder, registers)
+        });
+        Ok(Self {
+            memory,
+            missing,
+            requests: Mutex::new(requests),
+            vps: vps.collect(),
+            prevent_entry: Box::new({
+                let partition = partition.clone();
+                move || partition.prevent_vp_entry()
+            }),
+            _manager: manager,
+        })
+    }
+
+    /// Returns the next page that somebody waits for.
+    fn request(&self) -> anyhow::Result<MemoryRange> {
+        let start = Instant::now();
+        loop {
+            if let Ok(range) = self.requests.lock().try_recv() {
+                return Ok(range);
+            }
+            anyhow::ensure!(start.elapsed() < TIMEOUT, "nobody waits for a page");
+            std::thread::yield_now();
+        }
+    }
+
+    fn install(&self, range: MemoryRange) -> anyhow::Result<()> {
+        let content = new_content(range.start() / PAGE)?;
+        let installed = self.missing.install(range, &content)?;
+        anyhow::ensure!(installed.installed == 1, "{range}: {installed:?}");
+        Ok(())
+    }
+
+    /// Installs each page only when somebody waits for it. Each access to a missing
+    /// page must therefore cause a request.
+    fn install_requested(&self, count: usize) -> anyhow::Result<()> {
+        for _ in 0..count {
+            self.install(self.request()?)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` while a thread reads its missing pages. Each one is in a window that
+    /// the VPs use, too.
+    fn with_device(&self, f: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let memory = &self.memory;
+        std::thread::scope(|scope| {
+            let device = scope.spawn(move || {
+                for index in 0..PAGES_PER_VP {
+                    let number = memory.read_plain::<u64>(page(DEVICE, index) * PAGE)?;
+                    anyhow::ensure!(number == NEW, "the device saw the content {number:#x}");
+                }
+                Ok(())
+            });
+            let result = f();
+            // Otherwise, a failure could leave the thread waiting forever.
+            if result.is_err() {
+                self.missing.give_up(&self.prevent_entry)?;
+            }
+            device.join().unwrap().and(result)
+        })
+    }
+
+    /// Waits until the VPs have accessed all pages, and checks what they saw.
+    fn check_results(&self) -> anyhow::Result<()> {
+        let start = Instant::now();
+        let counter = |gpa| self.memory.read_plain::<u32>(gpa);
+        let numbers = |vp| {
+            let results = (0..PAGES_PER_VP).map(|index| results(vp) + index * 8);
+            let numbers = results.map(|gpa| self.memory.read_plain::<u64>(gpa));
+            numbers.collect::<Result<Vec<_>, _>>()
+        };
+        loop {
+            let numbers = [numbers(0)?, numbers(3)?].concat();
+            if let Some(number) = numbers.iter().find(|&&number| ![0, NEW].contains(&number)) {
+                anyhow::bail!("a VP saw the old content {number:#x}");
+            }
+            let counts = [counter(results(1))?, counter(results(2))?];
+            if numbers.iter().all(|&number| number == NEW)
+                && counts == [PAGES_PER_VP as u32; 2]
+            {
+                break;
+            }
+            anyhow::ensure!(start.elapsed() < TIMEOUT, "{counts:?} {numbers:x?}");
+            std::thread::yield_now();
+        }
+        for index in 0..PAGES_PER_VP {
+            let count = counter(page(1, index) * PAGE + COUNTER)?;
+            anyhow::ensure!(count == 1, "page {index} was written {count} times");
+        }
+        Ok(())
+    }
+}
+
+backend_test!(vps_wait_for_missing_pages, creates_partition, hv1: false, requires: [missing_pages]);
+async fn vps_wait_for_missing_pages<H: Hypervisor>(
+    driver: DefaultDriver,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
+{
+    for large_pages in [false, true] {
+        let vm = TestVm::new(driver.clone(), hv, large_pages).await?;
+        while_running(&vm.vps, || {
+            vm.with_device(|| {
+                vm.install_requested(missing_pages().count())?;
+                anyhow::ensure!(vm.missing.missing() == 0);
+                vm.check_results()
+            })
+        })??;
+        let start = Instant::now();
+        while !vm.missing.is_open() {
+            anyhow::ensure!(start.elapsed() < TIMEOUT, "a part of the memory is closed");
+            std::thread::yield_now();
+        }
+    }
+    Ok(())
+}
+
+backend_test!(vps_stop_while_they_wait, creates_partition, hv1: false, requires: [missing_pages]);
+async fn vps_stop_while_they_wait<H: Hypervisor>(
+    driver: DefaultDriver,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
+{
+    let vm = TestVm::new(driver, hv, true).await?;
+    let mut waiting = Vec::new();
+    let mut longest = Duration::ZERO;
+    for round in 0..20 {
+        let stop = while_running(&vm.vps, || {
+            if round == 0 {
+                // Each VP waits for its first page.
+                for _ in 0..VPS {
+                    waiting.push(vm.request()?);
+                }
+            } else {
+                // The guest repeats its accesses.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            anyhow::Ok(Instant::now())
+        })??;
+        longest = longest.max(stop.elapsed());
+    }
+    tracing::info!(?longest, "stops of waiting VPs");
+    anyhow::ensure!(longest < Duration::from_secs(1), "a stop took {longest:?}");
+    // The stops cause no other requests.
+    anyhow::ensure!(vm.requests.lock().try_recv().is_err());
+    while_running(&vm.vps, || {
+        for &range in &waiting {
+            vm.install(range)?;
+        }
+        vm.with_device(|| {
+            vm.install_requested(missing_pages().count() - waiting.len())?;
+            vm.check_results()
+        })
+    })??;
+    Ok(())
+}
+
+backend_test!(lost_pages_end_all_waits, creates_partition, hv1: false, requires: [missing_pages]);
+async fn lost_pages_end_all_waits<H: Hypervisor>(
+    driver: DefaultDriver,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
+{
+    let vm = &TestVm::new(driver, hv, true).await?;
+    let result = while_running(&vm.vps, || {
+        let waiting = (0..VPS).map(|_| vm.request()).collect::<anyhow::Result<Vec<_>>>()?;
+        // A thread of this process waits, too, as a device can.
+        std::thread::scope(|scope| {
+            let gpa = page(DEVICE, 50) * PAGE;
+            let memory = &vm.memory;
+            let device = scope.spawn(move || memory.read_plain::<u64>(gpa));
+            let requested = vm.request()?;
+            anyhow::ensure!(requested.start() == gpa, "{requested}");
+            let start = Instant::now();
+            // This must not need the thread of the device.
+            vm.missing.give_up(&vm.prevent_entry)?;
+            let result = device.join().unwrap();
+            tracing::info!(duration = ?start.elapsed(), ?waiting, "the pages are lost");
+            anyhow::ensure!(result.is_err(), "the device saw {result:x?}");
+            anyhow::ensure!(start.elapsed() < Duration::from_secs(2));
+            anyhow::Ok(())
+        })
+    });
+    match result {
+        // The VPs only waited for the stop.
+        Ok(result) => result?,
+        // A VP that waits in user mode learns that its page is lost.
+        Err(error) if cfg!(windows) => {
+            anyhow::ensure!(error.to_string().contains("unexpected exit"), "{error}");
+        }
+        Err(error) => return Err(error),
+    }
+    for vp in [0, 3] {
+        let number = vm.memory.read_plain::<u64>(results(vp))?;
+        anyhow::ensure!(number == 0, "VP {vp} saw {number:#x}");
+    }
+    Ok(())
+}

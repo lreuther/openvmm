@@ -61,9 +61,9 @@ use x86defs::Efer;
 use x86defs::LargePde;
 use x86defs::Pte;
 
-const MIB: u64 = 1 << 20;
+pub(super) const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-const PAGE: u64 = 4096;
+pub(super) const PAGE: u64 = 4096;
 
 const VPS: u32 = 4;
 /// The VP that only writes the first pages, and their number.
@@ -143,7 +143,7 @@ enum Program {
 }
 
 /// The thread of a VP. This ends when `run` is dropped.
-struct VpThread {
+pub(super) struct VpThread {
     /// Lets the VP run until the sender of the channel is dropped.
     run: mpsc::Sender<mesh::OneshotReceiver<()>>,
     /// The result after the VP has stopped.
@@ -223,29 +223,7 @@ fn prepare_vps(
         memory.write_plain(PAGE_LIST + index as u64 * 8, &entry)?;
     }
 
-    let code = x86defs::SegmentRegister {
-        base: 0,
-        limit: !0,
-        selector: 8,
-        attributes: x86defs::X64_DEFAULT_CODE_SEGMENT_ATTRIBUTES,
-    };
-    let data = x86defs::SegmentRegister {
-        selector: 16,
-        attributes: x86defs::X64_DEFAULT_DATA_SEGMENT_ATTRIBUTES,
-        ..code
-    };
-    let common = Registers {
-        rflags: 2,
-        cs: code.into(),
-        ds: data.into(),
-        es: data.into(),
-        ss: data.into(),
-        cr0: Cr0::new().with_pe(true).with_et(true).with_pg(true).into(),
-        cr3: PAGE_TABLE,
-        cr4: Cr4::new().with_pae(true).into(),
-        efer: Efer::new().with_lme(true).with_lma(true).into(),
-        ..Default::default()
-    };
+    let common = long_mode(PAGE_TABLE);
     let registers = (0..VPS).map(|vp| {
         let vp = u64::from(vp);
         let writes_clock = !hypervisor_pages.is_empty() && vp == 0;
@@ -281,6 +259,33 @@ fn prepare_vps(
         }
     });
     Ok(registers.collect())
+}
+
+/// Returns the registers of a VP in 64-bit mode.
+pub(super) fn long_mode(page_table: u64) -> Registers {
+    let code = x86defs::SegmentRegister {
+        base: 0,
+        limit: !0,
+        selector: 8,
+        attributes: x86defs::X64_DEFAULT_CODE_SEGMENT_ATTRIBUTES,
+    };
+    let data = x86defs::SegmentRegister {
+        selector: 16,
+        attributes: x86defs::X64_DEFAULT_DATA_SEGMENT_ATTRIBUTES,
+        ..code
+    };
+    Registers {
+        rflags: 2,
+        cs: code.into(),
+        ds: data.into(),
+        es: data.into(),
+        ss: data.into(),
+        cr0: Cr0::new().with_pe(true).with_et(true).with_pg(true).into(),
+        cr3: page_table,
+        cr4: Cr4::new().with_pae(true).into(),
+        efer: Efer::new().with_lme(true).with_lma(true).into(),
+        ..Default::default()
+    }
 }
 
 /// Whether the hypervisor writes guest memory itself in this test.
@@ -344,24 +349,8 @@ impl TestVm {
         };
         let registers = prepare_vps(&memory, &ram, hypervisor_pages, program)?;
         let vps = binders.into_iter().zip(registers).zip(0..);
-        let vps = vps.map(|((mut binder, registers), index)| {
-            let partition = partition.clone();
-            let vp_index = VpIndex::new(index);
-            let (run, requests) = mpsc::channel();
-            let (stopped_send, stopped) = mpsc::channel();
-            std::thread::spawn(move || {
-                // Only a new VP can be bound, so this happens once.
-                let result = binder.bind().map_err(Into::into).and_then(|mut vp| {
-                    set_registers(&mut vp, &registers)?;
-                    for stop in requests {
-                        run_vp(&partition, vp_index, &mut vp, stop)?;
-                        stopped_send.send(Ok(())).ok();
-                    }
-                    anyhow::Ok(())
-                });
-                stopped_send.send(result).ok();
-            });
-            VpThread { run, stopped }
+        let vps = vps.map(|((binder, registers), index)| {
+            VpThread::new(partition.clone(), VpIndex::new(index), binder, registers)
         });
         test(&Self {
             tracking: partition
@@ -374,6 +363,31 @@ impl TestVm {
             hypervisor_pages,
             _manager: manager,
         })
+    }
+}
+
+impl VpThread {
+    pub fn new<P: 'static + Partition>(
+        partition: Arc<P>,
+        vp_index: VpIndex,
+        mut binder: impl 'static + BindProcessor + Send,
+        registers: Registers,
+    ) -> Self {
+        let (run, requests) = mpsc::channel();
+        let (stopped_send, stopped) = mpsc::channel();
+        std::thread::spawn(move || {
+            // Only a new VP can be bound, so this happens once.
+            let result = binder.bind().map_err(Into::into).and_then(|mut vp| {
+                set_registers(&mut vp, &registers)?;
+                for stop in requests {
+                    run_vp(&partition, vp_index, &mut vp, stop)?;
+                    stopped_send.send(Ok(())).ok();
+                }
+                anyhow::Ok(())
+            });
+            stopped_send.send(result).ok();
+        });
+        Self { run, stopped }
     }
 }
 
@@ -460,13 +474,15 @@ impl CpuIo for NoDevices {
 
     async fn write_io(&self, _vp: VpIndex, _port: u16, _data: &[u8]) {}
 
+    /// The VP ends with an unexpected exit.
     fn fatal_error(&self, error: Box<dyn std::error::Error + Send + Sync>) -> VpHaltReason {
-        panic!("fatal error: {error}");
+        tracing::error!(error = &*error as &dyn std::error::Error, "fatal error");
+        VpHaltReason::TripleFault { vtl: Vtl::Vtl0 }
     }
 }
 
 /// Calls `f` while all VPs run. They have stopped when this returns.
-fn while_running<R>(vps: &[VpThread], f: impl FnOnce() -> R) -> anyhow::Result<R> {
+pub(super) fn while_running<R>(vps: &[VpThread], f: impl FnOnce() -> R) -> anyhow::Result<R> {
     let stops = vps.iter().map(|vp| {
         let (stop, stopped) = mesh::oneshot();
         vp.run.send(stopped).context("a VP thread has ended")?;
