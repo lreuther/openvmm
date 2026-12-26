@@ -50,6 +50,8 @@ pub struct MissingList {
     next: AtomicUsize,
     /// The pages that the destination has requested.
     requested: AtomicU64,
+    /// The walkers send each page twice, for tests.
+    pub repeats: bool,
 }
 
 struct MissingBlock {
@@ -94,6 +96,7 @@ impl MissingList {
             preferred: AtomicU64::new(NO_POSITION),
             next: AtomicUsize::new(0),
             requested: AtomicU64::new(0),
+            repeats: false,
         }
     }
 
@@ -112,6 +115,7 @@ impl MissingList {
         MissingPages {
             pages: self.unsent(),
             requested: self.requested(),
+            requested_in_blackout: 0,
         }
     }
 

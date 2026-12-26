@@ -88,13 +88,16 @@ pub enum PassKind {
 pub struct RestorePages {
     /// The memory that the restore of the VM accesses, in ascending order.
     ranges: Vec<MemoryRange>,
+    /// The memory that is missing although it has not changed, for tests.
+    unchanged: Vec<MemoryRange>,
     missing: Mutex<Vec<(Block, PageBitmap)>>,
 }
 
 impl RestorePages {
-    pub fn new(ranges: Vec<MemoryRange>) -> Self {
+    pub fn new(ranges: Vec<MemoryRange>, unchanged: Vec<MemoryRange>) -> Self {
         Self {
             ranges,
+            unchanged,
             missing: Default::default(),
         }
     }
@@ -366,6 +369,10 @@ impl Pass {
             // Somebody sends the others, too. Otherwise, they would count as changed.
             collected.accepted(&group);
         }
+        let unchanged = overlapping_ranges(restore.unchanged.iter().copied(), [block.range()]);
+        for range in subtract_ranges(unchanged, needed.iter().copied()) {
+            missing.insert(block.pages(range));
+        }
         if !missing.is_empty() {
             let message = encode_map_block(block, &missing);
             let options = SendOptions::default();
@@ -434,10 +441,13 @@ fn walk_missing_pages(
     while !stopped.load(Ordering::Relaxed)
         && let Some(group) = list.next_group(&mut position, MISSING_PAGES_GROUP)
     {
-        if sent.len() == MISSING_PAGES_MESSAGES {
+        while sent.len() >= MISSING_PAGES_MESSAGES {
             let first = sent.pop_front().map(SendTicket::completed);
             let first = first.expect("the queue is not empty");
             block_on(first).map_err(PassError::Transport)?;
+        }
+        if list.repeats {
+            sent.push_back(block_on(send_pages(sender, &group))?);
         }
         sent.push_back(block_on(send_pages(sender, &group))?);
         reporter.progress();

@@ -564,6 +564,13 @@ async fn missing_pages_arrive_on_request() {
     destination.receive(MessageType::ALL_PAGES_PRESENT).await;
     let events = destination.node.events().await;
     assert_eq!(events.last(), Some(&AttemptEnded));
+    // Only the first request extended the blackout.
+    let last = openvmm_defs::migration::MissingPages {
+        pages: 0,
+        requested: 2,
+        requested_in_blackout: 1,
+    };
+    assert!(events.contains(&MissingPages(last)), "{events:?}");
     assert_eq!(destination.node.returned().await, Some(true));
     assert_eq!(memory.read_plain::<u64>(5 * 4096).unwrap(), 7);
     for page in [4, 6, 700, 799, 4000] {

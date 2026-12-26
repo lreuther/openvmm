@@ -10,6 +10,7 @@ mod checksums;
 pub mod memory;
 pub mod page_receiver;
 mod page_service;
+mod page_waits;
 pub mod passes;
 mod received_pages;
 pub mod units;

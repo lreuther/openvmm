@@ -14,6 +14,9 @@
 
 use super::memory::STEP;
 use super::memory::memory_error;
+use super::page_waits::EarlyRequests;
+use super::page_waits::LongestWait;
+use super::page_waits::PageWaits;
 use super::received_pages::ReceivedPages;
 use crate::gate::Gate;
 use crate::protocol::InvalidContent;
@@ -37,6 +40,7 @@ use futures::executor::block_on;
 use guestmem::GuestMemoryError;
 use inspect::Inspect;
 use memory_range::MemoryRange;
+use mesh::CancelContext;
 use migration_transport::Channel;
 use migration_transport::Message;
 use migration_transport::ReceivedMessage;
@@ -49,14 +53,19 @@ use parking_lot::Mutex;
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 
 /// The threads that write the memory.
 const WRITERS: usize = 4;
+/// After this time, the log contains who waits.
+const LONG_WAIT: Duration = Duration::from_secs(1);
 
 /// What happened to the memory. The events arrive in their order.
 #[derive(Debug)]
@@ -134,6 +143,12 @@ struct Shared {
     installed: AtomicU64,
     /// The pages that somebody waited for.
     requested: AtomicU64,
+    waits: PageWaits,
+    /// When the memory could be used.
+    start: OnceLock<Instant>,
+    /// What arrived on each channel since then, also if it was present already.
+    background: AtomicU64,
+    urgent: AtomicU64,
 }
 
 /// What has arrived before the memory is in use. The messages arrive in any order.
@@ -188,6 +203,10 @@ impl PageReceiver {
             missing_at_start: AtomicU64::new(0),
             installed: AtomicU64::new(0),
             requested: AtomicU64::new(0),
+            waits: PageWaits::default(),
+            start: OnceLock::new(),
+            background: AtomicU64::new(0),
+            urgent: AtomicU64::new(0),
         });
         let mut receiver = Self {
             shared: shared.clone(),
@@ -250,6 +269,19 @@ impl PageReceiver {
         self.shared.missing_at_start.load(Ordering::Relaxed)
     }
 
+    /// The processors are about to run. The waits before this have extended the blackout.
+    pub fn processors_run(&self) {
+        let EarlyRequests { pages, ranges } = self.shared.waits.processors_run();
+        if pages != 0 {
+            let ranges = ranges.iter().map(MemoryRange::to_string);
+            tracing::warn!(
+                pages,
+                ranges = ranges.collect::<Vec<_>>().join(", "),
+                "the restore waited for memory that the source did not send early enough"
+            );
+        }
+    }
+
     /// Returns what is missing now.
     pub fn missing_pages(&self) -> openvmm_defs::migration::MissingPages {
         self.shared.missing_pages()
@@ -275,7 +307,9 @@ impl Inspect for PageReceiver {
                 self.shared.missing_at_start.load(Ordering::Relaxed),
             )
             .field("missing", missing.pages)
-            .field("requested", missing.requested);
+            .field("requested", missing.requested)
+            .field("requested_in_blackout", missing.requested_in_blackout)
+            .field("wait_times", self.shared.waits.times());
     }
 }
 
@@ -286,6 +320,7 @@ impl Shared {
         openvmm_defs::migration::MissingPages {
             pages: count(&self.missing_at_start).saturating_sub(installed),
             requested: count(&self.requested),
+            requested_in_blackout: self.waits.early_pages(),
         }
     }
 
@@ -452,6 +487,7 @@ impl Shared {
         }
         let missing = progress.received.missing_pages;
         self.missing_at_start.store(missing, Ordering::Relaxed);
+        let _ = self.start.set(Instant::now());
         self.pages.activate()?;
         self.active.store(true, Ordering::Release);
         // The lock keeps the order of the events, because it is still held.
@@ -494,13 +530,38 @@ impl Shared {
                 complete,
             } = self.pages.install(range, content)?;
             self.installed.fetch_add(installed, Ordering::Relaxed);
+            let arrived = match channel {
+                URGENT_CHANNEL => &self.urgent,
+                _ => &self.background,
+            };
+            arrived.fetch_add(range.page_count_4k(), Ordering::Relaxed);
+            // Without a request, the lock would only slow down the other threads.
+            if self.requested.load(Ordering::Relaxed) != 0 {
+                self.waits.arrived(&range, Instant::now());
+            }
             if complete {
+                self.log_statistics();
                 // The first event must precede this.
                 let _progress = self.progress.lock();
                 self.events.send(PageEvent::MemoryComplete);
             }
         }
         Ok(())
+    }
+
+    /// All missing pages have arrived.
+    fn log_statistics(&self) {
+        let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        tracing::info!(
+            missing = count(&self.missing_at_start),
+            duration = ?self.start.get().map(Instant::elapsed),
+            background = count(&self.background),
+            urgent = count(&self.urgent),
+            requested = count(&self.requested),
+            requested_in_blackout = self.waits.early_pages(),
+            wait_times = ?self.waits.times(),
+            "all missing pages have arrived"
+        );
     }
 
     /// Installs the pages that somebody waits for.
@@ -531,8 +592,17 @@ impl Shared {
         channel: Channel,
     ) -> Result<(), ReceiveError> {
         let (sender, _receiver) = channel.split();
-        // The end of the channel means that no page is missing, or that they are lost.
-        while let Ok(first) = requests.recv().await {
+        loop {
+            let mut limit = CancelContext::new().with_timeout(LONG_WAIT);
+            let first = match limit.until_cancelled(requests.recv()).await {
+                Ok(Ok(first)) => first,
+                // No page is missing, or they are lost.
+                Ok(Err(_)) => return Ok(()),
+                Err(_) => {
+                    self.check_waits();
+                    continue;
+                }
+            };
             // While the last message was sent, others can have started to wait.
             let mut ranges = vec![first];
             while ranges.len() < MAX_REQUEST_RANGES
@@ -540,6 +610,7 @@ impl Shared {
             {
                 ranges.push(range);
             }
+            self.waits.requested(&ranges, Instant::now());
             let pages = ranges.iter().map(MemoryRange::page_count_4k).sum();
             self.requested.fetch_add(pages, Ordering::Relaxed);
             let data = encode_request(&ranges);
@@ -547,6 +618,20 @@ impl Shared {
             let sent = sender.send(message, &SendOptions::default()).await;
             let _ticket = sent.map_err(ReceiveError::Transport)?;
         }
-        Ok(())
+    }
+
+    /// Explains why the VM does not make progress.
+    fn check_waits(&self) {
+        let longest = self.waits.longest(Instant::now());
+        if let Some(LongestWait { gpa, time, pages }) = longest.filter(|wait| wait.time > LONG_WAIT)
+        {
+            tracelimit::warn_ratelimited!(
+                gpa = format_args!("{gpa:#x}"),
+                ?time,
+                pages,
+                missing = self.missing_pages().pages,
+                "the VM or a device waits for guest memory that has not arrived"
+            );
+        }
     }
 }

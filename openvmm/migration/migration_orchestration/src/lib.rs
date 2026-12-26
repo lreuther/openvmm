@@ -35,6 +35,7 @@ pub mod fuzzing;
 mod gate;
 mod protocol;
 mod session;
+mod test_switches;
 #[cfg(test)]
 mod tests;
 mod timeline;
