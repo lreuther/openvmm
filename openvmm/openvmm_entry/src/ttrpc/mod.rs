@@ -2218,6 +2218,9 @@ impl VmService {
     }
 
     async fn teardown_vm(&mut self) -> anyhow::Result<()> {
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().check_teardown()?;
+        }
         // A FinalizeMigration that stops the VM can be pending. Both calls
         // complete then.
         if !self.begin_stop("TeardownVM") && self.stop_response.is_none() {

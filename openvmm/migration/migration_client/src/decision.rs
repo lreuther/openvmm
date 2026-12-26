@@ -28,6 +28,11 @@ pub enum Outcome {
         /// Why this is unknown.
         error: String,
     },
+    /// The VM ran on the destination, and cannot continue on any node.
+    Lost {
+        /// Why it cannot continue.
+        error: String,
+    },
 }
 
 /// What to do with the VM on the source.
@@ -35,7 +40,7 @@ pub enum Outcome {
 pub enum Decision {
     /// Nothing. The source continues the VM, or lost it.
     Nothing,
-    /// Stop it. It is on the destination.
+    /// Stop it. It is on the destination, or lost.
     Stop,
     /// Run it. It never ran on the destination, and cannot run there any more.
     Resume,
@@ -56,7 +61,7 @@ impl Decision {
             return Self::Nothing;
         }
         match destination {
-            Some(Outcome::Moved) => Self::Stop,
+            Some(Outcome::Moved | Outcome::Lost { .. }) => Self::Stop,
             Some(Outcome::NeverRan { .. }) => Self::Resume,
             Some(Outcome::Unknown { .. }) | None => Self::AskOperator,
         }
@@ -75,10 +80,12 @@ mod tests {
         let moved = Outcome::Moved;
         let never_ran = Outcome::NeverRan { error: error() };
         let unknown = Outcome::Unknown { error: error() };
+        let lost = Outcome::Lost { error: error() };
         for (destination, expected) in [
             (Some(&moved), Decision::Stop),
             (Some(&never_ran), Decision::Resume),
             (Some(&unknown), Decision::AskOperator),
+            (Some(&lost), Decision::Stop),
             (None, Decision::AskOperator),
         ] {
             for result in [MigrationResult::Succeeded, MigrationResult::Failed] {

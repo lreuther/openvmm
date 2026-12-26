@@ -39,6 +39,10 @@ impl hypervisor_resources::HypervisorProbe for KvmProbe {
     fn finds_changed_memory(&self) -> bool {
         virt_kvm::is_dirty_tracking_available()
     }
+
+    fn supports_missing_pages(&self) -> bool {
+        cfg!(guest_arch = "x86_64")
+    }
 }
 
 fn open_kvm() -> std::io::Result<fs_err::File> {
