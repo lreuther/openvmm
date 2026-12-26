@@ -72,6 +72,7 @@
 mod change_tracker;
 mod mapping_manager;
 mod memory_manager;
+mod missing_pages;
 mod partition_mapper;
 mod region_manager;
 
@@ -103,6 +104,7 @@ pub use change_tracker::CollectedPages;
 pub use change_tracker::PassEstimate;
 pub use mapping_manager::FileMappingMode;
 pub use mapping_manager::Mappable;
+pub use memory_manager::CloseRamError;
 pub use memory_manager::DeviceMemoryMapper;
 pub use memory_manager::GuestMemoryBuilder;
 pub use memory_manager::GuestMemoryClient;
@@ -117,6 +119,10 @@ pub use memory_manager::SharedMemoryBacking;
 pub use memory_manager::dynamic_ram::DynamicRamClient;
 pub use memory_manager::dynamic_ram::RamError;
 pub use memory_manager::dynamic_ram::RamRangeState;
+pub use missing_pages::FaultHandling;
+pub use missing_pages::Installed;
+pub use missing_pages::MissingPages;
+pub use missing_pages::MissingPagesError;
 pub use region_manager::DmaMapRequest;
 pub use region_manager::DmaMapperClient;
 pub use region_manager::DmaMapperHandle;

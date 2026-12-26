@@ -242,6 +242,9 @@ struct RunState {
     halted: bool,
     exits: vp::ExitStats,
     vmtime: VmTimeAccess,
+    /// Completes when the content of a page has arrived that the VP needs.
+    #[inspect(with = "Option::is_some")]
+    page_wait: Option<vp::PageWait>,
 }
 
 #[derive(Inspect)]
@@ -344,7 +347,10 @@ impl RunState {
             exits: _,
             vtl2_wakeup_vmtime: _,
             vmtime: _,
+            ref mut page_wait,
         } = self;
+
+        *page_wait = None;
 
         *runnable_vtls = enabled_vtls;
         *active_vtl = runnable_vtls.highest_set().unwrap();
@@ -1120,6 +1126,7 @@ impl ProtoPartition for WhpProtoPartition<'_> {
                             .vmtime
                             .access(format!("vp-{}", vp.index.index())),
                         exits: Default::default(),
+                        page_wait: None,
                     }),
                 }
             })

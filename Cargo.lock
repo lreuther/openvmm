@@ -4817,9 +4817,12 @@ dependencies = [
  "hvdef",
  "inspect",
  "inspect_counters",
+ "libc",
+ "loom",
  "memory_range",
  "mesh",
  "pal_async",
+ "pal_event",
  "parking_lot",
  "range_map_vec",
  "slab",
@@ -4827,7 +4830,9 @@ dependencies = [
  "tempfile",
  "test_with_tracing",
  "thiserror 2.0.16",
+ "tracelimit",
  "tracing",
+ "userfaultfd",
  "virt",
  "virt_support_dirty_tracking",
  "vmcore",
@@ -10316,6 +10321,17 @@ dependencies = [
  "pci_core",
  "tracing",
  "user_driver",
+]
+
+[[package]]
+name = "userfaultfd"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "nix 0.30.1",
+ "sparse_mmap",
+ "test_with_tracing",
+ "thiserror 2.0.16",
 ]
 
 [[package]]

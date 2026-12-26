@@ -312,12 +312,19 @@ impl MappingManagerClient {
         &self,
         process: RemoteProcess,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
+        self.new_uncached_mapper(Some(process)).await
+    }
+
+    async fn new_uncached_mapper(
+        &self,
+        process: Option<RemoteProcess>,
+    ) -> Result<Arc<VaMapper>, VaMapperError> {
         Ok(Arc::new(
             VaMapper::new(
                 self.req_send.clone(),
                 self.fault_send.clone(),
                 self.max_addr,
-                Some(process),
+                process,
                 self.minimum_va_alignment,
                 VaMapperConfig {
                     eager: true, // eager — remote mappers used for partition mappings
@@ -334,6 +341,16 @@ impl MappingManagerClient {
             )
             .await?,
         ))
+    }
+
+    /// Returns a second mapper in the process that owns the primary one, which is
+    /// always accessible. Only for memory whose content arrives while the primary
+    /// mapping is closed. Nobody else may get it, because it shows pages without
+    /// their content.
+    ///
+    /// Fails if a part of the memory is private.
+    pub(crate) async fn new_install_mapper(&self) -> Result<Arc<VaMapper>, VaMapperError> {
+        self.new_uncached_mapper(None).await
     }
 
     /// Adds an active mapping.
