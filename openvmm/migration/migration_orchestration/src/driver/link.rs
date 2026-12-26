@@ -86,13 +86,20 @@ impl Outbox {
     /// Completes when the other node has received all messages up to now. Never
     /// completes if this fails.
     pub fn flushed(&self) -> impl 'static + Send + Future<Output = ()> {
-        let (send, flushed) = mesh::oneshot();
-        self.0.send(Outgoing::Flush(send));
+        let settled = self.settled();
         async {
-            if flushed.await.is_err() {
+            if !settled.await {
                 std::future::pending::<()>().await;
             }
         }
+    }
+
+    /// Completes when the other node has received all messages up to now, or cannot
+    /// receive them any more. Returns whether it has them.
+    pub fn settled(&self) -> impl 'static + Send + Future<Output = bool> {
+        let (send, flushed) = mesh::oneshot();
+        self.0.send(Outgoing::Flush(send));
+        async { flushed.await.is_ok() }
     }
 }
 

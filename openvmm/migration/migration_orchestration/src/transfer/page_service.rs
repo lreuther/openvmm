@@ -26,6 +26,7 @@ use guestmem::page_bitmap::PageBitmap;
 use guestmem::page_bitmap::masks;
 use memory_range::MemoryRange;
 use migration_transport::Channel;
+use openvmm_defs::migration::MissingPages;
 use std::io;
 use std::ops::Range;
 use std::pin::pin;
@@ -104,6 +105,14 @@ impl MissingList {
     /// Returns the number of pages that the destination has requested.
     pub fn requested(&self) -> u64 {
         self.requested.load(Ordering::Relaxed)
+    }
+
+    /// Returns both numbers.
+    pub fn progress(&self) -> MissingPages {
+        MissingPages {
+            pages: self.unsent(),
+            requested: self.requested(),
+        }
     }
 
     /// Returns at most `max` pages that nobody has sent, which the caller has to send.

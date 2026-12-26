@@ -424,10 +424,13 @@ impl<'a> MemorySource<'a> {
     /// Returns what nobody has sent yet, if this blackout has missing pages.
     pub fn missing_pages(&self) -> MissingPages {
         let list = self.missing_list();
-        list.map_or_else(MissingPages::default, |list| MissingPages {
-            pages: list.unsent(),
-            requested: list.requested(),
-        })
+        list.map_or_else(MissingPages::default, MissingList::progress)
+    }
+
+    /// Returns a function for the progress of the missing pages.
+    pub fn missing_pages_query(&self) -> impl 'static + Fn() -> Option<MissingPages> + Send {
+        let list = Arc::downgrade(&self.missing().list);
+        move || Some(list.upgrade()?.progress())
     }
 
     /// See [`Readiness::set_installation_rate`].

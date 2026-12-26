@@ -1130,6 +1130,8 @@ mod view_tests {
             let manager = builder.build(PAGES * PAGE_SIZE).await.unwrap();
             let closable = manager.closable_ram().unwrap();
             let (missing, requests) = closable.close(ram, handling()).await.unwrap();
+            // The next migration of the VM must know who can change its memory.
+            assert_eq!(manager.untracked_access().users(), [""; 0]);
             for page in 0..PAGES - 1 {
                 missing
                     .install_view()

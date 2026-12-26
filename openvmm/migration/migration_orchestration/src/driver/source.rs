@@ -83,6 +83,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         request,
         mut cancel,
         reports,
+        userfaultfd: _,
     } = params;
     let mut policy = request.readiness;
     let post_copy = policy.not_ready_action == NotReadyAction::PostCopy;
@@ -365,9 +366,8 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     Ok(Completed::Transferred)
                 }),
                 SourceAction::ReportPostCopyStarted => {
-                    session.event(MigrationEventKind::PostCopyStarted {
-                        missing_pages: memory.missing_pages().pages,
-                    });
+                    let pages = memory.missing_pages().pages;
+                    session.post_copy_started(pages, memory.missing_pages_query());
                     operations.start(async {
                         memory.send_missing_pages().await?;
                         Ok(Completed::Nothing)
@@ -651,7 +651,7 @@ impl SourceIo {
                     MigrationErrorReason::ConnectionLost | MigrationErrorReason::PeerTimeout
                 );
                 if outcome == Outcome::Lost {
-                    error = pages_lost(error);
+                    error = pages_lost(Role::Source, error);
                 } else if post_copy && unknown {
                     let text = "this node does not know whether the VM ran there";
                     error = error.with(MigrationErrorItem::new("destination", text));
@@ -664,7 +664,6 @@ impl SourceIo {
                 TransferResult::Ended(error)
             }
         };
-        self.session
-            .event(MigrationEventKind::TransferEnded(result));
+        self.session.transfer_ended(result);
     }
 }

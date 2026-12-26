@@ -50,4 +50,8 @@ impl hypervisor_resources::HypervisorProbe for WhpProbe {
     fn finds_changed_memory(&self) -> bool {
         virt_whp::is_dirty_tracking_available()
     }
+
+    fn supports_missing_pages(&self) -> bool {
+        cfg!(guest_arch = "x86_64")
+    }
 }

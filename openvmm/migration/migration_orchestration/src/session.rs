@@ -57,7 +57,9 @@ use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MigrationReport;
+use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::StartMigration;
+use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -119,7 +121,12 @@ pub struct Reporter {
     last_progress: Mutex<Instant>,
     /// When the last content was sent or received.
     last_activity: Mutex<Instant>,
+    /// Set while the destination does not have all memory, although the VM can run there.
+    missing_pages: Mutex<Option<MissingPagesQuery>>,
 }
+
+/// Returns `None` if nobody needs the numbers any more.
+type MissingPagesQuery = Box<dyn Fn() -> Option<MissingPages> + Send>;
 
 impl Reporter {
     fn event(&self, kind: MigrationEventKind) {
@@ -136,7 +143,11 @@ impl Reporter {
         let mut last_progress = self.last_progress.lock();
         if now.duration_since(*last_progress) >= Duration::from_secs(1) {
             *last_progress = now;
-            self.event(MigrationEventKind::Progress);
+            let missing_pages = self.missing_pages.lock().as_ref().and_then(|query| query());
+            self.event(missing_pages.map_or(
+                MigrationEventKind::Progress,
+                MigrationEventKind::MissingPages,
+            ));
         }
     }
 }
@@ -198,6 +209,7 @@ impl Session {
                 reports: Mutex::new(Some(reports)),
                 last_progress: Mutex::new(Instant::now()),
                 last_activity: Mutex::new(Instant::now()),
+                missing_pages: Default::default(),
             }),
             peer_signals: Default::default(),
         }
@@ -205,6 +217,26 @@ impl Session {
 
     pub fn event(&self, kind: MigrationEventKind) {
         self.reporter.event(kind);
+    }
+
+    /// From now on, the progress contains the missing pages. `query` must not keep the
+    /// memory.
+    pub fn post_copy_started(
+        &self,
+        missing_pages: u64,
+        query: impl 'static + Fn() -> Option<MissingPages> + Send,
+    ) {
+        self.event(MigrationEventKind::PostCopyStarted { missing_pages });
+        *self.reporter.missing_pages.lock() = Some(Box::new(query));
+    }
+
+    /// Reports the result of the transfer.
+    pub fn transfer_ended(&self, result: TransferResult) {
+        let query = self.reporter.missing_pages.lock().take();
+        if let Some(missing_pages) = query.and_then(|query| query()) {
+            self.event(MigrationEventKind::MissingPages(missing_pages));
+        }
+        self.event(MigrationEventKind::TransferEnded(result));
     }
 
     /// Reports the last event. A controller that stops the VM waits for the end
@@ -618,21 +650,24 @@ pub fn cancelled(role: Role) -> MigrationError {
 }
 
 /// Returns the error of an attempt whose VM ran on the destination while pages were
-/// missing. Both nodes report it.
-pub fn pages_lost(cause: MigrationError) -> MigrationError {
+/// missing.
+pub fn pages_lost(role: Role, cause: MigrationError) -> MigrationError {
     if cause.reason == Reason::PagesLost {
         return cause;
     }
     let mut items = vec![Item::new("reason", &cause.message)];
     items.extend(cause.items);
+    let message = match role {
+        // The connection can fail directly after the last page.
+        Role::Source => {
+            "the VM ran on the destination, which did not confirm that it has all memory"
+        }
+        Role::Destination => "the VM is lost, because a part of its memory did not arrive",
+    };
     limit_items(MigrationError {
         items,
         omitted_items: cause.omitted_items,
-        ..MigrationError::new(
-            Reason::PagesLost,
-            cause.node,
-            "the VM is lost: it ran on the destination, but a part of its memory did not arrive",
-        )
+        ..MigrationError::new(Reason::PagesLost, cause.node, message)
     })
 }
 

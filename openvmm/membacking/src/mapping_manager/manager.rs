@@ -312,12 +312,19 @@ impl MappingManagerClient {
         &self,
         process: RemoteProcess,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
-        self.new_uncached_mapper(Some(process)).await
+        // Secondary: this backs a partition from a remote process, but the
+        // soft-large-page work (deferred protect, first-write 2 MB populate, fault
+        // resolution) runs on the single primary mapper in the owning process. This
+        // mapper shares the same section pages, so it just maps them plain read-write
+        // 4 KB.
+        self.new_uncached_mapper(Some(process), MapperRole::Secondary)
+            .await
     }
 
     async fn new_uncached_mapper(
         &self,
         process: Option<RemoteProcess>,
+        role: MapperRole,
     ) -> Result<Arc<VaMapper>, VaMapperError> {
         Ok(Arc::new(
             VaMapper::new(
@@ -328,12 +335,7 @@ impl MappingManagerClient {
                 self.minimum_va_alignment,
                 VaMapperConfig {
                     eager: true, // eager — remote mappers used for partition mappings
-                    // Secondary: this backs a partition from a remote process, but
-                    // the soft-large-page work (deferred protect, first-write 2 MB
-                    // populate, fault resolution) runs on the single primary mapper
-                    // in the owning process. This mapper shares the same section
-                    // pages, so it just maps them plain read-write 4 KB.
-                    role: MapperRole::Secondary,
+                    role,
                     untracked: None,
                     supports_locking: self.supports_locking,
                     supports_reclaim: self.supports_reclaim,
@@ -350,7 +352,7 @@ impl MappingManagerClient {
     ///
     /// Fails if a part of the memory is private.
     pub(crate) async fn new_install_mapper(&self) -> Result<Arc<VaMapper>, VaMapperError> {
-        self.new_uncached_mapper(None).await
+        self.new_uncached_mapper(None, MapperRole::Install).await
     }
 
     /// Adds an active mapping.
@@ -391,6 +393,8 @@ pub struct AddMapperParams {
     /// Whether the mapper is eager (mappings pushed immediately and replayed
     /// on creation) or lazy (mappings populated on demand via page faults).
     pub eager: bool,
+    /// Whether somebody can use the mapper to change memory that the VM uses.
+    pub changes_memory: bool,
 }
 
 /// A mapping request message.
@@ -704,7 +708,7 @@ impl MappingManagerTask {
             match req {
                 MappingRequest::AddMapper(rpc) => {
                     rpc.handle_failable(async |params: AddMapperParams| {
-                        if !self.mappers.mappers.is_empty() {
+                        if params.changes_memory && !self.mappers.mappers.is_empty() {
                             // The write log only covers the first mapper.
                             self.untracked
                                 .record("other mapping of the guest memory, e.g. in a process");
@@ -2297,7 +2301,11 @@ mod tests {
             let (send, mut eager) = mesh::channel();
             let join = request.call_failable(
                 MappingRequest::AddMapper,
-                AddMapperParams { send, eager: true },
+                AddMapperParams {
+                    send,
+                    eager: true,
+                    changes_memory: true,
+                },
             );
             assert!(futures::poll!(actor.as_mut()).is_pending());
             let MapperRequest::MapEager(rpc) = eager.try_recv().unwrap() else {

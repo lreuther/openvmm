@@ -132,6 +132,7 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
     let (cancel_context, cancel) = CancelContext::new().with_cancel();
     let (send, reports) = mesh::channel();
     let start = StartMigrationParams {
+        userfaultfd: None,
         request: StartMigration {
             migration_id: "test".into(),
             role,

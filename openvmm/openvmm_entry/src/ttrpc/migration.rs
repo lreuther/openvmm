@@ -19,6 +19,7 @@ use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
+use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ReadinessPolicy;
 use openvmm_defs::migration::StartMigration;
@@ -204,8 +205,15 @@ pub(super) fn capabilities() -> Option<vmservice::MigrationCapabilities> {
     IS_SUPPORTED.then(|| vmservice::MigrationCapabilities {
         transports: vec![tcp::PROVIDER_ID.into()],
         memory_passes: openvmm_helpers::hypervisor::finds_changed_memory(),
+        post_copy: ACCEPTS_POST_COPY
+            && openvmm_helpers::hypervisor::supports_missing_pages()
+            && crate::vm_controller::migration::can_wait_for_memory(),
     })
 }
+
+/// Whether a VM can run on the destination before all of its memory has arrived. Not until
+/// all tests run with this.
+const ACCEPTS_POST_COPY: bool = false;
 
 /// Checks whether a VM can migrate, and returns the settings that must be equal
 /// on both nodes.
@@ -407,6 +415,26 @@ pub(super) fn parse_start(
     }
     let policy = source.readiness.clone().unwrap_or_default();
     let readiness = readiness(&policy, &mut error)?;
+    if readiness.not_ready_action == NotReadyAction::PostCopy {
+        // The checksums need the complete memory in the blackout, and only memory that the
+        // destination had before can be missing.
+        if source.verify_memory_checksums {
+            let field = "source.verify_memory_checksums";
+            error
+                .items
+                .push(invalid(field, "false with POST_COPY", true));
+        }
+        if readiness.max_passes == 0 {
+            let field = "source.readiness.max_passes";
+            error
+                .items
+                .push(invalid(field, "1 or more with POST_COPY", 0));
+        }
+    } else if let Some(max) = policy.max_post_copy_ms {
+        let field = "source.readiness.max_post_copy_ms";
+        let expected = "no value without POST_COPY";
+        error.items.push(invalid(field, expected, max));
+    }
     let memory_walkers = source.memory_walkers.unwrap_or(DEFAULT_MEMORY_WALKERS);
     if !(1..=MAX_MEMORY_WALKERS).contains(&memory_walkers) {
         let field = "source.memory_walkers";
@@ -425,7 +453,7 @@ pub(super) fn parse_start(
         settings,
         verify_memory_checksums: source.verify_memory_checksums,
         verify_received_pages: destination.verify_received_pages.unwrap_or(true),
-        allow_post_copy: false,
+        allow_post_copy: ACCEPTS_POST_COPY && destination.allow_post_copy,
         readiness,
         memory_walkers,
     })
@@ -450,6 +478,7 @@ fn readiness(
     let max_brownout = duration("max_brownout_ms", policy.max_brownout_ms);
     let blackout_warning = duration("blackout_warning_ms", policy.blackout_warning_ms)
         .unwrap_or(default.blackout_warning);
+    let max_post_copy = duration("max_post_copy_ms", policy.max_post_copy_ms);
     let max_transfer = policy
         .max_transfer_ms
         .map(|ms| Duration::from_millis(ms.into()));
@@ -464,7 +493,15 @@ fn readiness(
         Some(Action::Unspecified) => default.not_ready_action,
         Some(Action::StartBlackout) => NotReadyAction::StartBlackout,
         Some(Action::Abort) => NotReadyAction::Abort,
-        None => {
+        Some(Action::PostCopy) if ACCEPTS_POST_COPY => {
+            if !openvmm_helpers::hypervisor::supports_missing_pages() {
+                let message = "the hypervisor of this host does not support POST_COPY";
+                let item = Item::new(field, "a virtual processor cannot wait for memory");
+                return Err(rejected(Reason::NotSupported, message).with(item).into());
+            }
+            NotReadyAction::PostCopy
+        }
+        Some(Action::PostCopy) | None => {
             let message = "the action is not supported";
             let item = Item::new(field, "not known to this version");
             return Err(rejected(Reason::NotSupported, message).with(item).into());
@@ -476,7 +513,7 @@ fn readiness(
         max_brownout,
         not_ready_action,
         max_transfer,
-        max_post_copy: None,
+        max_post_copy,
         blackout_warning,
     })
 }
@@ -568,6 +605,8 @@ pub(super) struct Attempt {
     resume_failed: bool,
     /// The worker did not stop. This process is not usable any more.
     stop_error: Option<MigrationError>,
+    /// Set if the VM can run on the destination before all of its memory has arrived.
+    post_copy_start: Option<Timestamp>,
     /// The calls that wait for the next event.
     waiters: BTreeMap<u64, mesh::OneshotSender<()>>,
     next_waiter: u64,
@@ -598,6 +637,7 @@ impl Attempt {
             vm_is_gone: false,
             resume_failed: false,
             stop_error: None,
+            post_copy_start: None,
             waiters: BTreeMap::new(),
             next_waiter: 0,
             cancels: Vec::new(),
@@ -670,6 +710,21 @@ impl Attempt {
         }
     }
 
+    /// Fails if this node must keep the VM, because the destination can already run it, and
+    /// still needs its memory.
+    pub fn check_teardown(&self) -> Result<(), CallError> {
+        let needed = self.role == Role::Source
+            && self.post_copy_start.is_some()
+            && self.status.ownership_transfer_ready
+            && !self.transfer_ended();
+        if !needed {
+            return Ok(());
+        }
+        let message = "the VM on the destination needs the memory of this node";
+        let item = Item::new("TeardownVM", "possible when the transfer has ended");
+        Err(self.call_error(rejected(Reason::ActionNotAccepted, message).with(item)))
+    }
+
     pub fn check_accepts(&self, action: Action) -> Result<(), CallError> {
         if self.status.allowed_actions.contains(&(action as i32)) {
             return Ok(());
@@ -700,6 +755,8 @@ impl Attempt {
         let pending = self.status.pending_action() != Action::Unspecified;
         let actions: &[Action] = match (self.role, self.phase()) {
             _ if pending => &[],
+            // The VM has run on the destination.
+            (Role::Source, Phase::AwaitingFinalize) if self.pages_are_lost() => &[Action::Stop],
             (_, Phase::AwaitingFinalize) => &[Action::Resume, Action::Stop],
             (Role::Destination, Phase::Setup | Phase::Transfer | Phase::Blackout) => {
                 if self.transfer_ended() {
@@ -733,6 +790,11 @@ impl Attempt {
         }
     }
 
+    fn pages_are_lost(&self) -> bool {
+        let error = self.status.error.as_ref();
+        error.is_some_and(|error| error.reason() == vmservice::MigrationErrorReason::PagesLost)
+    }
+
     /// Completes `response` when the transfer has ended. Returns whether the
     /// transfer must be cancelled.
     pub fn cancel(&mut self, response: Response) -> bool {
@@ -741,7 +803,7 @@ impl Attempt {
             return false;
         }
         self.cancels.push(response);
-        if self.transfer_ended() {
+        if self.transfer_ended() || self.phase() == Phase::PostCopy {
             self.complete_cancels();
             return false;
         }
@@ -750,7 +812,10 @@ impl Attempt {
     }
 
     fn complete_cancels(&mut self) {
-        let result = if self.status.result() == Outcome::Succeeded {
+        let result = if !self.transfer_ended() {
+            let message = "the VM already runs on the destination";
+            Err(self.call_error(rejected(Reason::TransferCompleted, message)))
+        } else if self.status.result() == Outcome::Succeeded {
             let error = rejected(
                 Reason::TransferCompleted,
                 "the transfer is already complete",
@@ -876,9 +941,25 @@ impl Attempt {
         let MigrationEvent { time, kind } = event;
         self.status.last_progress_unix_ms = unix_ms(time);
         let kind = match kind {
-            MigrationEventKind::Progress
-            | MigrationEventKind::PostCopyStarted { .. }
-            | MigrationEventKind::MissingPages(_) => return None,
+            MigrationEventKind::Progress => return None,
+            MigrationEventKind::PostCopyStarted { missing_pages } => {
+                self.post_copy_start = Some(time);
+                self.status.post_copy = Some(vmservice::MigrationPostCopyStatus {
+                    initial_missing_pages: missing_pages,
+                    missing_pages,
+                    ..Default::default()
+                });
+                Kind::PostCopyStarted
+            }
+            MigrationEventKind::MissingPages(MissingPages { pages, requested }) => {
+                let start = self.post_copy_start.map_or(0, unix_ms);
+                if let Some(status) = &mut self.status.post_copy {
+                    status.missing_pages = pages;
+                    status.requested_pages = requested;
+                    status.duration_ms = unix_ms(time).saturating_sub(start);
+                }
+                return None;
+            }
             MigrationEventKind::SetupDone => {
                 self.status.phase = Phase::Transfer as i32;
                 Kind::SetupDone
@@ -904,6 +985,9 @@ impl Attempt {
             } => {
                 self.status.vm_has_run |= running;
                 self.set_blackout_time(blackout);
+                if self.role == Role::Destination {
+                    self.vm_runs_on_destination();
+                }
                 self.push(Kind::BlackoutEnded, time);
                 // The client of a destination waits until the source knows this.
                 if self.role == Role::Source {
@@ -913,6 +997,7 @@ impl Attempt {
             }
             MigrationEventKind::PeerBlackoutEnded { time: blackout } => {
                 self.set_blackout_time(blackout);
+                self.vm_runs_on_destination();
                 Kind::PeerBlackoutEnded
             }
             MigrationEventKind::AttemptEnded => {
@@ -933,6 +1018,15 @@ impl Attempt {
         };
         self.push(kind, time);
         None
+    }
+
+    /// A part of the memory can still be missing there. From now on, nothing can end the
+    /// transfer.
+    fn vm_runs_on_destination(&mut self) {
+        if self.post_copy_start.is_some() && !self.transfer_ended() {
+            self.status.phase = Phase::PostCopy as i32;
+            self.complete_cancels();
+        }
     }
 
     fn transfer_ended_with(&mut self, result: TransferResult, time: Timestamp) {
@@ -1423,6 +1517,129 @@ mod tests {
             assert_eq!(attempt.events_after(1).len(), attempt.events.len() - 1);
             assert_eq!(attempt.events_after(u64::MAX), []);
         }
+    }
+
+    /// The time of the event does not matter for the order of the events.
+    fn update_after(kind: Event, ms: u64) -> MigrationUpdate {
+        let time = SystemTime::now() + Duration::from_millis(ms);
+        MigrationUpdate::Event(MigrationEvent {
+            time: time.into(),
+            kind,
+        })
+    }
+
+    /// The VM can use its memory on the destination, but a part of it is missing.
+    fn post_copy(role: Role) -> Attempt {
+        let mut updates = vec![
+            update(Event::SetupDone),
+            update(Event::PostCopyStarted { missing_pages: 100 }),
+            update(Event::OwnershipTransferReady),
+        ];
+        if role == Role::Source {
+            updates.insert(1, update(Event::BlackoutStarted));
+        }
+        attempt(role, updates)
+    }
+
+    /// The VM runs on the destination.
+    fn blackout_ended(role: Role) -> MigrationUpdate {
+        let time = None;
+        update(match role {
+            Role::Source => Event::PeerBlackoutEnded { time },
+            Role::Destination => Event::BlackoutEnded {
+                running: true,
+                time,
+            },
+        })
+    }
+
+    #[test]
+    fn vm_can_run_before_its_memory_is_complete() {
+        for role in [Role::Source, Role::Destination] {
+            let mut attempt = post_copy(role);
+            let mut status = vmservice::MigrationPostCopyStatus {
+                initial_missing_pages: 100,
+                missing_pages: 100,
+                ..Default::default()
+            };
+            assert_eq!(attempt.status.post_copy, Some(status.clone()));
+            assert_ne!(attempt.phase(), Phase::PostCopy);
+            attempt.apply(blackout_ended(role));
+            assert_eq!(attempt.phase(), Phase::PostCopy);
+            assert_eq!(attempt.status.allowed_actions().count(), 0);
+            let events = attempt.events.len();
+            for (pages, requested) in [(60, 2), (0, 3)] {
+                let progress = Event::MissingPages(MissingPages { pages, requested });
+                attempt.apply(update_after(progress, 1000));
+                status.missing_pages = pages;
+                status.requested_pages = requested;
+                let current = attempt.status.post_copy.clone().unwrap();
+                assert!((900..60_000).contains(&current.duration_ms));
+                status.duration_ms = current.duration_ms;
+                assert_eq!(current, status);
+            }
+            // The client only gets events for a change of the phase.
+            assert_eq!(attempt.events.len(), events);
+            attempt.apply(succeeded());
+            assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
+            assert_eq!(attempt.status.result(), Outcome::Succeeded);
+            assert_eq!(attempt.status.post_copy, Some(status));
+            assert!(kinds(&attempt).contains(&Kind::PostCopyStarted));
+        }
+        // The last page arrives before the VM runs.
+        let mut fast = post_copy(Role::Destination);
+        fast.apply(MigrationUpdate::Resuming);
+        fast.apply(succeeded());
+        fast.apply(blackout_ended(Role::Destination));
+        assert_eq!(fast.phase(), Phase::Finalizing);
+    }
+
+    /// The nodes have to finish the transfer after the VM runs on the destination.
+    #[test]
+    fn running_vm_is_not_cancelled() {
+        for role in [Role::Source, Role::Destination] {
+            let mut attempt = post_copy(role);
+            let (send, early) = mesh::oneshot();
+            // Only the destination knows whether this is too late.
+            assert!(attempt.cancel(send));
+            attempt.apply(blackout_ended(role));
+            let (send, late) = mesh::oneshot();
+            assert!(!attempt.cancel(send));
+            for reply in [early, late] {
+                let error = call_error(reply);
+                assert_eq!(error.reason, Reason::TransferCompleted);
+                assert_eq!(error.message, "the VM already runs on the destination");
+            }
+            assert_eq!(attempt.phase(), Phase::PostCopy);
+        }
+    }
+
+    #[test]
+    fn lost_vm_cannot_continue_on_the_source() {
+        let mut source = post_copy(Role::Source);
+        source.apply(blackout_ended(Role::Source));
+        source.apply(ended(Reason::PagesLost, None));
+        assert_eq!(source.status.result(), Outcome::Failed);
+        let actions = source.status.allowed_actions().collect::<Vec<_>>();
+        assert_eq!(actions, [Action::Stop]);
+
+        let mut destination = post_copy(Role::Destination);
+        let (send, resume) = mesh::oneshot();
+        destination.resume(send);
+        destination.apply(MigrationUpdate::Resuming);
+        destination.apply(blackout_ended(Role::Destination));
+        destination.apply(ended(Reason::PagesLost, None));
+        assert_eq!(call_error(resume).reason, Reason::PagesLost);
+        let end = Event::WorkerEnds {
+            processors_ran: true,
+        };
+        destination.apply(update(end));
+        let item = Item::new("VM worker", "failed");
+        destination.apply(MigrationUpdate::WorkerEnded(Some(item)));
+        assert_eq!(destination.phase(), Phase::Ended);
+        assert!(destination.status.vm_has_run);
+        let expected = vmservice::MigrationErrorReason::PagesLost;
+        assert_eq!(reason(&destination), Some(expected));
     }
 
     #[test]
@@ -1976,6 +2193,41 @@ mod tests {
         server.task.await;
     }
 
+    /// The destination needs the memory of the source until the end of the transfer.
+    #[async_test]
+    async fn source_keeps_the_vm_while_pages_are_missing(driver: DefaultDriver) {
+        let mut server = Server::new(&driver, false);
+        let _peer = server.start_valid(Role::Source).await;
+        let events = [
+            Event::BlackoutStarted,
+            Event::PostCopyStarted { missing_pages: 1 },
+            Event::OwnershipTransferReady,
+        ];
+        for event in events {
+            server.update(update(event));
+        }
+        while !server.status().await.ownership_transfer_ready {}
+        let teardown = || server.client.call().start(vmservice::Vm::TeardownVm, ());
+        // The source does not know yet whether the VM runs on the destination.
+        for _ in 0..2 {
+            check_failed(
+                teardown().await,
+                Code::FailedPrecondition,
+                vmservice::MigrationErrorReason::ActionNotAccepted,
+                &["TeardownVM"],
+            );
+            server.update(blackout_ended(Role::Source));
+        }
+        assert!(server.requests.try_recv().is_err());
+        server.update(succeeded());
+        while server.status().await.phase() != Phase::AwaitingFinalize {}
+        let teardown = teardown();
+        server.expect_quit().await;
+        server.update(MigrationUpdate::WorkerEnded(None));
+        server.updates = mesh::channel().0;
+        teardown.await.unwrap();
+    }
+
     #[async_test]
     async fn stop_completes_all_waiting_calls(driver: DefaultDriver) {
         let mut server = Server::new(&driver, false);
@@ -2210,6 +2462,7 @@ mod tests {
         let destination = |verify_received_pages| {
             Options::Destination(MigrationDestinationOptions {
                 verify_received_pages,
+                ..Default::default()
             })
         };
         for (options, checksums, pages) in [
@@ -2255,6 +2508,7 @@ mod tests {
             not_ready_action: Action::Abort as i32,
             max_transfer_ms: Some(100),
             blackout_warning_ms: Some(50),
+            max_post_copy_ms: None,
         };
         let expected = ReadinessPolicy {
             target_transfer: ms(100),
@@ -2343,11 +2597,17 @@ mod tests {
                     source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
                         // The default target is larger.
                         max_transfer_ms: Some(199),
+                        // Only for another action.
+                        max_post_copy_ms: Some(1000),
                         ..Default::default()
                     });
                 },
                 Api::InvalidValue,
-                &["source.readiness.max_transfer_ms", "source.memory_walkers"],
+                &[
+                    "source.readiness.max_transfer_ms",
+                    "source.readiness.max_post_copy_ms",
+                    "source.memory_walkers",
+                ],
             ),
             (
                 |r| r.transport = None,

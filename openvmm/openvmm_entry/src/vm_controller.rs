@@ -541,6 +541,10 @@ impl VmController {
         let (cancel_context, cancel) = CancelContext::new().with_cancel();
         let (send, reports) = mesh::channel();
         let role = request.role;
+        let userfaultfd = match request.allow_post_copy {
+            true => migration::open_userfaultfd(),
+            false => None,
+        };
         self.vm_rpc
             .call(
                 VmRpc::StartMigration,
@@ -548,6 +552,7 @@ impl VmController {
                     request,
                     cancel: cancel_context,
                     reports: send,
+                    userfaultfd,
                 }),
             )
             .await

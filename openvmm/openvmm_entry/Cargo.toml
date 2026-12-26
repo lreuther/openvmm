@@ -110,6 +110,7 @@ unicycle.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 net_tap.workspace = true
 sandbox.workspace = true
+userfaultfd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 disk_physical.workspace = true

@@ -23,10 +23,17 @@ pub fn choose_hypervisor() -> anyhow::Result<Resource<HypervisorKind>> {
 /// Returns whether the hypervisor of [`choose_hypervisor`] finds the memory that a
 /// running VM changes.
 pub fn finds_changed_memory() -> bool {
-    let hypervisor = choose_hypervisor().ok();
-    let probe =
-        hypervisor.and_then(|hypervisor| hypervisor_resources::probe_by_name(hypervisor.id()));
-    probe.is_some_and(|probe| probe.finds_changed_memory())
+    chosen_probe().is_some_and(|probe| probe.finds_changed_memory())
+}
+
+/// Returns whether a virtual processor of the hypervisor of [`choose_hypervisor`] can wait
+/// for guest memory that has not arrived yet.
+pub fn supports_missing_pages() -> bool {
+    chosen_probe().is_some_and(|probe| probe.supports_missing_pages())
+}
+
+fn chosen_probe() -> Option<&'static dyn hypervisor_resources::HypervisorProbe> {
+    hypervisor_resources::probe_by_name(choose_hypervisor().ok()?.id())
 }
 
 /// Parses a hypervisor specifier of the form `name` or `name:key=val,key,...`.

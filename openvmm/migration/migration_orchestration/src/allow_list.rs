@@ -11,7 +11,8 @@
 //! that, although others write the guest memory for them.
 //!
 //! To add a component, find out how it writes the guest memory, including each of
-//! its backends, and test each of these paths.
+//! its backends, and test each of these paths. Also find out whether each access can wait
+//! until the memory has arrived.
 
 use migration_transport_defs::Role;
 use openvmm_defs::migration::MigrationError;
@@ -35,88 +36,152 @@ enum MemoryAccess {
 
 use MemoryAccess::*;
 
-/// The components that can migrate: the resource kind, the ID, and the access to
-/// the guest memory.
-const ALLOWED: &[(&str, &str, MemoryAccess)] = &[
-    ("chipset_device_handle", "acpi_power_button", NoAccess),
-    ("chipset_device_handle", "batteryX64", NoAccess),
-    ("chipset_device_handle", "debugcon", NoAccess),
-    ("chipset_device_handle", "generic-ioapic", NoAccess),
-    ("chipset_device_handle", "hyperv_firmware_uefi", Logged),
-    ("chipset_device_handle", "hyperv_guest_watchdog", NoAccess),
-    ("chipset_device_handle", "hyperv_power_management", NoAccess),
-    ("chipset_device_handle", "i8042", NoAccess),
-    ("chipset_device_handle", "missing-dev", NoAccess),
-    ("chipset_device_handle", "pic", NoAccess),
-    ("chipset_device_handle", "pit", NoAccess),
-    ("chipset_device_handle", "serial_16550", NoAccess),
-    ("chipset_device_handle", "tpm", Logged),
-    ("cmos_rtc_time_source", "system_time_clock", NoAccess),
-    ("disk_handle", "blob", Logged),
-    ("disk_handle", "block", LockedForIo),
-    ("disk_handle", "crypt", Logged),
-    ("disk_handle", "delay", Logged),
-    ("disk_handle", "file", Logged),
-    ("disk_handle", "fixed_vhd1", Logged),
-    ("disk_handle", "layered", Logged),
-    ("disk_handle", "physical_disk", Logged),
-    ("disk_handle", "prwrap", Logged),
-    ("disk_handle", "vhdmp", Logged),
-    ("disk_handle", "vmdk_flat", LockedForIo),
-    ("disk_layer_handle", "disk", Logged),
-    ("disk_layer_handle", "ram", Logged),
-    ("disk_layer_handle", "sqlite", Logged),
-    ("disk_layer_handle", "sqlite-autocache", Logged),
-    ("disk_layer_handle", "vhdx", Logged),
-    ("hypervisor", "kvm", LockedPermanently),
-    ("hypervisor", "mshv", LockedPermanently),
-    ("hypervisor", "whp", LockedPermanently),
-    ("ioapic_routing", "platform", NoAccess),
-    ("keyboard_input_handle", "keyboard", NoAccess),
-    ("mouse_input_handle", "mouse", NoAccess),
-    ("net_endpoint_handle", "consomme", Logged),
-    ("net_endpoint_handle", "dio", Logged),
-    ("net_endpoint_handle", "null", Logged),
-    ("net_endpoint_handle", "tap", Logged),
-    ("nvstore", "ephemeral", NoAccess),
-    ("nvstore", "vmgs", NoAccess),
-    ("pci_device_handle", "gdma", Logged),
-    ("pci_device_handle", "nvme", Logged),
-    ("pci_device_handle", "virtio", Logged),
-    ("pm_timer_assist", "platform", NoAccess),
-    ("power_request", "platform", NoAccess),
-    ("ref_time", "platform", NoAccess),
-    ("scsi_device", "emulated_disk", Logged),
-    ("scsi_device", "emulated_dvd", Logged),
-    ("serial_handle", "disconnected", NoAccess),
-    ("serial_handle", "file", NoAccess),
-    ("serial_handle", "null", NoAccess),
-    ("serial_handle", "socket", NoAccess),
-    ("serial_handle", "windows_named_pipe", NoAccess),
-    ("uefi_logger", "platform", NoAccess),
-    ("uefi_watchdog_platform", "platform", NoAccess),
-    ("virtio", "virtio-9p", Logged),
-    ("virtio", "virtio-blk", Logged),
-    ("virtio", "virtio-console", Logged),
-    ("virtio", "virtio-net", Logged),
-    ("virtio", "virtio-rng", Logged),
-    ("virtio", "virtio-rtc", Logged),
-    ("virtio", "virtio-vsock", LockedForIo),
+/// Whether a component can use the guest memory before all of it has arrived. An access to
+/// a missing page then waits.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum MissingPages {
+    /// All accesses use `GuestMemory`, also for a lock, or the operating system waits for
+    /// the page.
+    CanWait,
+    /// Contains the reason.
+    CannotWait(&'static str),
+}
+
+use MissingPages::*;
+
+/// The components that can migrate: the resource kind, the ID, the access to the guest
+/// memory, and whether this access can wait.
+const ALLOWED: &[(&str, &str, MemoryAccess, MissingPages)] = &[
+    (
+        "chipset_device_handle",
+        "acpi_power_button",
+        NoAccess,
+        CanWait,
+    ),
+    ("chipset_device_handle", "batteryX64", NoAccess, CanWait),
+    ("chipset_device_handle", "debugcon", NoAccess, CanWait),
+    ("chipset_device_handle", "generic-ioapic", NoAccess, CanWait),
+    (
+        "chipset_device_handle",
+        "hyperv_firmware_uefi",
+        Logged,
+        CanWait,
+    ),
+    (
+        "chipset_device_handle",
+        "hyperv_guest_watchdog",
+        NoAccess,
+        CanWait,
+    ),
+    (
+        "chipset_device_handle",
+        "hyperv_power_management",
+        NoAccess,
+        CanWait,
+    ),
+    ("chipset_device_handle", "i8042", NoAccess, CanWait),
+    ("chipset_device_handle", "missing-dev", NoAccess, CanWait),
+    ("chipset_device_handle", "pic", NoAccess, CanWait),
+    ("chipset_device_handle", "pit", NoAccess, CanWait),
+    ("chipset_device_handle", "serial_16550", NoAccess, CanWait),
+    ("chipset_device_handle", "tpm", Logged, CanWait),
+    (
+        "cmos_rtc_time_source",
+        "system_time_clock",
+        NoAccess,
+        CanWait,
+    ),
+    ("disk_handle", "blob", Logged, CanWait),
+    ("disk_handle", "block", LockedForIo, CanWait),
+    ("disk_handle", "crypt", Logged, CanWait),
+    ("disk_handle", "delay", Logged, CanWait),
+    ("disk_handle", "file", Logged, CanWait),
+    ("disk_handle", "fixed_vhd1", Logged, CanWait),
+    ("disk_handle", "layered", Logged, CanWait),
+    ("disk_handle", "physical_disk", Logged, CanWait),
+    ("disk_handle", "prwrap", Logged, CanWait),
+    ("disk_handle", "vhdmp", Logged, CanWait),
+    ("disk_handle", "vmdk_flat", LockedForIo, CanWait),
+    ("disk_layer_handle", "disk", Logged, CanWait),
+    ("disk_layer_handle", "ram", Logged, CanWait),
+    ("disk_layer_handle", "sqlite", Logged, CanWait),
+    ("disk_layer_handle", "sqlite-autocache", Logged, CanWait),
+    ("disk_layer_handle", "vhdx", Logged, CanWait),
+    ("hypervisor", "kvm", LockedPermanently, CanWait),
+    ("hypervisor", "mshv", LockedPermanently, CannotWait(PINNED)),
+    ("hypervisor", "whp", LockedPermanently, CanWait),
+    ("ioapic_routing", "platform", NoAccess, CanWait),
+    ("keyboard_input_handle", "keyboard", NoAccess, CanWait),
+    ("mouse_input_handle", "mouse", NoAccess, CanWait),
+    ("net_endpoint_handle", "consomme", Logged, CanWait),
+    ("net_endpoint_handle", "dio", Logged, CanWait),
+    ("net_endpoint_handle", "null", Logged, CanWait),
+    ("net_endpoint_handle", "tap", Logged, CanWait),
+    ("nvstore", "ephemeral", NoAccess, CanWait),
+    ("nvstore", "vmgs", NoAccess, CanWait),
+    ("pci_device_handle", "gdma", Logged, CannotWait(NOT_TESTED)),
+    ("pci_device_handle", "nvme", Logged, CannotWait(NOT_TESTED)),
+    ("pci_device_handle", "virtio", Logged, CanWait),
+    ("pm_timer_assist", "platform", NoAccess, CanWait),
+    ("power_request", "platform", NoAccess, CanWait),
+    ("ref_time", "platform", NoAccess, CanWait),
+    ("scsi_device", "emulated_disk", Logged, CanWait),
+    ("scsi_device", "emulated_dvd", Logged, CanWait),
+    ("serial_handle", "disconnected", NoAccess, CanWait),
+    ("serial_handle", "file", NoAccess, CanWait),
+    ("serial_handle", "null", NoAccess, CanWait),
+    ("serial_handle", "socket", NoAccess, CanWait),
+    ("serial_handle", "windows_named_pipe", NoAccess, CanWait),
+    ("uefi_logger", "platform", NoAccess, CanWait),
+    ("uefi_watchdog_platform", "platform", NoAccess, CanWait),
+    ("virtio", "virtio-9p", Logged, CanWait),
+    ("virtio", "virtio-blk", Logged, CanWait),
+    ("virtio", "virtio-console", Logged, CanWait),
+    ("virtio", "virtio-net", Logged, CanWait),
+    ("virtio", "virtio-rng", Logged, CanWait),
+    ("virtio", "virtio-rtc", Logged, CanWait),
+    ("virtio", "virtio-vsock", LockedForIo, CanWait),
     // The untracked access finds the option to map files into the guest.
-    ("virtio", "virtiofs", Logged),
-    ("vmbus_device_handle", "keyboard", LockedPermanently),
-    ("vmbus_device_handle", "kvp_ic", LockedPermanently),
-    ("vmbus_device_handle", "mouse", LockedPermanently),
-    ("vmbus_device_handle", "netvsp", LockedPermanently),
-    ("vmbus_device_handle", "scsi", LockedPermanently),
-    ("vmbus_device_handle", "shutdown_ic", LockedPermanently),
-    ("vmbus_device_handle", "timesync_ic", LockedPermanently),
-    ("vmbus_device_handle", "vmbfs-imc", LockedPermanently),
-    ("vmbus_device_handle", "vmbus_serial", LockedPermanently),
-    ("vmgs_client", "platform", NoAccess),
-    ("watchdog_platform", "platform", NoAccess),
+    ("virtio", "virtiofs", Logged, CanWait),
+    (
+        "vmbus_device_handle",
+        "keyboard",
+        LockedPermanently,
+        CanWait,
+    ),
+    ("vmbus_device_handle", "kvp_ic", LockedPermanently, CanWait),
+    ("vmbus_device_handle", "mouse", LockedPermanently, CanWait),
+    ("vmbus_device_handle", "netvsp", LockedPermanently, CanWait),
+    ("vmbus_device_handle", "scsi", LockedPermanently, CanWait),
+    (
+        "vmbus_device_handle",
+        "shutdown_ic",
+        LockedPermanently,
+        CanWait,
+    ),
+    (
+        "vmbus_device_handle",
+        "timesync_ic",
+        LockedPermanently,
+        CanWait,
+    ),
+    (
+        "vmbus_device_handle",
+        "vmbfs-imc",
+        LockedPermanently,
+        CanWait,
+    ),
+    (
+        "vmbus_device_handle",
+        "vmbus_serial",
+        LockedPermanently,
+        CanWait,
+    ),
+    ("vmgs_client", "platform", NoAccess, CanWait),
+    ("watchdog_platform", "platform", NoAccess, CanWait),
 ];
 
+const PINNED: &str = "the driver of the hypervisor pins all guest memory";
 const GENERATION_1: &str = "a part of a VM of generation 1, whose video memory would be lost";
 const OTHER_PROCESS: &str = "another process writes the guest memory";
 const ASSIGNED: &str = "an assigned device writes the guest memory";
@@ -174,12 +239,18 @@ const REJECTED: &[(&str, &str, &str)] = &[
     ("vmbus_device_handle", "video", NOT_RAM),
 ];
 
+/// Returns how a component that can migrate uses the guest memory.
+fn allowed(component: &ResourceName) -> Option<(MemoryAccess, MissingPages)> {
+    let name = (component.kind, &*component.id);
+    let entry = ALLOWED.iter().find(|entry| (entry.0, entry.1) == name);
+    entry.map(|&(_, _, access, missing_pages)| (access, missing_pages))
+}
+
 /// Returns whether somebody has decided if a component can migrate.
 pub fn is_classified(component: &ResourceName) -> bool {
     let name = (component.kind, &*component.id);
-    let allowed = ALLOWED.iter().map(|&(kind, id, _)| (kind, id));
     let rejected = REJECTED.iter().map(|&(kind, id, _)| (kind, id));
-    allowed.chain(rejected).any(|entry| entry == name)
+    allowed(component).is_some() || rejected.into_iter().any(|entry| entry == name)
 }
 
 /// What a VM consists of. This does not depend on how it was created.
@@ -194,13 +265,24 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    /// Returns the parts that cannot use the guest memory before all of it has arrived.
+    /// The parts that cannot migrate at all are not included.
+    pub fn cannot_wait(&self) -> Vec<MigrationErrorItem> {
+        let components = self.components.iter();
+        let reasons = components.filter_map(|component| match allowed(component)? {
+            (_, CanWait) => None,
+            (_, CannotWait(reason)) => Some(MigrationErrorItem::new(component.to_string(), reason)),
+        });
+        reasons.collect()
+    }
+
     /// Fails if a part of the VM is not on the list. The error names all of them.
     pub fn check(self, node: Role) -> Result<(), MigrationError> {
         let components = self.components.iter().filter_map(|component| {
-            let name = (component.kind, &*component.id);
-            if ALLOWED.iter().any(|&(kind, id, _)| (kind, id) == name) {
+            if allowed(component).is_some() {
                 return None;
             }
+            let name = (component.kind, &*component.id);
             let rejected = REJECTED.iter().find(|&&(kind, id, _)| (kind, id) == name);
             let reason = rejected.map_or("not known to the migration", |&(_, _, reason)| reason);
             Some(MigrationErrorItem::new(component.to_string(), reason))
@@ -230,7 +312,7 @@ mod tests {
 
     #[test]
     fn each_component_is_on_one_list() {
-        let allowed = ALLOWED.iter().map(|&(kind, id, _)| (kind, id));
+        let allowed = ALLOWED.iter().map(|entry| (entry.0, entry.1));
         let rejected = REJECTED.iter().map(|&(kind, id, _)| (kind, id));
         let mut names = allowed.chain(rejected).collect::<Vec<_>>();
         let count = names.len();
@@ -239,12 +321,15 @@ mod tests {
         assert_eq!(names.len(), count);
     }
 
-    #[test]
-    fn error_contains_all_parts_that_cannot_migrate() {
-        let name = |kind, id| ResourceName {
+    fn name(kind: &'static str, id: &'static str) -> ResourceName {
+        ResourceName {
             kind,
             id: std::borrow::Cow::Borrowed(id),
-        };
+        }
+    }
+
+    #[test]
+    fn error_contains_all_parts_that_cannot_migrate() {
         let allowed = vec![
             name("virtio", "virtio-blk"),
             name("disk_handle", "file"),
@@ -277,5 +362,25 @@ mod tests {
                 MigrationErrorItem::new("driver", "writes the guest memory, and nobody sees when"),
             ]
         );
+    }
+    #[test]
+    fn some_parts_need_all_memory() {
+        let components = vec![
+            name("hypervisor", "kvm"),
+            name("hypervisor", "mshv"),
+            name("virtio", "virtio-blk"),
+            name("pci_device_handle", "nvme"),
+            // This one cannot migrate at all.
+            name("virtio", "virtio-pmem"),
+        ];
+        let inventory = Inventory {
+            components,
+            ..Default::default()
+        };
+        let expected = [
+            MigrationErrorItem::new("hypervisor:mshv", PINNED),
+            MigrationErrorItem::new("pci_device_handle:nvme", NOT_TESTED),
+        ];
+        assert_eq!(inventory.cannot_wait(), expected);
     }
 }

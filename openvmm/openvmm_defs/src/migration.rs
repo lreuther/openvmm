@@ -11,6 +11,7 @@ use mesh::payload::Timestamp;
 use mesh::rpc::Rpc;
 use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
+use std::fs::File;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -104,6 +105,9 @@ pub struct StartMigrationParams {
     pub cancel: CancelContext,
     /// The worker drops the sender at the end of the attempt.
     pub reports: mesh::Sender<MigrationReport>,
+    /// Linux: `/dev/userfaultfd`, or why it cannot be used. Only if the request allows
+    /// post-copy. The controller opens it, because the worker may not have access to it.
+    pub userfaultfd: Option<Result<File, MigrationErrorItem>>,
 }
 
 /// Settings of the VM that the main process knows. The worker adds what it

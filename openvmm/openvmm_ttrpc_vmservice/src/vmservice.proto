@@ -16,6 +16,8 @@ service VM {
     rpc CreateVM(CreateVMRequest) returns (google.protobuf.Empty);
 
     // TeardownVM will release all associated resources from the VM and unblock the WaitVM call.
+    // It fails on the source of a migration while a VM on the destination needs memory
+    // that has not arrived yet.
     rpc TeardownVM(google.protobuf.Empty) returns (google.protobuf.Empty);
 
     // PauseVM will, if the virtual machine power state is in a running state, transition
@@ -107,7 +109,8 @@ service VM {
     // On the destination, RESUME can be called before the transfer has ended.
     // It takes effect when the source has confirmed that the ownership can be
     // transferred and the destination has the required state. It fails if the
-    // transfer fails before.
+    // transfer fails before. If the VM runs before all of its memory has arrived,
+    // RESUME returns when the memory is complete, and fails if the VM is lost.
     rpc FinalizeMigration(FinalizeMigrationRequest) returns (google.protobuf.Empty);
 
     // GetMigrationStatus returns the current status of the latest attempt.
@@ -1444,6 +1447,10 @@ message MigrationCapabilities {
     // Whether a source on this host can send the guest memory while the VM runs.
     // This depends on the hypervisor that OpenVMM selects by itself.
     bool memory_passes = 2;
+    // Whether this host can be the destination of a migration with POST_COPY. This
+    // depends on the hypervisor that OpenVMM selects by itself and, on Linux, on the
+    // access to /dev/userfaultfd. A part of the VM can still prevent it.
+    bool post_copy = 3;
 }
 
 message StartMigrationRequest {
@@ -1498,6 +1505,11 @@ message MigrationReadinessPolicy {
     // their logs. This has no other effect. The default is 8000, because the TCP
     // connections of the guest can break after about this time. 0 is invalid.
     optional uint32 blackout_warning_ms = 6;
+    // Only for POST_COPY. If memory would be missing on the destination for more than
+    // this time, the attempt ends with NOT_CONVERGED instead. This is an estimate before
+    // the VM stops. Nothing ends the transfer after the VM runs on the destination. The
+    // default is no limit.
+    optional uint32 max_post_copy_ms = 7;
 }
 
 enum MigrationNotReadyAction {
@@ -1507,12 +1519,26 @@ enum MigrationNotReadyAction {
     MIGRATION_NOT_READY_ACTION_START_BLACKOUT = 1;
     // End the attempt with NOT_CONVERGED. The VM continues on the source.
     MIGRATION_NOT_READY_ACTION_ABORT = 2;
+    // Stop the VM, and run it on the destination before all of its memory has arrived.
+    // The blackout is short, whatever the VM changes. An access to missing memory waits
+    // until the source has sent it.
+    //
+    // WARNING: while memory is missing, each node has a part of the VM. If a node, its
+    // OpenVMM process, or the connection fails in this time, the VM is lost. See
+    // MIGRATION_PHASE_POST_COPY.
+    //
+    // The destination has to allow this. It is not possible together with
+    // verify_memory_checksums, or if max_passes is 0.
+    MIGRATION_NOT_READY_ACTION_POST_COPY = 3;
 }
 
 message MigrationDestinationOptions {
     // Check that each page of the guest memory arrived at least once. The
     // default is true. Without the check, the destination relies on the source.
     optional bool verify_received_pages = 1;
+    // Allows the source to use MIGRATION_NOT_READY_ACTION_POST_COPY. Otherwise, such an
+    // attempt fails with INCOMPATIBLE. The default is false.
+    bool allow_post_copy = 2;
 }
 
 message MigrationTransport {
@@ -1582,6 +1608,14 @@ enum MigrationPhase {
     MIGRATION_PHASE_FINALIZING = 5;
     // The attempt has ended on this node.
     MIGRATION_PHASE_ENDED = 6;
+    // The VM runs on the destination, and a part of its memory is still on the source.
+    // Nothing can end this phase except for its completion, or the loss of the VM.
+    // FinalizeMigration and CancelMigration fail on both nodes, and TeardownVM on the
+    // source.
+    //
+    // WARNING: the client must not end the OpenVMM process of the source in this phase.
+    // OpenVMM cannot prevent this.
+    MIGRATION_PHASE_POST_COPY = 7;
 }
 
 enum MigrationResult {
@@ -1624,6 +1658,21 @@ message MigrationStatus {
     // Set on both nodes when the VM runs again. Not set if the VM was paused
     // before the migration, or if the nodes lost their connection.
     optional MigrationBlackoutTime blackout_time = 11;
+    // Set if the VM can run on the destination before all of its memory has arrived.
+    optional MigrationPostCopyStatus post_copy = 12;
+}
+
+// The memory that is missing on the destination. A page has 4096 bytes. OpenVMM updates
+// the values at most once per second, and when the transfer ends.
+message MigrationPostCopyStatus {
+    // The pages that were missing at first.
+    uint64 initial_missing_pages = 1;
+    // The pages that are still missing. On the source, the ones that it has not sent.
+    uint64 missing_pages = 2;
+    // The pages that the VM or a device had to wait for.
+    uint64 requested_pages = 3;
+    // How long pages were missing until this update.
+    uint64 duration_ms = 4;
 }
 
 // How long no virtual processor could run. This is only information. The nodes
@@ -1692,6 +1741,9 @@ enum MigrationErrorReason {
     // The VM ran on the destination before all of its memory had arrived, and the rest
     // cannot arrive any more. The VM is lost: neither node can continue it. The items
     // name the cause.
+    //
+    // If only the source reports this, the VM can still run on the destination: the
+    // connection can fail directly after the last memory has arrived.
     MIGRATION_ERROR_REASON_PAGES_LOST = 20;
 
     // ----- A call was rejected, and had no effect -----
@@ -1806,6 +1858,10 @@ enum MigrationEventKind {
     MIGRATION_EVENT_KIND_ENDED = 8;
     // The VM continues on the destination. Only reported on the source.
     MIGRATION_EVENT_KIND_PEER_BLACKOUT_ENDED = 9;
+    // The VM can run on the destination as soon as its state is there, although a part of
+    // its memory is missing. TRANSFER_ENDED then usually follows after the end of the
+    // blackout. See MigrationPostCopyStatus.
+    MIGRATION_EVENT_KIND_POST_COPY_STARTED = 10;
 }
 
 message MigrationEvent {

@@ -84,7 +84,8 @@ const UNITS_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long it can take until nobody waits for the missing pages of a VM that is lost.
 const GIVE_UP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long the end of an attempt waits until the source knows that the VM runs.
+/// How long the end of an attempt waits until the source knows that the VM runs. The source
+/// does not need this information if it had sent everything before the VM started.
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Runs the destination until the VM stays on this node, or until it cannot run
@@ -94,6 +95,8 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         request,
         mut cancel,
         reports,
+        // The VM worker has used it for `closable_memory`.
+        userfaultfd: _,
     } = params;
     let Owner {
         requests: owner,
@@ -376,11 +379,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::ReportPostCopyStarted => {
                     let receiver = page_receiver.as_ref().expect("it sent the event");
-                    let MissingPages { pages, .. } = receiver.missing_pages();
+                    let pages = receiver.missing_at_start();
                     tracing::info!(pages, "the VM can use its memory, but pages are missing");
-                    session.event(MigrationEventKind::PostCopyStarted {
-                        missing_pages: pages,
-                    });
+                    session.post_copy_started(pages, receiver.missing_pages_query());
                 }
                 DestinationAction::GiveUp => {
                     let receiver = page_receiver.as_ref().expect("pages are missing");
@@ -390,16 +391,18 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::Finish(outcome) => destination.finish(outcome),
                 DestinationAction::Complete => {
-                    let sent = outbox.as_ref().map(|outbox| outbox.flushed());
-                    operations.start(async {
-                        let _ = CancelContext::new()
-                            .with_timeout(NOTIFY_TIMEOUT)
-                            .until_cancelled(async {
-                                if let Some(sent) = sent {
-                                    sent.await
-                                }
-                            })
-                            .await;
+                    let sent = outbox.as_ref().map(|outbox| outbox.settled());
+                    let receiver = page_receiver.as_ref();
+                    let limit = match receiver.is_some_and(|r| r.missing_at_start() != 0) {
+                        // Without this knowledge, the source reports that the VM is lost.
+                        true => session.timeouts().step.max(NOTIFY_TIMEOUT),
+                        false => NOTIFY_TIMEOUT,
+                    };
+                    operations.start(async move {
+                        if let Some(sent) = sent {
+                            let mut limit = CancelContext::new().with_timeout(limit);
+                            let _ = limit.until_cancelled(sent).await;
+                        }
                         Ok(Completed::Event(DestinationEvent::Completed))
                     });
                 }
@@ -536,7 +539,7 @@ impl DestinationIo {
     ) -> DestinationEvent {
         if result.is_none() {
             self.error.record(match vm_ran {
-                true => pages_lost(error),
+                true => pages_lost(Role::Destination, error),
                 false => error,
             });
         }
@@ -568,8 +571,7 @@ impl DestinationIo {
                 TransferResult::Ended(error)
             }
         };
-        self.session
-            .event(MigrationEventKind::TransferEnded(result));
+        self.session.transfer_ended(result);
     }
 
     async fn connect(
@@ -665,9 +667,9 @@ impl DestinationIo {
 
     async fn open_channels(&self) -> Result<Completed, MigrationError> {
         let post_copy = self.required_features.lock().contains(&POST_COPY);
+        let memory = self.closable_memory.lock().take();
         if post_copy {
             // This precedes the first page, because nothing could be closed later.
-            let memory = self.closable_memory.lock().take();
             let memory = memory.expect("the feature is supported").close().await?;
             *self.closed_memory.lock() = Some(memory);
         }

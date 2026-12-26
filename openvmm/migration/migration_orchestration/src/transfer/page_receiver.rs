@@ -244,9 +244,23 @@ impl PageReceiver {
         done
     }
 
+    /// Returns how many pages were missing when the memory could be used. Some of them can
+    /// already have arrived.
+    pub fn missing_at_start(&self) -> u64 {
+        self.shared.missing_at_start.load(Ordering::Relaxed)
+    }
+
     /// Returns what is missing now.
     pub fn missing_pages(&self) -> openvmm_defs::migration::MissingPages {
         self.shared.missing_pages()
+    }
+
+    /// Returns a function for the progress of the missing pages.
+    pub fn missing_pages_query(
+        &self,
+    ) -> impl 'static + Fn() -> Option<openvmm_defs::migration::MissingPages> + Send {
+        let shared = Arc::downgrade(&self.shared);
+        move || Some(shared.upgrade()?.missing_pages())
     }
 }
 

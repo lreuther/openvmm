@@ -36,7 +36,8 @@ use vmservice::MigrationNotReadyAction;
     0  the command succeeded, or the VM moved\n  \
     1  the command failed. \"status\" shows the state of the VM\n  \
     3  the VM did not move, and stays on the source\n  \
-    4  an operator must decide where the VM runs")]
+    4  an operator must decide where the VM runs\n  \
+    5  the VM is lost. Only possible with \"--not-ready post-copy\"")]
 pub struct Cli {
     #[clap(subcommand)]
     command: Command,
@@ -70,6 +71,10 @@ enum Command {
         /// Do not check that each page of the guest memory arrives
         #[clap(long)]
         no_verify_pages: bool,
+        /// Let the source use "--not-ready post-copy". If a node or the connection fails
+        /// before all memory has arrived, the VM is lost
+        #[clap(long)]
+        allow_post_copy: bool,
     },
     /// Move the VM of this node
     Source {
@@ -143,6 +148,10 @@ struct MemoryOptions {
     /// Do not stop the VM if the rest of its memory needs more than this time
     #[clap(long, value_name = "MS")]
     max_transfer_ms: Option<u32>,
+    /// With "--not-ready post-copy": do not stop the VM if memory would be missing on
+    /// the destination for more than this time
+    #[clap(long, value_name = "MS")]
+    max_post_copy_ms: Option<u32>,
     /// Write a warning to the log of both nodes if the VM did not run for longer than
     /// this time
     #[clap(long, value_name = "MS")]
@@ -158,6 +167,9 @@ enum NotReady {
     StartBlackout,
     /// Continue the VM on this node
     Abort,
+    /// Run the VM on the destination before all of its memory has arrived. If a node or
+    /// the connection fails before that, the VM is lost
+    PostCopy,
 }
 
 impl MemoryOptions {
@@ -166,6 +178,7 @@ impl MemoryOptions {
             None => MigrationNotReadyAction::Unspecified,
             Some(NotReady::StartBlackout) => MigrationNotReadyAction::StartBlackout,
             Some(NotReady::Abort) => MigrationNotReadyAction::Abort,
+            Some(NotReady::PostCopy) => MigrationNotReadyAction::PostCopy,
         };
         vmservice::MigrationReadinessPolicy {
             target_transfer_ms: self.target_ms,
@@ -174,6 +187,7 @@ impl MemoryOptions {
             not_ready_action: action as i32,
             max_transfer_ms: self.max_transfer_ms,
             blackout_warning_ms: self.blackout_warning_ms,
+            max_post_copy_ms: self.max_post_copy_ms,
         }
     }
 }
@@ -258,6 +272,8 @@ pub enum Verdict {
     NotMoved,
     /// An operator must decide where the VM runs.
     Undecided,
+    /// The VM cannot continue on any node.
+    Lost,
 }
 
 impl Verdict {
@@ -268,6 +284,7 @@ impl Verdict {
             Self::Done => 0,
             Self::NotMoved => 3,
             Self::Undecided => 4,
+            Self::Lost => 5,
         }
     }
 }
@@ -293,6 +310,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             vm,
             timeouts,
             no_verify_pages,
+            allow_post_copy,
         } => {
             let vmm = Vmm::new(driver, &endpoint);
             let limits = TcpStreamLimits::default();
@@ -300,6 +318,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             print(&format!("listening on {}", listener.local_addr()));
             let options = vmservice::MigrationDestinationOptions {
                 verify_received_pages: no_verify_pages.then_some(false),
+                allow_post_copy,
             };
             let config = vm.config()?;
             workflow::run_destination(driver, &vmm, &listener, config, timeouts, options, print)
@@ -395,6 +414,9 @@ fn describe_status(properties: &vmservice::PropertiesVmResponse) -> String {
         ("vm_has_run", status.vm_has_run.to_string()),
     ] {
         text += &format!("\n{name}: {value}");
+    }
+    if let Some(memory) = &status.post_copy {
+        text += &format!("\n{}", workflow::describe_missing_memory(memory));
     }
     if let Some(time) = &status.blackout_time {
         text += &format!("\n{}", workflow::describe_blackout(time));

@@ -36,6 +36,9 @@ use vmservice::start_migration_request::Role;
 /// How long the connections for the migration can take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+const VM_IS_LOST: &str = "the VM is lost. Start it again. Its disks are in the same state as \
+                          after a power failure";
+
 /// What the workflow needs from OpenVMM.
 pub(crate) trait Node {
     async fn check_support(&self) -> anyhow::Result<()>;
@@ -149,6 +152,9 @@ impl<'a, N: Node> Attempt<'a, N> {
         while !self.has_ended() {
             self.wait().await?;
         }
+        if let Some(memory) = &self.status.post_copy {
+            (self.print)(&describe_missing_memory(memory));
+        }
         if let Some(time) = &self.status.blackout_time {
             (self.print)(&describe_blackout(time));
         }
@@ -172,6 +178,13 @@ impl<'a, N: Node> Attempt<'a, N> {
             )
     }
 
+    /// Whether the VM ran on the destination, and the node does not have, or does not
+    /// know of, the complete memory.
+    fn pages_are_lost(&self) -> bool {
+        let error = self.status.error.as_ref();
+        error.is_some_and(|error| error.reason() == vmservice::MigrationErrorReason::PagesLost)
+    }
+
     fn describe_failure(&self) -> String {
         match &self.status.error {
             Some(error) => describe_error(error),
@@ -188,6 +201,18 @@ pub(crate) fn describe_blackout(time: &vmservice::MigrationBlackoutTime) -> Stri
         text += &format!(" (± {:.1} ms)", ms(time.uncertainty_us));
     }
     text
+}
+
+/// Describes the memory that was missing when the VM could run on the destination.
+pub(crate) fn describe_missing_memory(memory: &vmservice::MigrationPostCopyStatus) -> String {
+    let mib = |pages| pages as f64 / 256.0;
+    format!(
+        "missing memory: {:.1} MiB at first, {:.1} MiB after {} ms. The VM waited for {} pages",
+        mib(memory.initial_missing_pages),
+        mib(memory.missing_pages),
+        memory.duration_ms,
+        memory.requested_pages,
+    )
 }
 
 /// The options of the source.
@@ -239,6 +264,14 @@ pub(crate) async fn run_source(
         Decision::Nothing => {}
         Decision::Stop => node.finalize(id, Action::Stop).await?,
         Decision::Resume => node.finalize(id, Action::Resume).await?,
+        Decision::AskOperator if attempt.pages_are_lost() => {
+            print(
+                "The VM ran on the destination, and cannot continue on the source.\n\
+                 Find out with \"migration_client status\" on the destination whether it still\n\
+                 runs there. Then use \"migration_client finalize --action stop\" on the source",
+            );
+            return Ok(Verdict::Undecided);
+        }
         Decision::AskOperator => {
             print(
                 "The VM is stopped on the source, and it may run on the destination.\n\
@@ -253,6 +286,10 @@ pub(crate) async fn run_source(
     }
     // Shows the events that the action caused.
     attempt.wait_for_end().await?;
+    if matches!(outcome, Some(Outcome::Lost { .. })) {
+        print(VM_IS_LOST);
+        return Ok(Verdict::Lost);
+    }
     let moved = matches!(outcome, Some(Outcome::Moved));
     if attempt.vm_is_lost() && !moved {
         print("the source lost the VM, and it does not run on the destination");
@@ -330,7 +367,9 @@ async fn receive_outcome(link: &mut Link, timeout: Duration, print: Print<'_>) -
         Ok(Message::Finished(outcome)) => {
             match &outcome {
                 Outcome::Moved => {}
-                Outcome::NeverRan { error } | Outcome::Unknown { error } => {
+                Outcome::NeverRan { error }
+                | Outcome::Unknown { error }
+                | Outcome::Lost { error } => {
                     print(&format!("destination: {error}"));
                 }
             }
@@ -392,6 +431,11 @@ pub(crate) async fn run_destination(
             print(&error);
             print("the VM may have run on the destination");
             Verdict::Undecided
+        }
+        Outcome::Lost { error } => {
+            print(&error);
+            print(VM_IS_LOST);
+            Verdict::Lost
         }
     })
 }
@@ -517,7 +561,9 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
         };
     }
     let error = error.to_string();
-    if attempt.has(MigrationEventKind::BlackoutEnded) {
+    if attempt.pages_are_lost() {
+        Outcome::Lost { error }
+    } else if attempt.has(MigrationEventKind::BlackoutEnded) {
         Outcome::Moved
     } else if attempt.status.vm_has_run {
         Outcome::Unknown { error }
@@ -546,6 +592,8 @@ mod tests {
         /// The result of RESUME, and what the status shows afterwards.
         resume: Option<(Result<(), CallError>, Vec<MigrationEventKind>)>,
         vm_has_run: bool,
+        /// The status after RESUME, if it is not the usual one.
+        resumed: Option<vmservice::MigrationStatus>,
         /// The process ends when it is asked to run the VM.
         dies: bool,
         /// The number of requests to run the VM that do not arrive.
@@ -685,7 +733,7 @@ mod tests {
             state.dead = self.dies;
             ended.vm_has_run = self.vm_has_run;
             let (result, events) = self.resume.clone().unwrap();
-            state.push(&events, &ended);
+            state.push(&events, self.resumed.as_ref().unwrap_or(&ended));
             result
         }
     }
@@ -846,6 +894,36 @@ mod tests {
         destination.dies = true;
         let nodes = [FakeNode::source_waits(), destination];
         check(&driver, nodes, undecided, [&[], &["resume"]]).await;
+    }
+
+    /// The connection was lost before all memory had arrived.
+    #[async_test]
+    async fn lost_vm_runs_nowhere(driver: DefaultDriver) {
+        let lost_pages = |phase| {
+            let mut status = failed(phase);
+            status.vm_has_run = true;
+            let error = status.error.as_mut().unwrap();
+            error.reason = vmservice::MigrationErrorReason::PagesLost as i32;
+            status
+        };
+        let source = || {
+            let events = [BlackoutStarted, PostCopyStarted, TransferEnded];
+            FakeNode::started(&events, lost_pages(MigrationPhase::AwaitingFinalize))
+        };
+        let mut destination = FakeNode::destination(
+            Err(call_error("lost")),
+            &[BlackoutEnded, TransferEnded, Ended],
+        );
+        destination.resumed = Some(lost_pages(MigrationPhase::Ended));
+        let nodes = [source(), destination];
+        let calls: [&[&str]; 2] = [&["stop"], &["resume", "stop"]];
+        check(&driver, nodes, [Verdict::Lost; 2], calls).await;
+        // The connection failed directly after the last memory.
+        let nodes = [
+            source(),
+            FakeNode::destination(Ok(()), &[BlackoutEnded, TransferEnded, Ended]),
+        ];
+        check(&driver, nodes, [Verdict::Done; 2], [&["stop"], &["resume"]]).await;
     }
 
     #[async_test]
