@@ -84,6 +84,9 @@ pub trait HvlitePartition: Any + Inspect + Send + Sync + RequestYield {
     /// See [`Partition::supports_missing_pages`].
     fn supports_missing_pages(&self) -> bool;
 
+    /// See [`Partition::hypervisor_accessed_pages`].
+    fn hypervisor_accessed_pages(&self) -> anyhow::Result<Vec<u64>>;
+
     /// See [`Partition::prevent_vp_entry`].
     fn prevent_vp_entry(&self);
 
@@ -244,6 +247,11 @@ where
 
     fn supports_missing_pages(&self) -> bool {
         Partition::supports_missing_pages(self)
+    }
+
+    fn hypervisor_accessed_pages(&self) -> anyhow::Result<Vec<u64>> {
+        Partition::hypervisor_accessed_pages(self)
+            .context("failed to find the pages that the hypervisor uses")
     }
 
     fn prevent_vp_entry(&self) {

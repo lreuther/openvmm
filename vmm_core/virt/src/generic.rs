@@ -621,6 +621,15 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
         false
     }
 
+    /// Returns the numbers of the guest pages that the hypervisor itself accesses when
+    /// the state of this partition is restored, or when a VP starts. Such an access can
+    /// block other VPs, too. The guest chooses the pages, so they can be no RAM.
+    ///
+    /// The VPs must have stopped.
+    fn hypervisor_accessed_pages(&self) -> Result<Vec<u64>, Self::Error> {
+        Ok(Vec::new())
+    }
+
     /// Lets no VP access guest memory any more, forever. This is for a VM that is lost,
     /// before accesses to a part of its memory start to fail.
     ///
