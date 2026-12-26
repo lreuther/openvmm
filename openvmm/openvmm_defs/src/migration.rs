@@ -55,6 +55,9 @@ pub struct ReadinessPolicy {
     pub not_ready_action: NotReadyAction,
     /// The attempt ends if a limit is reached, and the rest needs longer.
     pub max_transfer: Option<Duration>,
+    /// Both nodes write a warning to the log if the VM did not run for longer than
+    /// this. This has no other effect.
+    pub blackout_warning: Duration,
 }
 
 impl Default for ReadinessPolicy {
@@ -65,6 +68,8 @@ impl Default for ReadinessPolicy {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            // The TCP connections of the guest can break after about this time.
+            blackout_warning: Duration::from_secs(8),
         }
     }
 }

@@ -5,6 +5,7 @@
 
 use crate::clock::HostTime;
 use inspect::Inspect;
+use openvmm_defs::migration::BlackoutTime;
 use parking_lot::Mutex;
 use std::fmt::Write;
 use std::time::Duration;
@@ -72,6 +73,26 @@ impl Timeline {
             let _ = write!(text, "{separator}{} {ms:.1} ms", entry.name);
         }
         text
+    }
+
+    /// Writes a warning if the VM did not run for longer than `limit`. `start` and
+    /// `end` are the times of the blackout on this node.
+    pub fn check_blackout(
+        &self,
+        time: BlackoutTime,
+        limit: Duration,
+        start: HostTime,
+        end: HostTime,
+    ) {
+        if Duration::from_micros(time.duration_us) > limit {
+            tracing::warn!(
+                duration_us = time.duration_us,
+                uncertainty_us = time.uncertainty_us,
+                ?limit,
+                critical_path = self.critical_path(start, end),
+                "the VM did not run for a long time"
+            );
+        }
     }
 }
 

@@ -271,6 +271,7 @@ mod tests {
             max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
+            blackout_warning: ms(8000),
         }
     }
 
