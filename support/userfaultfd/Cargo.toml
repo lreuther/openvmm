@@ -1,0 +1,19 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "userfaultfd"
+edition.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+nix = { workspace = true, features = ["ioctl"] }
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sparse_mmap.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

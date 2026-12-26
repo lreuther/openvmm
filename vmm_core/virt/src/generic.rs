@@ -30,6 +30,7 @@ use std::convert::Infallible;
 use std::fmt::Debug;
 use std::future::Future;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -400,6 +401,9 @@ pub struct PartitionConfig<'a> {
 /// backing commit lazily-backed pages and opportunistically widen the mapped
 /// range to a large page (soft large pages), while the backend keeps the final
 /// per-page safety decision over the returned range.
+///
+/// During a migration, the content of a page can still be on its way. The backing
+/// then lets the VP wait.
 pub trait ResolveMemoryFault: Send + Sync {
     /// Prepares backing for the faulting range `fault` and returns the GPA range
     /// the partition should map.
@@ -415,7 +419,19 @@ pub trait ResolveMemoryFault: Send + Sync {
         &self,
         fault: MemoryRange,
         write: bool,
-    ) -> Result<MemoryRange, GuestMemoryBackingError>;
+    ) -> Result<FaultResolution, GuestMemoryBackingError>;
+}
+
+/// How to continue after a memory-access fault.
+pub enum FaultResolution {
+    /// Map this range.
+    Map(MemoryRange),
+    /// The content of the page has not arrived. When this completes, the VP can
+    /// repeat the access, which can fault again. The VP can also repeat it earlier,
+    /// for example after a stop.
+    Wait(Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// The content will never arrive. The VP must not continue.
+    Lost,
 }
 
 /// Trait for a prototype partition, one that is partially created but still

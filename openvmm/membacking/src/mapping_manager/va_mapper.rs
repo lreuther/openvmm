@@ -36,6 +36,10 @@
 //! time instead: it stays read-write (the build-time populate cannot access a
 //! read-only mapping) and its per-window first-fault bitmap starts fully set, so
 //! `resolve` treats every window as already attempted.
+//!
+//! The RAM of a VM that arrives from another node can be closed at first, because
+//! its content is still missing. The [`missing_pages`] then decide about each fault
+//! in RAM, until everything is open.
 
 // Soft large pages are a Windows-only optimization; other targets get an
 // uninhabited stub with the same interface (`SoftLp::new` returns `None`) so the
@@ -55,6 +59,8 @@ use super::manager::MappingRequest;
 use super::manager::MemoryPolicy;
 use super::ram_plug_state::RamPlugState;
 use crate::RemoteProcess;
+use crate::missing_pages;
+use crate::missing_pages::MissingPagesError;
 use futures::FutureExt;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
@@ -85,10 +91,12 @@ use parking_lot::Mutex;
 use sparse_mmap::SparseMapping;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use thiserror::Error;
+use virt::FaultResolution;
 use virt::ResolveMemoryFault;
 #[cfg(windows)]
 use windows_sys::Win32::System::Memory::PAGE_READONLY;
@@ -108,6 +116,10 @@ struct UnexpectedPageFault;
 #[derive(Debug, Error)]
 #[error("hugetlb RAM is unplugged")]
 struct UnpluggedHugetlb;
+
+#[derive(Debug, Error)]
+#[error("the content of the page did not arrive")]
+struct LostPage;
 
 /// The role of a [`VaMapper`].
 ///
@@ -286,6 +298,19 @@ struct MapperInner {
     /// Fixed backing capability for persistent user and kernel page locks.
     /// This does not describe current page access or I/O policy.
     supports_locking: bool,
+    /// Set if this mapping was closed, because the content of its pages arrives
+    /// later. This decides about all faults in RAM until everything is open.
+    missing_pages: MissingPagesSlot,
+}
+
+/// See [`missing_pages`].
+#[derive(Default)]
+struct MissingPagesSlot(OnceLock<Arc<missing_pages::Core>>);
+
+impl std::fmt::Debug for MissingPagesSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MissingPagesSlot").finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -1320,6 +1345,7 @@ impl VaMapper {
             fault_send,
             published: AtomicBool::new(false),
             supports_locking,
+            missing_pages: Default::default(),
         });
 
         // Spawn the mapper thread *before* the AddMapper RPC. The manager
@@ -1384,6 +1410,53 @@ impl VaMapper {
     /// This callback does not select or change the backing's IO policy.
     pub(crate) fn install_host_access(&self, host_access: Arc<dyn virt::PartitionHostAccess>) {
         self.inner.mappings.install_host_access(host_access);
+    }
+
+    /// Removes all pages from this mapping. The memory object keeps their content.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn decommit(&self, range: MemoryRange) -> std::io::Result<()> {
+        let (start, len) = (range.start() as usize, range.len() as usize);
+        self.inner.mapping.decommit(start, len)
+    }
+
+    /// Lets the memory object contain each page of the range.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn populate(&self, range: MemoryRange) -> std::io::Result<()> {
+        for page in (range.start()..range.end()).step_by(hvdef::HV_PAGE_SIZE as usize) {
+            let result = self.inner.mapping.read_at(page as usize, &mut [0]);
+            result.map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn protect(&self, range: MemoryRange, protection: u32) -> std::io::Result<()> {
+        let (start, len) = (range.start() as usize, range.len() as usize);
+        self.inner.mapping.protect(start, len, protection)
+    }
+
+    /// Lets the soft large pages change the access to the RAM never again.
+    #[cfg(windows)]
+    pub(crate) fn end_soft_large_pages(&self, range: MemoryRange) {
+        let index = self.inner.mappings.read();
+        let mappings = index.views.iter();
+        for (_, props) in mappings.filter(|(mapping, _)| mapping.overlaps(&range)) {
+            if let Some(soft_lp) = &props.soft_lp {
+                soft_lp.set_all_raised();
+            }
+        }
+    }
+
+    /// Lets `core` decide about all faults in RAM. The mapping must be closed.
+    pub(crate) fn set_missing_pages(&self, core: Arc<missing_pages::Core>) {
+        let result = self.inner.missing_pages.0.set(core);
+        assert!(result.is_ok(), "the mapping is closed only once");
+    }
+
+    /// Returns the missing pages until everything is open.
+    fn missing_pages(&self) -> Option<&Arc<missing_pages::Core>> {
+        let core = self.inner.missing_pages.0.get()?;
+        (!core.is_open()).then_some(core)
     }
 
     /// Returns the length of the VA reservation in bytes.
@@ -1496,7 +1569,7 @@ unsafe impl GuestMemoryAccess for VaMapper {
         address: u64,
         len: usize,
     ) -> Option<CacheMapping> {
-        if self.inner.mappings.host_access().is_some() {
+        if self.inner.mappings.host_access().is_some() || self.missing_pages().is_some() {
             return None;
         }
         let end = address
@@ -1545,6 +1618,19 @@ unsafe impl GuestMemoryAccess for VaMapper {
         bitmap_failure: bool,
     ) -> PageFaultAction {
         assert!(!bitmap_failure, "bitmaps are not used");
+
+        // This holds no lock while it waits. On Linux, the kernel lets the thread wait,
+        // so it only gets here if the page is lost.
+        if let Some(missing) = self.missing_pages()
+            && let Some(result) = missing.host_fault(address, len)
+        {
+            let error = match result {
+                Ok(true) => return PageFaultAction::Retry,
+                Ok(false) => PageFaultError::new(GuestMemoryErrorKind::Other, LostPage),
+                Err(err) => PageFaultError::new(GuestMemoryErrorKind::Other, err),
+            };
+            return PageFaultAction::Fail(error);
+        }
 
         // Soft large pages (Windows): THP-eligible ranges on the primary mapper
         // are committed/mapped read-only, so the first *write* traps here (reads
@@ -1649,13 +1735,32 @@ impl ResolveMemoryFault for VaMapper {
         &self,
         fault: MemoryRange,
         write: bool,
-    ) -> Result<MemoryRange, GuestMemoryBackingError> {
+    ) -> Result<FaultResolution, GuestMemoryBackingError> {
         if fault.end() > self.inner.mapping.len() as u64 {
             return Err(GuestMemoryBackingError::new(
                 GuestMemoryErrorKind::OutOfRange,
                 fault.start(),
                 UnexpectedPageFault,
             ));
+        }
+
+        if let Some(missing) = self.missing_pages() {
+            let failed = |err: MissingPagesError| {
+                GuestMemoryBackingError::new(GuestMemoryErrorKind::Other, fault.start(), err)
+            };
+            if let Some(access) = missing.access(fault.start()) {
+                return Ok(match access.map_err(failed)? {
+                    // The rest of the window can contain missing pages.
+                    missing_pages::Access::Retry => FaultResolution::Map(fault),
+                    missing_pages::Access::Wait => {
+                        let (missing, gpa) = (missing.clone(), fault.start());
+                        FaultResolution::Wait(Box::pin(async move {
+                            missing.wait(gpa).await;
+                        }))
+                    }
+                    missing_pages::Access::Fail => FaultResolution::Lost,
+                });
+            }
         }
 
         // Hold the mapping-index read lock across the fault resolution. This only
@@ -1695,10 +1800,11 @@ impl ResolveMemoryFault for VaMapper {
                     range.start(),
                     range.end() - 1,
                 )
+                .map(FaultResolution::Map)
                 .map_err(|err| {
                     GuestMemoryBackingError::new(GuestMemoryErrorKind::Other, fault.start(), err)
                 }),
-            None => Ok(fault),
+            None => Ok(FaultResolution::Map(fault)),
         }
     }
 }
@@ -1805,6 +1911,7 @@ mod tests {
                 fault_send,
                 published: AtomicBool::new(true),
                 supports_locking: config.supports_locking,
+                missing_pages: Default::default(),
             }),
             id: MapperId(0),
             process: None,

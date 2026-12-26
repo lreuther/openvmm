@@ -17,6 +17,7 @@ use inspect_counters::Counter;
 use std::convert::Infallible;
 use std::future::poll_fn;
 use std::mem::offset_of;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use thiserror::Error;
@@ -25,6 +26,9 @@ use virt::StopVp;
 use virt::VpHaltReason;
 use virt::io::CpuIo;
 use zerocopy::IntoBytes;
+
+/// See [`FaultResolution::Wait`](virt::FaultResolution::Wait).
+pub(crate) type PageWait = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 #[derive(Debug, Default, Inspect)]
 pub(crate) struct ExitStats {
@@ -225,12 +229,16 @@ impl<'a> WhpProcessor<'a> {
 
     pub(crate) async fn run_vp(
         &mut self,
-        stop: StopVp<'_>,
+        mut stop: StopVp<'_>,
         dev: &impl CpuIo,
     ) -> Result<Infallible, VpHaltReason> {
         tracing::trace!(vtl = ?self.state.active_vtl, "current vtl");
         let mut last_waker = None;
         loop {
+            // After a stop, the guest repeats the access, and faults again.
+            if let Some(wait) = self.state.page_wait.take() {
+                stop.until_stop(wait).await?;
+            }
             self.inner.interrupt.maybe_yield().await;
             poll_fn(|cx| {
                 stop.check()?;
@@ -510,6 +518,7 @@ mod x86 {
     use hvdef::Vtl;
     use memory_range::MemoryRange;
     use thiserror::Error;
+    use virt::FaultResolution;
     use virt::LateMapVtl0MemoryPolicy;
     use virt::VpHaltReason;
     use virt::io::CpuIo;
@@ -532,6 +541,10 @@ mod x86 {
     #[derive(Debug, Error)]
     #[error("accessing deferred ram by VTL 2")]
     struct DeferredRamAccess;
+
+    #[derive(Debug, Error)]
+    #[error("the content of the page at {0:#x} did not arrive")]
+    struct LostPage(u64);
 
     // HACK: on certain machines, Windows booting from the PCAT BIOS spams these
     // MSRs during boot.
@@ -731,7 +744,14 @@ mod x86 {
                         let write =
                             access.AccessInfo.AccessType() == whp::abi::WHvMemoryAccessWrite;
                         match resolver.resolve(fault, write) {
-                            Ok(resolved) if resolved.len() > fault.len() => {
+                            Ok(FaultResolution::Wait(wait)) => {
+                                self.state.page_wait = Some(wait);
+                                return Ok(());
+                            }
+                            Ok(FaultResolution::Lost) => {
+                                return Err(dev.fatal_error(LostPage(access.Gpa).into()));
+                            }
+                            Ok(FaultResolution::Map(resolved)) if resolved.len() > fault.len() => {
                                 // The resolver widened to a soft large page but
                                 // only knows RAM-region granularity, so confirm
                                 // the whole widened range is uniform RAM here (no
@@ -749,7 +769,7 @@ mod x86 {
                                     populate.SizeInBytes = resolved.len();
                                 }
                             }
-                            Ok(_) => {}
+                            Ok(FaultResolution::Map(_)) => {}
                             Err(err) => {
                                 tracelimit::warn_ratelimited!(
                                     gpa = access.Gpa,

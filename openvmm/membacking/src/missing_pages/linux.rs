@@ -1,0 +1,181 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! The guest view on Linux.
+//!
+//! An access to a page that is not open waits in the kernel. This is the same for
+//! the processors, for the threads of this process, and for the kernel itself. The
+//! fault reader learns of it, and opens the page or requests it.
+
+use super::Access;
+use super::Core;
+use super::GuestView;
+use crate::mapping_manager::VaMapper;
+use memory_range::MemoryRange;
+use pal_event::Event;
+use std::io;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+use std::sync::Arc;
+use std::sync::Weak;
+use std::thread::JoinHandle;
+use userfaultfd::Userfaultfd;
+
+pub(crate) struct View {
+    uffd: Arc<Userfaultfd>,
+    /// The host address of the first guest page. The owner of the mapping also owns
+    /// this object.
+    base: usize,
+    /// Only exists until all pages are present.
+    install: Weak<VaMapper>,
+}
+
+impl View {
+    /// Closes the mapping of all RAM. Nobody may have used it.
+    pub fn close(
+        uffd: Userfaultfd,
+        guest: &VaMapper,
+        install: &Arc<VaMapper>,
+        ram: &[MemoryRange],
+    ) -> io::Result<Self> {
+        let base = guest.as_ptr() as usize;
+        for &range in ram {
+            // Pages that are mapped already would not fault.
+            guest.decommit(range)?;
+            let address = base + range.start() as usize;
+            // SAFETY: the mapper owns the mapping. All accesses go through `trycopy`,
+            // the kernel, or a lock whose creation does. They wait until the owner of
+            // the missing pages opens or poisons the page.
+            unsafe { uffd.register(address, range.len() as usize) }?;
+        }
+        Ok(Self {
+            uffd: Arc::new(uffd),
+            base,
+            install: Arc::downgrade(install),
+        })
+    }
+
+    fn address(&self, range: MemoryRange) -> (usize, usize) {
+        (self.base + range.start() as usize, range.len() as usize)
+    }
+
+    /// Returns a function that starts the thread that handles the faults.
+    pub fn reader(&self) -> impl FnOnce(Arc<Core>) -> io::Result<FaultReader> + use<> {
+        let (uffd, base) = (self.uffd.clone(), self.base);
+        move |core| {
+            let stop = Arc::new(Event::new());
+            let thread = std::thread::Builder::new()
+                .name("missing-pages".into())
+                .spawn({
+                    let stop = stop.clone();
+                    move || read_faults(&uffd, base, &core, &stop)
+                })?;
+            Ok(FaultReader {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+}
+
+impl GuestView for View {
+    fn activated(&self, ram: &[MemoryRange]) -> io::Result<()> {
+        // An access that came too early waits, although its event is processed.
+        for &range in ram {
+            let (address, len) = self.address(range);
+            self.uffd.wake(address, len)?;
+        }
+        Ok(())
+    }
+
+    fn open(&self, range: MemoryRange) -> io::Result<()> {
+        let (address, len) = self.address(range);
+        match self.uffd.open(address, len) {
+            // The memory object has a hole. Such a page is present, and contains zeros.
+            Err(error) if error.raw_os_error() == Some(libc::EFAULT) => {
+                let install = self.install.upgrade();
+                install.ok_or(error)?.populate(range)?;
+                self.uffd.open(address, len)
+            }
+            result => result,
+        }
+    }
+
+    fn release(&self, range: MemoryRange) -> io::Result<()> {
+        let (address, len) = self.address(range);
+        self.uffd.unregister(address, len)
+    }
+
+    fn poison(&self, range: MemoryRange) -> io::Result<()> {
+        let (address, len) = self.address(range);
+        self.uffd.poison(address, len)
+    }
+}
+
+/// The thread that handles the faults. Dropping this ends it.
+pub(crate) struct FaultReader {
+    stop: Arc<Event>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for FaultReader {
+    fn drop(&mut self) {
+        self.stop.signal();
+        let result = self.thread.take().expect("only dropped once").join();
+        if result.is_err() {
+            tracing::error!("the handler of the missing pages failed");
+        }
+    }
+}
+
+/// This must not use the guest view, or wait for anything except for events.
+fn read_faults(uffd: &Userfaultfd, base: usize, core: &Core, stop: &Event) {
+    let mut faults = Vec::new();
+    loop {
+        let mut poll =
+            [uffd.as_fd().as_raw_fd(), stop.as_fd().as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        // SAFETY: the array is valid for this call.
+        let result = unsafe { libc::poll(poll.as_mut_ptr(), poll.len() as libc::nfds_t, -1) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("cannot wait for page faults: {error}");
+        }
+        if poll[1].revents != 0 {
+            return;
+        }
+        faults.clear();
+        if let Err(error) = uffd.read(&mut faults) {
+            // Nobody else can wake the accessors.
+            panic!("cannot read page faults: {error}");
+        }
+        for fault in &faults {
+            let gpa = (fault.address - base) as u64;
+            match core.access(gpa) {
+                // The kernel lets the access wait. A repeated event has no effect.
+                Some(Ok(Access::Retry | Access::Wait)) => {}
+                // A lost page is poisoned after this, which ends the wait.
+                Some(Ok(Access::Fail)) => {
+                    tracelimit::warn_ratelimited!(
+                        gpa,
+                        "guest memory is used too early or too late"
+                    );
+                }
+                Some(Err(error)) => {
+                    tracelimit::error_ratelimited!(
+                        gpa,
+                        error = &error as &dyn std::error::Error,
+                        "an access to guest memory cannot continue"
+                    );
+                }
+                None => unreachable!("only RAM is registered"),
+            }
+        }
+    }
+}

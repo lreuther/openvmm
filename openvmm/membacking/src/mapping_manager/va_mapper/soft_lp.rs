@@ -133,6 +133,13 @@ impl SoftLp {
         self.deferred_protect
     }
 
+    /// Records that somebody else makes all windows read-write. A later write then
+    /// does not change the protection, but still maps a complete window.
+    pub(super) fn set_all_raised(&self) {
+        let _guard = self.raise_lock.lock();
+        self.raised.set_all_raised();
+    }
+
     /// Resolves a guest fault against this mapping.
     ///
     /// The first *write* to a window raises it to read-write (a read is served
@@ -309,6 +316,12 @@ impl FirstFault {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         )
+    }
+
+    fn set_all_raised(&self) {
+        for word in &self.0 {
+            word.store(!0, Ordering::Release);
+        }
     }
 
     /// Returns whether `region` has been raised. Lock-free (`Acquire`), used as
