@@ -265,13 +265,14 @@ impl TestVm {
         driver: DefaultDriver,
         hv: &mut H,
         large_pages: bool,
+        hv1: bool,
     ) -> anyhow::Result<Self>
     where
         H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
     {
         let (fixture, mut manager) = new_ram(driver, large_pages).await?;
         let memory = manager.client().guest_memory().await?;
-        let (partition, binders) = fixture.build_with_vps(hv, false)?;
+        let (partition, binders) = fixture.build_with_vps(hv, hv1)?;
         let partition = Arc::new(partition);
         // A migration also closes the memory of a complete VM.
         let (missing, requests) = close_ram(&mut manager, &partition).await?;
@@ -361,9 +362,7 @@ impl TestVm {
                 anyhow::bail!("a VP saw the old content {number:#x}");
             }
             let counts = [counter(results(1))?, counter(results(2))?];
-            if numbers.iter().all(|&number| number == NEW)
-                && counts == [PAGES_PER_VP as u32; 2]
-            {
+            if numbers.iter().all(|&number| number == NEW) && counts == [PAGES_PER_VP as u32; 2] {
                 break;
             }
             anyhow::ensure!(start.elapsed() < TIMEOUT, "{counts:?} {numbers:x?}");
@@ -456,7 +455,7 @@ where
     H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
 {
     for large_pages in [false, true] {
-        let vm = TestVm::new(driver.clone(), hv, large_pages).await?;
+        let vm = TestVm::new(driver.clone(), hv, large_pages, false).await?;
         while_running(&vm.vps, || {
             vm.with_device(|| {
                 vm.install_requested(missing_pages().count())?;
@@ -481,7 +480,7 @@ async fn vps_stop_while_they_wait<H: Hypervisor>(
 where
     H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
 {
-    let vm = TestVm::new(driver, hv, true).await?;
+    let vm = TestVm::new(driver, hv, true, false).await?;
     let mut waiting = Vec::new();
     let mut longest = Duration::ZERO;
     for round in 0..20 {
@@ -523,9 +522,11 @@ async fn lost_pages_end_all_waits<H: Hypervisor>(
 where
     H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
 {
-    let vm = &TestVm::new(driver, hv, true).await?;
+    let vm = &TestVm::new(driver, hv, true, false).await?;
     let result = while_running(&vm.vps, || {
-        let waiting = (0..VPS).map(|_| vm.request()).collect::<anyhow::Result<Vec<_>>>()?;
+        let waiting = (0..VPS)
+            .map(|_| vm.request())
+            .collect::<anyhow::Result<Vec<_>>>()?;
         // A thread of this process waits, too, as a device can.
         std::thread::scope(|scope| {
             let gpa = page(DEVICE, 50) * PAGE;
@@ -557,4 +558,50 @@ where
         anyhow::ensure!(number == 0, "VP {vp} saw {number:#x}");
     }
     Ok(())
+}
+
+/// Lets a VP enable its VP assist page.
+#[cfg(target_os = "linux")]
+fn enable_vp_assist_page(gpa: u64) -> Vec<u8> {
+    let mut code = vec![0x31, 0xd2]; // xor edx, edx
+    code.push(0xb9); // mov ecx, msr
+    code.extend(hvdef::HV_X64_MSR_VP_ASSIST_PAGE.to_le_bytes());
+    code.push(0xb8); // mov eax, value
+    code.extend((gpa as u32 | 1).to_le_bytes());
+    code.extend([0x0f, 0x30]); // wrmsr
+    code.extend([0xeb, 0xfe]); // end: jmp end
+    code
+}
+
+#[cfg(target_os = "linux")]
+backend_test!(waiting_kernel_does_not_delay_the_stop, creates_partition, hv1: true, requires: [missing_pages, hv1]);
+/// The kernel itself writes the VP assist page. Nothing can interrupt this while the page
+/// is missing. The other VPs must stop nevertheless: if one of them accessed a lost page,
+/// this would end the process.
+#[cfg(target_os = "linux")]
+async fn waiting_kernel_does_not_delay_the_stop<H: Hypervisor>(
+    driver: DefaultDriver,
+    hv: &mut H,
+) -> anyhow::Result<()>
+where
+    H::Partition: 'static + Partition + PartitionMemoryMapper + Hv1,
+{
+    let vm = &TestVm::new(driver, hv, false, true).await?;
+    let assist_page = page(DEVICE, 1) * PAGE;
+    // The first VP, because the stop starts with it.
+    vm.memory
+        .write_at(CODE, &enable_vp_assist_page(assist_page))?;
+    while_running(&vm.vps, || {
+        let waiting = (0..VPS)
+            .map(|_| vm.request())
+            .collect::<anyhow::Result<Vec<_>>>();
+        let start = Instant::now();
+        // Without this, nothing would end the wait of the kernel.
+        vm.missing.give_up(&vm.prevent_entry)?;
+        tracing::info!(duration = ?start.elapsed(), ?waiting, "the pages are lost");
+        anyhow::ensure!(start.elapsed() < Duration::from_secs(2));
+        let kernel = waiting?.iter().any(|range| range.start() == assist_page);
+        anyhow::ensure!(kernel, "the kernel does not wait");
+        Ok(())
+    })?
 }

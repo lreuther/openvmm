@@ -91,6 +91,8 @@ pub enum CloseRamError {
 pub struct ClosableRam {
     guest: Arc<VaMapper>,
     mapping_manager: MappingManagerClient,
+    /// The RAM for which the operating system can use huge pages by itself.
+    transparent_hugepages: Vec<MemoryRange>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -107,7 +109,8 @@ impl ClosableRam {
         let install = self.mapping_manager.new_install_mapper().await;
         let install = install.map_err(CloseRamError::InstallView)?;
         let (send, requests) = mesh::channel();
-        let missing = MissingPages::close(ram, handling, self.guest, install, send);
+        let huge = self.transparent_hugepages;
+        let missing = MissingPages::close(ram, huge, handling, self.guest, install, send);
         Ok((missing.map_err(CloseRamError::Close)?, requests))
     }
 }
@@ -1080,6 +1083,11 @@ impl GuestMemoryManager {
             None => Ok(ClosableRam {
                 guest: self.va_mapper.clone(),
                 mapping_manager: self.mapping_manager.client().clone(),
+                transparent_hugepages: {
+                    let ram = self.guest_ram.iter();
+                    let huge = ram.filter(|ram| ram.transparent_hugepages);
+                    huge.flat_map(|ram| ram.ranges.iter().copied()).collect()
+                },
             }),
         }
     }

@@ -28,20 +28,28 @@ pub(crate) struct View {
     /// The host address of the first guest page. The owner of the mapping also owns
     /// this object.
     base: usize,
+    guest: Weak<VaMapper>,
     /// Only exists until all pages are present.
     install: Weak<VaMapper>,
+    /// Where the kernel can use huge pages afterwards.
+    huge_pages: Vec<MemoryRange>,
 }
 
 impl View {
     /// Closes the mapping of all RAM. Nobody may have used it.
     pub fn close(
         uffd: Userfaultfd,
-        guest: &VaMapper,
+        guest: &Arc<VaMapper>,
         install: &Arc<VaMapper>,
         ram: &[MemoryRange],
+        huge_pages: Vec<MemoryRange>,
     ) -> io::Result<Self> {
         let base = guest.as_ptr() as usize;
         for &range in ram {
+            // To use a huge page, the kernel removes the page tables of all mappings, and
+            // with them the information that a page is poisoned.
+            guest.allow_huge_pages(range, false)?;
+            install.allow_huge_pages(range, false)?;
             // Pages that are mapped already would not fault.
             guest.decommit(range)?;
             let address = base + range.start() as usize;
@@ -53,7 +61,9 @@ impl View {
         Ok(Self {
             uffd: RwLock::new(Some(Arc::new(uffd))),
             base,
+            guest: Arc::downgrade(guest),
             install: Arc::downgrade(install),
+            huge_pages,
         })
     }
 
@@ -75,6 +85,10 @@ impl View {
             }
             None => Ok(()),
         }
+    }
+
+    fn unregister(&self, range: MemoryRange) -> io::Result<()> {
+        self.change(range, |uffd, address, len| uffd.unregister(address, len))
     }
 
     /// Returns a function that starts the thread that handles the faults.
@@ -122,7 +136,16 @@ impl GuestView for View {
     }
 
     fn release(&self, range: MemoryRange) -> io::Result<()> {
-        self.change(range, |uffd, address, len| uffd.unregister(address, len))
+        self.unregister(range)?;
+        if let Some(guest) = self.guest.upgrade() {
+            for huge in &self.huge_pages {
+                let huge = huge.intersection(&range);
+                if !huge.is_empty() {
+                    guest.allow_huge_pages(huge, true)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn poison(&self, range: MemoryRange) -> io::Result<()> {
@@ -130,8 +153,8 @@ impl GuestView for View {
     }
 
     fn abandoned(&self, ram: &[MemoryRange]) -> io::Result<()> {
-        // This keeps the markers of the poisoned pages.
-        let result = ram.iter().try_for_each(|&range| self.release(range));
+        // This keeps the information that a page is poisoned.
+        let result = ram.iter().try_for_each(|&range| self.unregister(range));
         *self.uffd.write() = None;
         result
     }
@@ -190,12 +213,18 @@ fn read_faults(uffd: &Userfaultfd, base: usize, core: &Core, stop: &Event) {
             match core.access(gpa) {
                 // The kernel lets the access wait. A repeated event has no effect.
                 Some(Ok(Access::Retry | Access::Wait)) => {}
-                // A lost page is poisoned after this, which ends the wait.
                 Some(Ok(Access::Fail)) => {
                     tracelimit::warn_ratelimited!(
                         gpa,
                         "guest memory is used too early or too late"
                     );
+                    if let Err(error) = core.end_wait_for_lost_page(gpa) {
+                        tracelimit::error_ratelimited!(
+                            gpa,
+                            error = &error as &dyn std::error::Error,
+                            "an access to lost guest memory waits forever"
+                        );
+                    }
                 }
                 Some(Err(error)) => {
                     tracelimit::error_ratelimited!(

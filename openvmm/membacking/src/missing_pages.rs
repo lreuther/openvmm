@@ -178,12 +178,18 @@ pub(crate) struct Core {
     /// The missing pages of each block.
     left: Box<[AtomicU64]>,
     total: AtomicU64,
+    /// The blocks that somebody opens completely, or has opened.
+    releasing: Box<[AtomicBool]>,
     /// The blocks that are completely open.
     released: Box<[AtomicBool]>,
     /// The blocks with RAM that are not completely open.
     closed: AtomicUsize,
     view: Box<dyn GuestView>,
     phase: Mutex<Phase>,
+    /// After a loss: no processor accesses the guest view any more.
+    poisoning: AtomicBool,
+    /// After a loss: all missing pages are poisoned.
+    poisoned: AtomicBool,
     waiters: Mutex<Waiters>,
     requests: Mutex<Option<mesh::Sender<MemoryRange>>>,
     counters: Counters,
@@ -219,10 +225,13 @@ impl Core {
             states: PageStates::new(pages),
             left: (0..blocks).map(|_| AtomicU64::new(0)).collect(),
             total: AtomicU64::new(0),
+            releasing: (0..blocks).map(|_| AtomicBool::new(false)).collect(),
             released: (0..blocks).map(|_| AtomicBool::new(false)).collect(),
             closed: AtomicUsize::new(closed),
             view,
             phase: Mutex::new(Phase::Closed),
+            poisoning: AtomicBool::new(false),
+            poisoned: AtomicBool::new(false),
             waiters: Default::default(),
             requests: Mutex::new(Some(requests)),
             counters: Default::default(),
@@ -375,10 +384,15 @@ impl Core {
         Ok(result)
     }
 
+    /// `range` is a part of a block.
     fn open(&self, range: MemoryRange) -> Result<(), MissingPagesError> {
-        self.view
-            .open(range)
-            .map_err(|error| MissingPagesError::View(range, error))
+        let block = Block::containing(range.start()).index();
+        match self.view.open(range) {
+            Ok(()) => Ok(()),
+            // Somebody else opens the complete block at the same time.
+            Err(_) if self.releasing[block].load(Ordering::Acquire) => Ok(()),
+            Err(error) => Err(MissingPagesError::View(range, error)),
+        }
     }
 
     /// Opens a block that has no missing pages, unless this has happened already.
@@ -387,6 +401,7 @@ impl Core {
         if self.phase() != Phase::Active || self.left[block.index()].load(Ordering::Acquire) != 0 {
             return Ok(false);
         }
+        self.releasing[block.index()].store(true, Ordering::Release);
         for &ram in &self.ram {
             let part = ram.intersection(&block.range());
             if !part.is_empty() {
@@ -441,16 +456,17 @@ impl Core {
         let block = Block::containing(range.start());
         let page = block.pages(range).start;
         let is_missing = || self.states.missing(block, page / 64) & (1 << (page % 64)) != 0;
-        match self.phase() {
-            Phase::Closed => return Ok(Access::Fail),
-            Phase::Active => {}
-            Phase::Lost if is_missing() => return Ok(Access::Fail),
-            Phase::Lost => {}
+        let phase = self.phase();
+        if phase == Phase::Closed {
+            return Ok(Access::Fail);
         }
         // The window comes first. Otherwise, an installer could see it closed, and
-        // leave the page to somebody who has already looked.
+        // leave the page to somebody who has already looked. This also matters after a
+        // loss, because an installation can complete at the same time.
         let first = self.states.touch(block, page / RANGE_PAGES);
-        let access = if is_missing() {
+        let access = if is_missing() && phase == Phase::Lost {
+            Access::Fail
+        } else if is_missing() {
             self.counters.waits.fetch_add(1, Ordering::Relaxed);
             if self.states.request(block, page) {
                 self.counters.requested.fetch_add(1, Ordering::Relaxed);
@@ -544,15 +560,17 @@ impl Core {
     ///
     /// Afterwards, nobody waits for a page any more.
     pub fn give_up(&self, stop_processors: impl FnOnce()) -> Result<(), MissingPagesError> {
-        {
+        let first = {
             let mut phase = self.phase.lock();
-            if *phase == Phase::Lost {
-                return Ok(());
-            }
-            *phase = Phase::Lost;
+            std::mem::replace(&mut *phase, Phase::Lost) != Phase::Lost
+        };
+        if first {
+            *self.requests.lock() = None;
+            stop_processors();
+            self.poisoning.store(true, Ordering::SeqCst);
+        } else if self.poisoned.load(Ordering::Acquire) {
+            return Ok(());
         }
-        *self.requests.lock() = None;
-        stop_processors();
         let mut result = Ok(());
         for block in self.blocks() {
             for word in 0..BLOCK_PAGES / 64 {
@@ -566,7 +584,34 @@ impl Core {
             }
         }
         self.wake(MemoryRange::new(0..u64::MAX / PAGE_SIZE * PAGE_SIZE));
+        self.poisoned.store(result.is_ok(), Ordering::Release);
         result
+    }
+
+    /// An access waits for a page that is lost. It can have found the page missing before
+    /// the poison, and started to wait after it. Then nobody else would end the wait.
+    ///
+    /// Has no effect before the processors have stopped. The poison follows then.
+    #[cfg(target_os = "linux")]
+    fn end_wait_for_lost_page(&self, gpa: u64) -> io::Result<()> {
+        if !self.poisoning.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let page = gpa / PAGE_SIZE * PAGE_SIZE;
+        self.view.poison(MemoryRange::new(page..page + PAGE_SIZE))
+    }
+
+    /// After a loss, opens all pages that were missing, and have arrived. An installation
+    /// at the same time as the poison can leave such a page poisoned.
+    fn open_arrived_pages(&self) -> Result<(), MissingPagesError> {
+        for block in self.blocks() {
+            for word in 0..BLOCK_PAGES / 64 {
+                for run in word_runs(word, self.states.arrived(block, word)) {
+                    self.open(page_range(block, run))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Returns all blocks with RAM.
@@ -652,13 +697,24 @@ impl Drop for MissingPages {
     fn drop(&mut self) {
         if self.core.missing() != 0 || self.core.phase() != Phase::Active {
             // The process must not continue with memory whose content is not known.
-            let _ = self.core.give_up(|| ());
-            // While the devices end, they can still use other memory.
-            if let Err(error) = self.core.view.abandoned(&self.core.ram) {
+            let poisoned = self.core.give_up(|| ());
+            let opened = poisoned.and_then(|()| {
+                self.core.open_arrived_pages()?;
+                let ram = &self.core.ram;
+                // While the devices end, they can still use other memory.
+                self.core.view.abandoned(ram).map_err(|error| {
+                    let all = MemoryRange::new(0..ram.last().map_or(0, MemoryRange::end));
+                    MissingPagesError::View(all, error)
+                })
+            });
+            if let Err(error) = opened {
                 tracing::error!(
                     error = &error as &dyn std::error::Error,
-                    "the memory of a lost VM cannot be opened"
+                    "the memory of a lost VM stays closed"
                 );
+                // Otherwise, old content would be visible, or nobody would handle the
+                // accesses.
+                std::mem::forget(self.resources.clone());
             }
         } else if let Err(error) = self.core.open_present_memory(&self.next) {
             // Usually, the threads have already done everything.
@@ -675,6 +731,7 @@ impl MissingPages {
     #[cfg(windows)]
     pub(crate) fn close(
         ram: Vec<MemoryRange>,
+        _transparent_hugepages: Vec<MemoryRange>,
         FaultHandling {}: FaultHandling,
         guest: Arc<VaMapper>,
         install: Arc<VaMapper>,
@@ -692,17 +749,20 @@ impl MissingPages {
         })
     }
 
-    /// Closes `ram`, which nobody may have used.
+    /// Closes `ram`, which nobody may have used. The kernel can use huge pages for
+    /// `transparent_hugepages` again as soon as nothing is missing there.
     #[cfg(target_os = "linux")]
     pub(crate) fn close(
         ram: Vec<MemoryRange>,
+        transparent_hugepages: Vec<MemoryRange>,
         handling: FaultHandling,
         guest: Arc<VaMapper>,
         install: Arc<VaMapper>,
         requests: mesh::Sender<MemoryRange>,
     ) -> io::Result<Self> {
         let install_view = GuestMemory::new("install", install.clone());
-        let view = linux::View::close(handling.uffd, &guest, &install, &ram)?;
+        let view =
+            linux::View::close(handling.uffd, &guest, &install, &ram, transparent_hugepages)?;
         let start_reader = view.reader();
         let core = Arc::new(Core::new(ram, Box::new(view), requests));
         guest.set_missing_pages(core.clone());
@@ -1094,6 +1154,7 @@ mod view_tests {
     use crate::GuestMemoryManager;
     use crate::RamBackingRequest;
     use pal_async::async_test;
+    use std::sync::Barrier;
     use std::time::Duration;
     use std::time::Instant;
     use test_with_tracing::test;
@@ -1291,6 +1352,167 @@ mod view_tests {
         }
         for page in [4, 699, 1000, 1500] {
             assert_eq!(read(page).unwrap(), 1);
+        }
+    }
+
+    /// Each access ends, whenever it starts, and also if the page arrives at this time.
+    #[async_test]
+    async fn accesses_end_during_a_loss() {
+        const COUNT: u64 = 64;
+        for round in 0..150 {
+            let test = Test::new().await;
+            test.list(0..COUNT as usize);
+            test.missing.activate().unwrap();
+            let start = Barrier::new(6);
+            let ended = AtomicUsize::new(0);
+            let missing = Mutex::new(Some(test.missing));
+            let guest = &test.guest;
+            let read = |page| guest.read_plain::<u64>(page * PAGE_SIZE);
+            let late = std::thread::scope(|scope| {
+                for reader in 0..4 {
+                    let (start, ended) = (&start, &ended);
+                    scope.spawn(move || {
+                        start.wait();
+                        for page in (reader..COUNT).step_by(3) {
+                            assert_ne!(read(page).ok(), Some(OLD_CONTENT));
+                        }
+                        ended.fetch_add(1, Ordering::Relaxed);
+                    });
+                }
+                let missing_pages = missing.lock().take().unwrap();
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        for page in 0..COUNT {
+                            let content = [2; PAGE_SIZE as usize];
+                            if missing_pages.install(self::page(page), &content).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    start.wait();
+                    // In the last rounds, the memory is often complete at this time.
+                    std::thread::sleep(Duration::from_micros(round * 7));
+                    missing_pages.give_up(|| ()).unwrap();
+                });
+                let time = Instant::now();
+                while ended.load(Ordering::Relaxed) != 4 && time.elapsed() < LIMIT {
+                    std::thread::yield_now();
+                }
+                let late = 4 - ended.load(Ordering::Relaxed);
+                // Ends the waits that nobody else has ended.
+                drop(missing_pages);
+                late
+            });
+            assert_eq!(late, 0, "accesses did not end in round {round}");
+            // Afterwards, nobody handles the faults any more.
+            let (send, recv) = std::sync::mpsc::channel();
+            let guest = test.guest.clone();
+            std::thread::spawn(move || {
+                let read = |page| guest.read_plain::<u64>(page * PAGE_SIZE);
+                let old = (0..COUNT).any(|page| read(page).ok() == Some(OLD_CONTENT));
+                let _ = send.send(old);
+            });
+            assert_eq!(recv.recv_timeout(LIMIT), Ok(false), "round {round}");
+        }
+    }
+
+    /// Reads the number of a page on another thread. Fails if this does not end.
+    fn read_in_time(guest: &GuestMemory, page: u64) -> Option<u64> {
+        let (send, recv) = std::sync::mpsc::channel();
+        let guest = guest.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(guest.read_plain::<u64>(page * PAGE_SIZE).ok());
+        });
+        recv.recv_timeout(LIMIT).expect("the access does not end")
+    }
+
+    /// The page is poisoned while its content arrives, and nobody opens its window.
+    #[async_test]
+    async fn page_that_arrives_during_the_poison_is_usable() {
+        let test = Test::new().await;
+        test.list([5, 700]);
+        test.missing.activate().unwrap();
+        let missing = &test.missing;
+        let installed = missing.core.install(page(5), |part, _| {
+            missing.give_up(|| ()).unwrap();
+            missing.install_view().write_plain(part.start(), &2_u64)
+        });
+        assert_eq!(installed.unwrap().installed, 1);
+        // Afterwards, nobody handles the faults any more.
+        drop(test.missing);
+        assert_eq!(read_in_time(&test.guest, 5), Some(2));
+        assert_eq!(read_in_time(&test.guest, 700), None);
+    }
+
+    /// The page arrives after an access learned that it is lost, and before the poison.
+    #[async_test]
+    async fn access_to_a_page_that_arrives_during_a_loss_ends() {
+        let test = Test::new().await;
+        test.list([5, 700]);
+        test.missing.activate().unwrap();
+        let (missing, guest) = (&test.missing, &test.guest);
+        let (claimed, is_claimed) = std::sync::mpsc::channel();
+        let (proceed, can_proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let install = scope.spawn(move || {
+                missing.core.install(page(5), |part, _| {
+                    claimed.send(()).unwrap();
+                    can_proceed.recv().unwrap();
+                    missing.install_view().write_plain(part.start(), &2_u64)
+                })
+            });
+            is_claimed.recv().unwrap();
+            let mut access = None;
+            missing
+                .give_up(|| {
+                    access = Some(std::thread::spawn({
+                        let guest = guest.clone();
+                        move || read_in_time(&guest, 5)
+                    }));
+                    // Until the access waits.
+                    std::thread::sleep(Duration::from_millis(100));
+                    proceed.send(()).unwrap();
+                    install.join().unwrap().unwrap();
+                })
+                .unwrap();
+            let number = access.unwrap().join().unwrap();
+            // On Windows, the access has already failed.
+            assert_eq!(number, (!cfg!(windows)).then_some(2));
+        });
+    }
+
+    const LIMIT: Duration = Duration::from_secs(1);
+    /// What [`Test`] writes before the activation.
+    const OLD_CONTENT: u64 = 1;
+
+    /// The kernel removes the page tables of a mapping when it uses a huge page for its
+    /// memory.
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn huge_pages_do_not_show_lost_pages() {
+        let test = Test::new().await;
+        test.list([5, 700]);
+        test.missing.activate().unwrap();
+        // Everything else is present, so the kernel could use huge pages.
+        for page in (0..1024).filter(|page| ![5, 700].contains(page)) {
+            assert_eq!(test.read(page).unwrap(), OLD_CONTENT);
+        }
+        test.missing.give_up(|| ()).unwrap();
+        for memory in [test.missing.install_view(), &test.guest] {
+            let (address, _) = memory.full_mapping("test").unwrap();
+            let len = 2 * RANGE_PAGES * PAGE_SIZE as usize;
+            // SAFETY: this does not change the content of the memory.
+            let result = unsafe { libc::madvise(address.cast(), len, libc::MADV_COLLAPSE) };
+            tracing::info!(result, error = ?io::Error::last_os_error(), "collapse");
+        }
+        for page in [5, 700] {
+            test.read(page).unwrap_err();
+        }
+        drop(test.missing);
+        for page in [5, 700] {
+            let content = test.guest.read_plain::<u64>(page * PAGE_SIZE);
+            content.unwrap_err();
         }
     }
 
