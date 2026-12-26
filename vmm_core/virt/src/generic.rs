@@ -613,6 +613,23 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
     /// Forces the run_vp call to yield to the scheduler (i.e. return
     /// Poll::Pending).
     fn request_yield(&self, vp_index: VpIndex);
+
+    /// Returns whether an access of a VP to guest memory waits if its page is missing,
+    /// and only arrives later: either in the kernel, or with
+    /// [`FaultResolution::Wait`].
+    fn supports_missing_pages(&self) -> bool {
+        false
+    }
+
+    /// Lets no VP access guest memory any more, forever. This is for a VM that is lost,
+    /// before accesses to a part of its memory start to fail.
+    ///
+    /// This must not wait for a thread of the VMM, because each of them can wait for
+    /// guest memory. The VPs still react to a stop. The thread of a VP must not call
+    /// this.
+    ///
+    /// Only needed if the hypervisor lets a VP wait for guest memory in the kernel.
+    fn prevent_vp_entry(&self) {}
 }
 
 /// X86-specific partition methods.

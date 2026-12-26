@@ -11911,6 +11911,7 @@ dependencies = [
  "tmk_tests",
  "tracing",
  "unix_socket",
+ "userfaultfd",
  "vfio_assigned_device_resources",
  "vhdx",
  "virt",

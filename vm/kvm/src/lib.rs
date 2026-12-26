@@ -17,9 +17,13 @@ use std::io;
 use std::marker::PhantomData;
 use std::os::unix::prelude::*;
 use std::sync::Once;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicPtr;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::fence;
+use std::time::Duration;
+use std::time::Instant;
 use thiserror::Error;
 
 mod ioctl {
@@ -424,6 +428,8 @@ struct Vp {
     vcpu: File,
     run_data: VpPtr,
     thread: RwLock<Option<Pthread>>,
+    /// The thread is in the kernel to run the VP, or is about to enter it.
+    entered: AtomicBool,
     _phantom: PhantomData<kvm_run>,
 }
 
@@ -627,6 +633,7 @@ impl Kvm {
         Ok(Partition {
             vm,
             vps: Vec::new(),
+            entry_prevented: AtomicBool::new(false),
             mmap_size,
         })
     }
@@ -662,9 +669,43 @@ pub struct Partition {
     vm: File,
     vps: Vec<Option<Vp>>,
     mmap_size: usize,
+    /// See [`Partition::prevent_entry`].
+    entry_prevented: AtomicBool,
 }
 
 impl Partition {
+    /// Lets no VP run any more, forever. When this returns, no VP is running, and
+    /// [`VpRunner::run`] returns [`Exit::Interrupted`] without a call of the kernel.
+    ///
+    /// This does not depend on the threads of the VPs: they can wait for something
+    /// else at the same time. Returns `false` if a VP does not leave the kernel until
+    /// `timeout`. A signal cannot interrupt each access of the kernel to guest memory.
+    ///
+    /// The thread of a VP must not call this.
+    pub fn prevent_entry(&self, timeout: Duration) -> bool {
+        self.entry_prevented.store(true, Ordering::Relaxed);
+        // Either the VP sees the flag, or this sees that it is about to enter.
+        fence(Ordering::SeqCst);
+        let end = Instant::now() + timeout;
+        for (index, vp) in self.vps.iter().enumerate() {
+            let Some(vp) = vp else { continue };
+            while vp.entered.load(Ordering::Acquire) {
+                if Instant::now() >= end {
+                    return false;
+                }
+                // The first signal can arrive after the VP has looked for one.
+                self.vp(index as u32).force_exit();
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+        true
+    }
+
+    /// Returns whether [`Self::prevent_entry`] was called.
+    pub fn is_entry_prevented(&self) -> bool {
+        self.entry_prevented.load(Ordering::Relaxed)
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub fn check_sev_snp_launch_extensions(&self) -> Result<()> {
         // SAFETY: This is the documented KVM_MEMORY_ENCRYPT_OP availability
@@ -973,6 +1014,7 @@ impl Partition {
                 len: self.mmap_size,
             },
             thread: RwLock::new(None),
+            entered: AtomicBool::new(false),
             _phantom: PhantomData,
         };
         if self.vps.len() <= vcpu_idx as usize {
@@ -1988,6 +2030,20 @@ impl<'a> VpRunner<'a> {
 
     /// Issues an IOCTL to run the VP.
     fn run_vp_once(&mut self) -> Result<bool> {
+        struct Entered<'a>(&'a AtomicBool);
+        impl Drop for Entered<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let entered = Entered(&self.get().entered);
+        entered.0.store(true, Ordering::Relaxed);
+        // See `Partition::prevent_entry`.
+        fence(Ordering::SeqCst);
+        if self.partition.is_entry_prevented() {
+            return Ok(false);
+        }
+
         CURRENT_KVM_RUN.with(|r| {
             let vp = self.get();
 

@@ -13,6 +13,7 @@ cfg_select! {
     ) => {
         mod dirty_tracking;
         mod fixture;
+        mod missing_pages;
         mod native;
         mod time;
     }
