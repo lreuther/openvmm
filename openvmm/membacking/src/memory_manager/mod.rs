@@ -19,6 +19,10 @@ use crate::mapping_manager::MappingManagerConfig;
 use crate::mapping_manager::MemoryPolicy;
 use crate::mapping_manager::VaMapper;
 use crate::mapping_manager::VaMapperError;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::missing_pages::FaultHandling;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::missing_pages::MissingPages;
 use crate::partition_mapper::PartitionMapper;
 use crate::region_manager::MapParams;
 use crate::region_manager::RegionHandle;
@@ -69,6 +73,46 @@ pub struct GuestMemoryManager {
     supports_memory_fault_resolution: bool,
     #[inspect(skip)]
     dynamic_ram: Option<dynamic_ram::DynamicRamClient>,
+}
+
+/// Why the RAM cannot be closed.
+#[derive(Debug, Error)]
+pub enum CloseRamError {
+    /// The second mapping does not exist.
+    #[error("the second mapping of the RAM cannot be created")]
+    InstallView(#[source] VaMapperError),
+    /// The operating system did not close the mapping.
+    #[error("the mapping of the RAM cannot be closed")]
+    Close(#[source] io::Error),
+}
+
+/// RAM whose content can arrive while the VM already runs.
+#[cfg(any(windows, target_os = "linux"))]
+pub struct ClosableRam {
+    guest: Arc<VaMapper>,
+    mapping_manager: MappingManagerClient,
+    /// The RAM for which the operating system can use huge pages by itself.
+    transparent_hugepages: Vec<MemoryRange>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl ClosableRam {
+    /// Closes `ram`, which must be all RAM in ascending order. Nobody may have used it
+    /// yet, neither this process nor the VM.
+    ///
+    /// Also returns the ranges that somebody waits for.
+    pub async fn close(
+        self,
+        ram: Vec<MemoryRange>,
+        handling: FaultHandling,
+    ) -> Result<(MissingPages, mesh::Receiver<MemoryRange>), CloseRamError> {
+        let install = self.mapping_manager.new_install_mapper().await;
+        let install = install.map_err(CloseRamError::InstallView)?;
+        let (send, requests) = mesh::channel();
+        let huge = self.transparent_hugepages;
+        let missing = MissingPages::close(ram, huge, handling, self.guest, install, send);
+        Ok((missing.map_err(CloseRamError::Close)?, requests))
+    }
 }
 
 /// Properties of the RAM that matter for whoever tracks its changes.
@@ -1037,6 +1081,47 @@ impl GuestMemoryManager {
         let write_log = self.va_mapper.write_log();
         let write_log = write_log.expect("this mapping has a write log");
         ChangeTracking::new(ram, write_log, hypervisor)
+    }
+
+    /// Returns an object that can close the RAM, so that its content can arrive while the
+    /// VM already runs. Otherwise, returns why this is not possible.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn closable_ram(&self) -> Result<ClosableRam, &'static str> {
+        match self.cannot_close_ram() {
+            Some(reason) => Err(reason),
+            None => Ok(ClosableRam {
+                guest: self.va_mapper.clone(),
+                mapping_manager: self.mapping_manager.client().clone(),
+                transparent_hugepages: {
+                    let ram = self.guest_ram.iter();
+                    let huge = ram.filter(|ram| ram.transparent_hugepages);
+                    huge.flat_map(|ram| ram.ranges.iter().copied()).collect()
+                },
+            }),
+        }
+    }
+
+    /// Returns why the content of the RAM cannot arrive later, if this is so.
+    fn cannot_close_ram(&self) -> Option<&'static str> {
+        let any = |property: fn(&RamBacking) -> bool| self.guest_ram.iter().any(property);
+        let shared = |ram: &RamBacking| {
+            ram.mappable.is_some() && ram.file_mapping_mode == FileMappingMode::Shared
+        };
+        if !self.guest_ram.iter().all(shared) {
+            Some("the RAM is private memory of the process, so it cannot have a second mapping")
+        } else if any(|ram| ram.existing) {
+            Some("the RAM is in a file or an object that others can use")
+        } else if any(|ram| ram.hugepages) {
+            Some("a single page of a huge page cannot be missing")
+        } else if any(|ram| ram.prefetch) {
+            Some("the RAM is mapped in advance")
+        } else if self.dynamic_ram.is_some() {
+            Some("the size of the RAM can change")
+        } else if self.pin_mappings || !self.untracked_access().users().is_empty() {
+            Some("a driver, a device, or another process uses the RAM")
+        } else {
+            None
+        }
     }
 
     /// Describes the RAM of the VM.

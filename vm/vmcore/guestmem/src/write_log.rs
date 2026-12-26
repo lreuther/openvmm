@@ -419,6 +419,17 @@ impl WriteLogSession {
         held.locks.values().flatten().map(|p| p.len() as u64).sum()
     }
 
+    /// Returns the memory that is locked for writing for a long time, once for each
+    /// lock.
+    pub fn held_ranges(&self) -> Vec<MemoryRange> {
+        let held = self.log.held.lock();
+        let pages = held.locks.values().flatten();
+        let range = |pages: &Range<usize>| {
+            MemoryRange::from_4k_gpn_range(pages.start as u64..pages.end as u64)
+        };
+        pages.map(range).collect()
+    }
+
     /// Returns the number of locks for an I/O that writes. If this is 0, all their
     /// pages are marked.
     pub fn active_io(&self) -> usize {
@@ -887,6 +898,11 @@ mod access_tests {
         assert_eq!(
             sessions.each_ref().map(|session| session.held_pages()),
             [3, 1]
+        );
+        let range = MemoryRange::from_4k_gpn_range;
+        assert_eq!(
+            sessions.each_ref().map(|session| session.held_ranges()),
+            [vec![range(1..3), range(5..6)], vec![range(3..4)]]
         );
         drop(held);
         assert_eq!(marked(), [vec![1..3, 5..6], vec![3..4]]);

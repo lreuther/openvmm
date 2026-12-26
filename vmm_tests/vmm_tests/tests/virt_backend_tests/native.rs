@@ -22,6 +22,7 @@ pub(crate) struct Capabilities {
     pub(crate) hv1: bool,
     pub(crate) dirty_tracking: bool,
     pub(crate) monitor_page: bool,
+    pub(crate) missing_pages: bool,
 }
 
 // Probe the same enlightenment configuration used by the test, including
@@ -41,6 +42,8 @@ where
             deadline: partition.caps().tsc_deadline,
             hv1: partition.caps().hv1,
             dirty_tracking: partition.dirty_tracking().is_some(),
+            // On Windows, this also needs a fault resolver, which the fixture does not have.
+            missing_pages: cfg!(windows) || partition.supports_missing_pages(),
             monitor_page: hv1
                 && partition
                     .synic()

@@ -216,6 +216,7 @@ test_with_tracing_macro = { path = "support/test_with_tracing/test_with_tracing_
 tracelimit = { path = "support/tracelimit" }
 tracing_helpers = { path = "support/tracing_helpers" }
 trycopy = { path = "support/trycopy" }
+userfaultfd = { path = "support/userfaultfd" }
 ucs2 = { path = "support/ucs2" }
 uevent = { path = "support/uevent" }
 unix_socket = { path = "support/unix_socket" }

@@ -455,6 +455,26 @@ impl SparseMapping {
         Ok(())
     }
 
+    /// Keeps the kernel from using Transparent Huge Pages for a range. In particular,
+    /// `khugepaged` then never replaces its page tables.
+    ///
+    /// Fails if the kernel does not support huge pages.
+    #[cfg(target_os = "linux")]
+    pub fn madvise_no_hugepage(&self, offset: usize, len: usize) -> Result<(), Error> {
+        let _ = self.validate_offset_len(offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        // SAFETY: the address and length have been validated above.
+        unsafe {
+            let addr = self.address.add(offset);
+            if libc::madvise(addr, len, libc::MADV_NOHUGEPAGE) < 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Names an anonymous mapping range so it appears as `[anon:name]` in
     /// `/proc/{pid}/smaps` and related tools.
     ///

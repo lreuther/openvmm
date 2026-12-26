@@ -245,6 +245,32 @@ impl ChangeTracker {
         })
     }
 
+    /// Returns the RAM that a new VM accesses when it gets the state of this one, in
+    /// ascending order. The VM must have stopped.
+    ///
+    /// This is the memory that is locked for a long time, because the same devices lock
+    /// it again. `others` are the numbers of more pages, which can be anything.
+    pub fn restore_pages(&self, others: impl IntoIterator<Item = u64>) -> Vec<MemoryRange> {
+        let others = others.into_iter().filter_map(|page| {
+            let start = page.checked_mul(PAGE_SIZE)?;
+            let is_ram = self.ram.iter().any(|ram| ram.contains_addr(start));
+            is_ram.then(|| MemoryRange::new(start..start + PAGE_SIZE))
+        });
+        let mut ranges = self.write_log.held_ranges();
+        ranges.extend(others);
+        ranges.sort_by_key(MemoryRange::start);
+        let mut merged = Vec::<MemoryRange>::new();
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start() <= last.end() => {
+                    *last = MemoryRange::new(last.start()..last.end().max(range.end()));
+                }
+                _ => merged.push(range),
+            }
+        }
+        memory_range::overlapping_ranges(merged, self.ram.iter().copied()).collect()
+    }
+
     /// Returns some of the memory that this process has changed since the final
     /// pass, at most `max` ranges. A VM that has stopped completely changes nothing.
     pub fn late_changes(&self, max: usize) -> Vec<MemoryRange> {
@@ -610,7 +636,17 @@ mod tests {
         assert_eq!(pass(&tracker), pages(&RAM));
         assert_eq!(pass(&tracker), BTreeSet::new());
         assert_eq!(final_pass(&tracker), BTreeSet::from([21]));
-        drop((tracker, locked));
+        // A second lock contains the first one, and the guest chose the others.
+        let range = MemoryRange::from_4k_gpn_range;
+        assert_eq!(tracker.restore_pages([]), [range(21..22)]);
+        let gpns = [23, 20, 21, 22];
+        let second = test.memory.lock_kernel_gpns(AccessType::Write, &gpns);
+        let others = [30, 24, 21, 30, 5000, u64::MAX, u64::MAX / PAGE_SIZE];
+        assert_eq!(
+            tracker.restore_pages(others),
+            [range(20..25), range(30..31)]
+        );
+        drop((tracker, locked, second.unwrap()));
 
         // Without the VM, the final pass contains everything.
         let tracker = test.tracking.start_without_vm().unwrap();

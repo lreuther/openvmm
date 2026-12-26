@@ -30,6 +30,12 @@ slab.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+pal_event.workspace = true
+tracelimit.workspace = true
+userfaultfd.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_System_Memory",
@@ -44,3 +50,6 @@ tempfile.workspace = true
 guestmem_core.workspace = true
 test_with_tracing.workspace = true
 virt_support_dirty_tracking = { workspace = true, features = ["testing"] }
+
+[target.'cfg(target_arch = "x86_64")'.dev-dependencies]
+loom.workspace = true

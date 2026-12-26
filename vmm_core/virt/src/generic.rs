@@ -30,6 +30,7 @@ use std::convert::Infallible;
 use std::fmt::Debug;
 use std::future::Future;
 use std::future::poll_fn;
+use std::pin::Pin;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -400,6 +401,9 @@ pub struct PartitionConfig<'a> {
 /// backing commit lazily-backed pages and opportunistically widen the mapped
 /// range to a large page (soft large pages), while the backend keeps the final
 /// per-page safety decision over the returned range.
+///
+/// During a migration, the content of a page can still be on its way. The backing
+/// then lets the VP wait.
 pub trait ResolveMemoryFault: Send + Sync {
     /// Prepares backing for the faulting range `fault` and returns the GPA range
     /// the partition should map.
@@ -415,7 +419,19 @@ pub trait ResolveMemoryFault: Send + Sync {
         &self,
         fault: MemoryRange,
         write: bool,
-    ) -> Result<MemoryRange, GuestMemoryBackingError>;
+    ) -> Result<FaultResolution, GuestMemoryBackingError>;
+}
+
+/// How to continue after a memory-access fault.
+pub enum FaultResolution {
+    /// Map this range.
+    Map(MemoryRange),
+    /// The content of the page has not arrived. When this completes, the VP can
+    /// repeat the access, which can fault again. The VP can also repeat it earlier,
+    /// for example after a stop.
+    Wait(Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// The content will never arrive. The VP must not continue.
+    Lost,
 }
 
 /// Trait for a prototype partition, one that is partially created but still
@@ -597,6 +613,32 @@ pub trait Partition: 'static + Hv1 + Inspect + Send + Sync {
     /// Forces the run_vp call to yield to the scheduler (i.e. return
     /// Poll::Pending).
     fn request_yield(&self, vp_index: VpIndex);
+
+    /// Returns whether an access of a VP to guest memory waits if its page is missing,
+    /// and only arrives later: either in the kernel, or with
+    /// [`FaultResolution::Wait`].
+    fn supports_missing_pages(&self) -> bool {
+        false
+    }
+
+    /// Returns the numbers of the guest pages that the hypervisor itself accesses when
+    /// the state of this partition is restored, or when a VP starts. Such an access can
+    /// block other VPs, too. The guest chooses the pages, so they can be no RAM.
+    ///
+    /// The VPs must have stopped.
+    fn hypervisor_accessed_pages(&self) -> Result<Vec<u64>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    /// Lets no VP access guest memory any more, forever. This is for a VM that is lost,
+    /// before accesses to a part of its memory start to fail.
+    ///
+    /// This must not wait for a thread of the VMM, because each of them can wait for
+    /// guest memory. The VPs still react to a stop. The thread of a VP must not call
+    /// this.
+    ///
+    /// Only needed if the hypervisor lets a VP wait for guest memory in the kernel.
+    fn prevent_vp_entry(&self) {}
 }
 
 /// X86-specific partition methods.

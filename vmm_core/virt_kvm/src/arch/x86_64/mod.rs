@@ -830,6 +830,46 @@ impl Partition for KvmPartition {
             self.inner.evaluate_vp(vp_index);
         }
     }
+
+    fn supports_missing_pages(&self) -> bool {
+        // The memory of an isolated VM is not accessible for this process.
+        self.inner.snp_config.is_none()
+    }
+
+    fn hypervisor_accessed_pages(&self) -> Result<Vec<u64>, KvmError> {
+        if !self.inner.hv1_enabled {
+            return Ok(Vec::new());
+        }
+        // KVM writes these pages when their MSRs are restored. For the first two, it
+        // holds a lock that all VPs need. The first entry updates the TSC page.
+        let vm = self.inner.vp_kvm(VpIndex::BSP);
+        let mut values = [0; 2];
+        vm.get_msrs(
+            &[
+                hvdef::HV_X64_MSR_HYPERCALL,
+                hvdef::HV_X64_MSR_REFERENCE_TSC,
+            ],
+            &mut values,
+        )?;
+        let hypercall = hvdef::hypercall::MsrHypercallContents::from(values[0]);
+        let tsc = hvdef::HvRegisterReferenceTsc::from(values[1]);
+        let mut pages = Vec::new();
+        pages.extend(hypercall.enable().then(|| hypercall.gpn()));
+        pages.extend(tsc.enable().then(|| tsc.gpn()));
+        for vp in &self.inner.vps {
+            let mut value = [0];
+            self.inner
+                .vp_kvm(vp.vp_info.base.vp_index)
+                .get_msrs(&[hvdef::HV_X64_MSR_VP_ASSIST_PAGE], &mut value)?;
+            let assist = hvdef::HvRegisterVpAssistPage::from(value[0]);
+            pages.extend(assist.enabled().then(|| assist.gpa_page_number()));
+        }
+        Ok(pages)
+    }
+
+    fn prevent_vp_entry(&self) {
+        self.inner.prevent_vp_entry();
+    }
 }
 
 impl virt::X86Partition for KvmPartition {
@@ -1620,7 +1660,7 @@ impl<'p> Processor for KvmProcessor<'p> {
 
     async fn run_vp(
         &mut self,
-        stop: StopVp<'_>,
+        mut stop: StopVp<'_>,
         dev: &impl CpuIo,
     ) -> Result<Infallible, VpHaltReason> {
         // The VP state may have changed while the VP was stopped (e.g., by a
@@ -1640,6 +1680,10 @@ impl<'p> Processor for KvmProcessor<'p> {
         loop {
             self.inner.needs_yield.maybe_yield().await;
             stop.check()?;
+            if self.partition.kvm.is_entry_prevented() {
+                // Only a stop can follow. The state of the VP does not matter any more.
+                stop.until_stop(std::future::pending::<()>()).await?;
+            }
 
             if self.partition.hv1_enabled {
                 // Deliver pending synic messages now, while KVM is not
@@ -1717,6 +1761,9 @@ impl<'p> Processor for KvmProcessor<'p> {
                 match exit {
                     kvm::Exit::Interrupted => {
                         tracing::trace!("interrupted");
+                        if self.partition.kvm.is_entry_prevented() {
+                            break;
+                        }
                         pending_exit = false;
                     }
                     kvm::Exit::InterruptWindow => {
