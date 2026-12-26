@@ -153,6 +153,10 @@ struct MemoryOptions {
     /// the destination for more than this time
     #[clap(long, value_name = "MS")]
     max_post_copy_ms: Option<u32>,
+    /// With "--not-ready post-copy": always run the VM before all of its memory has
+    /// arrived, also if the target is reached, or if this has no advantage
+    #[clap(long)]
+    force_post_copy: bool,
     /// Write a warning to the log of both nodes if the VM did not run for longer than
     /// this time
     #[clap(long, value_name = "MS")]
@@ -189,6 +193,7 @@ impl MemoryOptions {
             max_transfer_ms: self.max_transfer_ms,
             blackout_warning_ms: self.blackout_warning_ms,
             max_post_copy_ms: self.max_post_copy_ms,
+            force_post_copy: self.force_post_copy,
         }
     }
 }

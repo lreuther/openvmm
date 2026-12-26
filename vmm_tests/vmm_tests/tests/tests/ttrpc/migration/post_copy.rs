@@ -408,6 +408,36 @@ pass_test!(
     migration_returns_to_source_after_passes
 );
 
+lab_test!(migration_post_copy_forced, Protocol::Grpc, MULTI_PROCESS);
+/// The target is reached, so the source only uses post-copy if the client forces it.
+async fn migration_post_copy_forced(lab: Lab) -> anyhow::Result<()> {
+    const FORCED: &[&str] = &[
+        "--not-ready",
+        "post-copy",
+        "--max-passes",
+        "1",
+        "--target-ms",
+        "60000",
+        "--force-post-copy",
+    ];
+    let mut lab = lab.with_post_copy().await?;
+    lab.client_options = &FORCED[..FORCED.len() - 1];
+    let verdicts = lab.run_clients(async |relay| {
+        relay.proceed();
+        Ok(())
+    });
+    assert_eq!(verdicts.await?, [Verdict::Done; 2]);
+    for node in [&lab.source, &lab.destination] {
+        let status = node.vmm.properties().await?.migration;
+        assert_eq!(status.context("no migration")?.post_copy, None);
+    }
+    lab.check_load(&lab.destination).await?;
+    lab.swap();
+    lab.client_options = FORCED;
+    lab.move_with_post_copy().await?;
+    lab.quit().await
+}
+
 lab_test!(
     migration_post_copy_takes_too_long,
     Protocol::Grpc,

@@ -203,18 +203,47 @@ async fn vm_waits_for_its_memory_if_this_is_fast() {
     assert_eq!(nodes.source.returned().await, Some(true));
 }
 
+/// The client can require missing pages, also if nothing is missing. The passes end when
+/// the target is reached.
+#[async_test]
+async fn client_can_force_missing_pages() {
+    for rewritten in [100, 0] {
+        let policy = ReadinessPolicy {
+            target_transfer: Duration::from_secs(100),
+            max_passes: 10,
+            force_post_copy: true,
+            ..policy()
+        };
+        let mut nodes = start(&vm(), policy, 0..rewritten, []);
+        nodes.destination.resume().await.unwrap();
+        let expected = Some(rewritten);
+        assert_eq!(missing(&nodes.destination.events().await), expected);
+        assert_eq!(missing(&nodes.source.transfer().await), expected);
+        check_memory(&nodes);
+        // The first pass, and the one after the VM has stopped.
+        assert_eq!(nodes.source.memory.state().rest.len(), 2);
+    }
+}
+
 #[async_test]
 async fn paused_vm_has_no_missing_pages() {
     let vm = VmBuilder {
         running: false,
         ..vm()
     };
-    let mut nodes = start(&vm, policy(), [], []);
+    let policy = ReadinessPolicy {
+        target_transfer: Duration::from_secs(100),
+        max_passes: 10,
+        force_post_copy: true,
+        ..policy()
+    };
+    let mut nodes = start(&vm, policy, [], []);
     // A device that has not stopped yet.
     nodes.source.memory.state().rewritten = (0..100).collect();
     nodes.destination.resume().await.unwrap();
     assert_eq!(missing(&nodes.destination.events().await), None);
     check_memory(&nodes);
+    assert_eq!(nodes.source.memory.state().rest.len(), 2);
 }
 
 /// The list can be empty.

@@ -127,6 +127,7 @@ The client sets the policy in `readiness` of the source:
 | `not_ready_action` | `START_BLACKOUT` | What happens if a limit is reached before the target. `ABORT` continues the VM on the source. `POST_COPY` runs the VM on the destination before all of its memory has arrived |
 | `max_transfer_ms` | No limit | If a limit is reached, and the rest needs longer than this, the attempt ends in any case. With `POST_COPY`, this only includes the memory that the destination needs before the VM can run |
 | `max_post_copy_ms` | No limit | Only for `POST_COPY`. If memory would be missing on the destination for longer than this, the attempt ends |
+| `force_post_copy` | `false` | Only for `POST_COPY`. Always use [post-copy](#post-copy), also if the target is reached or if this has no advantage |
 | `blackout_warning_ms` | 8000 | A longer [blackout](#blackout-time) causes a warning in the log of both nodes. No other effect |
 
 `memory_walkers` is the number of threads that find and send the memory. The
@@ -205,9 +206,12 @@ sequenceDiagram
 
 The destination only starts the VM after it has the state, and the memory that the devices
 use for their restore. An access to another missing page waits. The destination requests
-this page, and the page overtakes the others. OpenVMM uses post-copy only if a limit is
-reached before the target. Otherwise, the migration has a normal blackout, without the
-risk.
+this page, and the page overtakes the others.
+
+**OpenVMM only uses post-copy if it has an advantage:** a limit is reached before the
+target, and the blackout becomes shorter. Otherwise, the migration has a normal blackout,
+without the risk. For example, post-copy does not help if the last search for changes
+needs longer than the transfer of the rest.
 
 To use post-copy:
 
@@ -218,6 +222,10 @@ To use post-copy:
    A small number starts the VM on the destination earlier, but with more missing memory.
 4. Limit the time of the risk with `max_post_copy_ms` if you need this. It is an estimate
    before the VM stops. Nothing ends the transfer after the VM runs on the destination.
+5. Set `force_post_copy` if the source must always use post-copy, for example in a test.
+   The VM is then at risk even without an advantage. `max_transfer_ms` and
+   `max_post_copy_ms` still apply, also if the target is reached. OpenVMM never uses
+   post-copy for a paused VM, because its memory does not change.
 
 | Part | Requirement |
 | --- | --- |

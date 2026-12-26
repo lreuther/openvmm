@@ -425,10 +425,18 @@ pub(super) fn parse_start(
                 .items
                 .push(invalid(field, "1 or more with POST_COPY", 0));
         }
-    } else if let Some(max) = policy.max_post_copy_ms {
-        let field = "source.readiness.max_post_copy_ms";
-        let expected = "no value without POST_COPY";
-        error.items.push(invalid(field, expected, max));
+    } else {
+        if let Some(max) = policy.max_post_copy_ms {
+            let field = "source.readiness.max_post_copy_ms";
+            let expected = "no value without POST_COPY";
+            error.items.push(invalid(field, expected, max));
+        }
+        if policy.force_post_copy {
+            let field = "source.readiness.force_post_copy";
+            error
+                .items
+                .push(invalid(field, "false without POST_COPY", true));
+        }
     }
     let memory_walkers = source.memory_walkers.unwrap_or(DEFAULT_MEMORY_WALKERS);
     if !(1..=MAX_MEMORY_WALKERS).contains(&memory_walkers) {
@@ -502,6 +510,7 @@ fn readiness(
         not_ready_action,
         max_transfer,
         max_post_copy,
+        force_post_copy: policy.force_post_copy,
         blackout_warning,
     })
 }
@@ -2539,6 +2548,7 @@ mod tests {
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
+            force_post_copy: false,
             blackout_warning: ms(8000),
         };
         let all = MigrationReadinessPolicy {
@@ -2549,6 +2559,7 @@ mod tests {
             max_transfer_ms: Some(100),
             blackout_warning_ms: Some(50),
             max_post_copy_ms: None,
+            force_post_copy: false,
         };
         let expected = ReadinessPolicy {
             target_transfer: ms(100),
@@ -2557,16 +2568,19 @@ mod tests {
             not_ready_action: NotReadyAction::Abort,
             max_transfer: Some(ms(100)),
             max_post_copy: None,
+            force_post_copy: false,
             blackout_warning: ms(50),
         };
         let post_copy = MigrationReadinessPolicy {
             not_ready_action: Action::PostCopy as i32,
             max_post_copy_ms: Some(500),
+            force_post_copy: true,
             ..Default::default()
         };
         let with_post_copy = ReadinessPolicy {
             not_ready_action: NotReadyAction::PostCopy,
             max_post_copy: Some(ms(500)),
+            force_post_copy: true,
             ..default
         };
         let explicit = MigrationReadinessPolicy {
@@ -2650,6 +2664,7 @@ mod tests {
                         max_transfer_ms: Some(199),
                         // Only for another action.
                         max_post_copy_ms: Some(1000),
+                        force_post_copy: true,
                         ..Default::default()
                     });
                 },
@@ -2657,6 +2672,7 @@ mod tests {
                 &[
                     "source.readiness.max_transfer_ms",
                     "source.readiness.max_post_copy_ms",
+                    "source.readiness.force_post_copy",
                     "source.memory_walkers",
                 ],
             ),

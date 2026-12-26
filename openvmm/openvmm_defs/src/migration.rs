@@ -62,6 +62,9 @@ pub struct ReadinessPolicy {
     /// As `max_transfer`, for the expected time in which pages are still missing on the
     /// destination. Only for [`NotReadyAction::PostCopy`].
     pub max_post_copy: Option<Duration>,
+    /// Pages are always missing when the VM runs on the destination, also if the target is
+    /// reached, or if this has no advantage. Only for [`NotReadyAction::PostCopy`].
+    pub force_post_copy: bool,
     /// Both nodes write a warning to the log if the VM did not run for longer than
     /// this. This has no other effect.
     pub blackout_warning: Duration,
@@ -76,6 +79,7 @@ impl Default for ReadinessPolicy {
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
+            force_post_copy: false,
             // The TCP connections of the guest can break after about this time.
             blackout_warning: Duration::from_secs(8),
         }

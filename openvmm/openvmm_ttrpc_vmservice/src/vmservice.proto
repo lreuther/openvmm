@@ -1512,6 +1512,15 @@ message MigrationReadinessPolicy {
     // the VM stops. Nothing ends the transfer after the VM runs on the destination. The
     // default is no limit.
     optional uint32 max_post_copy_ms = 7;
+    // Only for POST_COPY. By default, the source only uses it if a limit is reached before
+    // the target, and if this makes the blackout shorter. If this is true, the source
+    // always uses it, also if the VM is at risk without an advantage.
+    //
+    // max_transfer_ms and max_post_copy_ms still apply, also if the target is reached. If
+    // post-copy exceeds one of them, the source tries more passes, and then ends the
+    // attempt with NOT_CONVERGED. The memory of a paused VM is always complete before the
+    // VM can run.
+    bool force_post_copy = 8;
 }
 
 enum MigrationNotReadyAction {
