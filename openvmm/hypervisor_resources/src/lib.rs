@@ -125,6 +125,12 @@ pub trait HypervisorProbe: Send + Sync + 'static {
     fn finds_changed_memory(&self) -> bool {
         false
     }
+
+    /// Returns whether a virtual processor of this backend can wait for guest memory that
+    /// has not arrived yet.
+    fn supports_missing_pages(&self) -> bool {
+        false
+    }
 }
 
 /// Private module for linkme infrastructure.

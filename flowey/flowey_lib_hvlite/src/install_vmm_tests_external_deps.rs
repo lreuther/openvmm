@@ -424,6 +424,11 @@ fn install_linux_deps(
         if Path::new("/dev/mshv").exists() {
             flowey::shell_cmd!(rt, "sudo chmod a+rw /dev/mshv").run()?;
         }
+        // The destination of a live migration uses this to run a VM before all of
+        // its memory has arrived.
+        if Path::new("/dev/userfaultfd").exists() {
+            flowey::shell_cmd!(rt, "sudo chmod a+rw /dev/userfaultfd").run()?;
+        }
     }
 
     // ensure 2 MiB hugetlb pages are available

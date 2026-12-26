@@ -168,6 +168,12 @@ The source sends the memory while the VM runs. Other options of the command
 `--not-ready`. If the hypervisor of the source cannot find the memory that the VM
 changes, use `--max-passes 0`.
 
+`--not-ready post-copy` of the source, together with `--allow-post-copy` of the
+destination, runs the VM before all of its memory has arrived. **If a node or the
+connection fails before that, the VM is lost.** The source only does this if it has an
+advantage, or if you add `--force-post-copy`. The [Guide][lm-guide] explains this mode,
+and what a destination on Linux needs for it.
+
 The commands `status`, `cancel` and `finalize` inspect and end a migration by
 hand. The exit code tells whether the VM moved, see `migration_client --help`.
 

@@ -15,6 +15,7 @@ use openvmm_defs::migration::MigrationEvent;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::TransferResult;
+use std::fs::File;
 use vmm_core_defs::HaltReason;
 
 /// What happened to the migration attempt.
@@ -46,6 +47,35 @@ pub(super) enum Step {
     Returned,
     /// The attempt is over, and the VM stays.
     End,
+}
+
+/// Opens the device that lets accesses to missing memory wait. Only Linux needs it.
+#[cfg(target_os = "linux")]
+pub(super) fn open_userfaultfd() -> Option<Result<File, MigrationErrorItem>> {
+    let device = userfaultfd::Device::open();
+    Some(match device {
+        Ok(device) => Ok(device.into()),
+        Err(error) => Err(MigrationErrorItem::from_error("userfaultfd", &error)),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn open_userfaultfd() -> Option<Result<File, MigrationErrorItem>> {
+    None
+}
+
+/// Returns whether accesses to missing memory can wait on this host.
+#[cfg(target_os = "linux")]
+pub(crate) fn can_wait_for_memory() -> bool {
+    // The kernel can be too old, although it has the device.
+    userfaultfd::Device::open()
+        .and_then(|device| device.create())
+        .is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn can_wait_for_memory() -> bool {
+    cfg!(windows)
 }
 
 pub(crate) struct ActiveMigration {

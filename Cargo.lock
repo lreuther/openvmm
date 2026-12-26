@@ -6636,6 +6636,7 @@ dependencies = [
  "unicycle",
  "unix_socket",
  "usb_config_resources",
+ "userfaultfd",
  "vfio_assigned_device_resources",
  "video_core",
  "virt_whp",

@@ -3030,6 +3030,8 @@ struct LaunchOptions<'a> {
     transport: &'a str,
     /// Additional arguments.
     arguments: &'a [&'a str],
+    /// Additional environment variables.
+    environment: &'a [(&'a str, &'a str)],
 }
 
 /// Like [`launch_openvmm_with`], with a ttrpc endpoint.
@@ -3044,6 +3046,7 @@ async fn launch_openvmm(
         log_file: "stderr",
         transport: "ttrpc",
         arguments: &[],
+        environment: &[],
     };
     launch_openvmm_with(
         driver,
@@ -3074,6 +3077,7 @@ async fn launch_openvmm_with(
         log_file,
         transport,
         arguments,
+        environment,
     } = options;
     tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
 
@@ -3088,6 +3092,7 @@ async fn launch_openvmm_with(
         .arg("--pidfile")
         .arg(pidfile_path)
         .args(arguments)
+        .envs(environment.iter().copied())
         .stdin(Stdio::null())
         .stdout(stdout_write)
         .stderr(stderr_write)
