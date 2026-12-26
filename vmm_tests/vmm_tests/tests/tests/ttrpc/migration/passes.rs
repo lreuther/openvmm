@@ -13,6 +13,21 @@ impl Lab {
     /// Prepares the lab: The guest changes its memory, and the source uses memory
     /// passes with the default policy.
     async fn with_passes(mut self) -> anyhow::Result<Self> {
+        if self.allow_post_copy {
+            // Post-copy does not happen, because the passes reach the target, or fail. But
+            // the destination receives the memory in another way.
+            self.client_options = &["--not-ready", "post-copy"];
+            self.options = vmservice::MigrationSourceOptions {
+                readiness: Some(vmservice::MigrationReadinessPolicy {
+                    not_ready_action: vmservice::MigrationNotReadyAction::PostCopy.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            self.source.console.command("write-load")?;
+            self.check_load(&self.source).await?;
+            return Ok(self);
+        }
         self.client_options = &["--verify-checksums"];
         self.options = vmservice::MigrationSourceOptions {
             verify_memory_checksums: true,
@@ -56,7 +71,7 @@ impl Lab {
     }
 
     /// Waits until the guest has checked each file again, and changed it since.
-    async fn check_load(&self, node: &Node) -> anyhow::Result<()> {
+    pub(super) async fn check_load(&self, node: &Node) -> anyhow::Result<()> {
         let count = |text: &str| text.matches("load done").count();
         let before = count(&node.console.text());
         self.poll(&format!("the load runs on the {}", node.name), || {
@@ -128,7 +143,7 @@ async fn migration_of_busy_vm(lab: Lab) -> anyhow::Result<()> {
 
 lab_test!(migration_of_paused_vm, Protocol::Grpc, MULTI_PROCESS);
 /// A paused VM stays paused. Its memory is sent in a pass, too.
-async fn migration_of_paused_vm(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_of_paused_vm(lab: Lab) -> anyhow::Result<()> {
     let lab = lab.with_passes().await?;
     let pause = lab.source.vmm.client().call();
     let pause = pause.start(vmservice::Vm::PauseVm, ());
@@ -220,7 +235,7 @@ lab_test!(
     Protocol::Grpc,
     MULTI_PROCESS
 );
-async fn migration_pass_cancelled_on_source(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_cancelled_on_source(lab: Lab) -> anyhow::Result<()> {
     cancel_pass(lab, On::Source).await
 }
 
@@ -229,7 +244,7 @@ lab_test!(
     Protocol::Grpc,
     MULTI_PROCESS
 );
-async fn migration_pass_cancelled_on_destination(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_cancelled_on_destination(lab: Lab) -> anyhow::Result<()> {
     cancel_pass(lab, On::Destination).await
 }
 
@@ -239,7 +254,7 @@ lab_test!(
     MULTI_PROCESS
 );
 /// The reset takes effect, and the attempt ends.
-async fn migration_guest_resets_in_pass(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_guest_resets_in_pass(lab: Lab) -> anyhow::Result<()> {
     let lab = lab.with_passes().await?;
     let relay = lab.start_stalled_pass(Timeouts::default()).await?;
     lab.source.console.command("reset")?;
@@ -279,7 +294,7 @@ lab_test!(
     Protocol::Grpc,
     MULTI_PROCESS
 );
-async fn migration_pass_loses_connection(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_loses_connection(lab: Lab) -> anyhow::Result<()> {
     lose_connection(lab, Timeouts::default(), async |_, relay| {
         relay.disconnect();
         Ok(())
@@ -293,7 +308,7 @@ lab_test!(
     MULTI_PROCESS
 );
 /// The connections stay open, but nothing arrives any more.
-async fn migration_pass_connection_is_silent(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_connection_is_silent(lab: Lab) -> anyhow::Result<()> {
     let timeouts = Timeouts {
         peer_ms: Some(2000),
         ..Default::default()
@@ -306,7 +321,7 @@ lab_test!(
     Protocol::Grpc,
     MULTI_PROCESS
 );
-async fn migration_pass_destination_terminates(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_destination_terminates(lab: Lab) -> anyhow::Result<()> {
     lose_connection(lab, Timeouts::default(), async |lab, relay| {
         lab.destination.terminate_worker()?;
         relay.proceed();
@@ -321,7 +336,7 @@ lab_test!(
     MULTI_PROCESS
 );
 /// The VM is removed while the walkers read its memory.
-async fn migration_pass_source_is_removed(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_pass_source_is_removed(lab: Lab) -> anyhow::Result<()> {
     let lab = lab.with_passes().await?;
     let relay = lab.start_stalled_pass(Timeouts::default()).await?;
     relay.slow_down();
@@ -345,7 +360,7 @@ lab_test!(
 );
 /// The client returns to the source after a successful transfer. The tracking of the
 /// memory ends while the guest runs again. The next attempt starts directly after it.
-async fn migration_returns_to_source_after_passes(lab: Lab) -> anyhow::Result<()> {
+pub(super) async fn migration_returns_to_source_after_passes(lab: Lab) -> anyhow::Result<()> {
     let lab = lab.with_passes().await?;
     lab.start_both().await?;
     let (source, destination) = (&lab.source.vmm, &lab.destination.vmm);

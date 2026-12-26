@@ -114,7 +114,8 @@ continues until one of these is true:
 - The estimate reaches the target. The source stops the VM.
 - A limit is reached: the number of passes, the time, or three passes in a row
   that did not make the rest at least 10% smaller. Then the policy decides whether
-  the source stops the VM anyway, or ends the attempt with `NOT_CONVERGED`.
+  the source stops the VM anyway, ends the attempt with `NOT_CONVERGED`, or uses
+  [post-copy](#post-copy).
 
 The client sets the policy in `readiness` of the source:
 
@@ -123,8 +124,9 @@ The client sets the policy in `readiness` of the source:
 | `target_transfer_ms` | 200 | The time for the rest of the memory. The blackout is longer, because it also contains the state of the VM |
 | `max_passes` | 10 | The largest number of passes. 0 stops the VM before its memory is sent |
 | `max_brownout_ms` | No limit | The time for all passes together |
-| `not_ready_action` | `START_BLACKOUT` | What happens if a limit is reached before the target. `ABORT` continues the VM on the source |
-| `max_transfer_ms` | No limit | If a limit is reached, and the rest needs longer than this, the attempt ends in any case |
+| `not_ready_action` | `START_BLACKOUT` | What happens if a limit is reached before the target. `ABORT` continues the VM on the source. `POST_COPY` runs the VM on the destination before all of its memory has arrived |
+| `max_transfer_ms` | No limit | If a limit is reached, and the rest needs longer than this, the attempt ends in any case. With `POST_COPY`, this only includes the memory that the destination needs before the VM can run |
+| `max_post_copy_ms` | No limit | Only for `POST_COPY`. If memory would be missing on the destination for longer than this, the attempt ends |
 | `blackout_warning_ms` | 8000 | A longer [blackout](#blackout-time) causes a warning in the log of both nodes. No other effect |
 
 `memory_walkers` is the number of threads that find and send the memory. The
@@ -165,6 +167,114 @@ estimated time, and in `refresh` how long the search for changes took. The messa
 `the memory is complete` contains the same for the blackout. The node
 `vm/migration/memory` shows the state during the migration.
 
+### Post-copy
+
+Some VMs change their memory faster than the network can transfer it. The passes then
+never reach the target, and the blackout is long. With *post-copy*, the VM runs on the
+destination before all of its memory has arrived. The blackout stays short, but a failure
+can lose the VM.
+
+```admonish danger title="A failure during post-copy loses the VM"
+While memory is missing, each node has a part of the VM: the destination has the current
+state, and the source has the missing memory. If a host, an OpenVMM process, or the
+connection fails in this time, **no node can continue the VM**. You must boot it again.
+Its disks are then in the same state as after a power failure.
+
+Without post-copy, the failure of one host never loses the VM.
+```
+
+```mermaid
+sequenceDiagram
+    participant S as Source
+    participant D as Destination
+    S->>D: Passes over the memory
+    Note over S: A limit is reached.<br/>Stops the VM
+    S->>D: Changed memory that the restore needs,<br/>and a list of all other changed pages
+    S->>D: State
+    Note over D: Runs the VM
+    par In the background
+        S->>D: Missing pages
+    and The VM accesses a missing page
+        Note over D: The access waits
+        D->>S: Request
+        S->>D: Page
+    end
+    Note over D: No page is missing
+    D->>S: The memory is complete
+```
+
+The destination only starts the VM after it has the state, and the memory that the devices
+use for their restore. An access to another missing page waits. The destination requests
+this page, and the page overtakes the others. OpenVMM uses post-copy only if a limit is
+reached before the target. Otherwise, the migration has a normal blackout, without the
+risk.
+
+To use post-copy:
+
+1. Check `migration.post_copy` of `CapabilitiesVM` on the host of the destination.
+2. Set `allow_post_copy` in the options of the destination. Otherwise, an attempt with
+   post-copy fails with `INCOMPATIBLE`.
+3. Set `not_ready_action` of the source to `POST_COPY`, and `max_passes` to 1 or more.
+   A small number starts the VM on the destination earlier, but with more missing memory.
+4. Limit the time of the risk with `max_post_copy_ms` if you need this. It is an estimate
+   before the VM stops. Nothing ends the transfer after the VM runs on the destination.
+
+| Part | Requirement |
+| --- | --- |
+| Hypervisor | KVM or WHP, on x86-64 |
+| Destination on Linux | Linux 6.6 or later, and [access to `/dev/userfaultfd`](#access-to-devuserfaultfd) |
+| Memory | Shared memory without huge pages, and not populated in advance. Memory of `CreateVM` has these properties by default |
+| Checks | `verify_memory_checksums` is off. It needs the complete memory in the blackout |
+
+**While the phase is `POST_COPY`:**
+
+- **Do not end the OpenVMM process of the source.** It has a part of the VM. OpenVMM
+  cannot prevent this. It only rejects `TeardownVM` on the source.
+- `CancelMigration` and `FinalizeMigration` fail on both nodes.
+- `RESUME` on the destination has not returned yet, although the VM runs. It returns when
+  the memory is complete. Use the event `BLACKOUT_ENDED` to find out when the VM runs.
+- A reset or a shutdown by the guest takes effect when the memory is complete.
+- `post_copy` in the status shows how much memory was missing, how much is still missing,
+  and how many pages the VM or a device had to wait for.
+- If the VM or a device waits for a page for more than a second, the destination writes a
+  warning to its log. At the end, the message `all missing pages have arrived` contains
+  how long the accesses waited.
+
+The end of the transfer follows after the end of the blackout: `POST_COPY_STARTED`,
+`BLACKOUT_ENDED`, `TRANSFER_ENDED`. Without post-copy, `TRANSFER_ENDED` precedes
+`BLACKOUT_ENDED`.
+
+If the VM is lost, the nodes report `PAGES_LOST`, and `RESUME` fails on both of them. **The
+destination decides:** if only the source reports `PAGES_LOST`, the connection can have
+failed directly after the last page, and the VM still runs on the destination.
+
+If the connection fails before the source learns that the VM runs, the source reports
+`CONNECTION_LOST`, and still accepts `RESUME`. As for each failure, only use it
+[with proof](#rules-for-clients) that the VM never ran on the destination.
+
+#### Access to /dev/userfaultfd
+
+On Linux, the destination uses `/dev/userfaultfd` to let accesses to missing memory wait,
+including the ones of the kernel. By default, only `root` can open this device. This rule
+gives access to the group `kvm`, which can already use `/dev/kvm`:
+
+```bash
+echo 'KERNEL=="userfaultfd", GROUP="kvm", MODE="0660"' |
+    sudo tee /etc/udev/rules.d/60-openvmm-userfaultfd.rules
+sudo udevadm control --reload
+sudo udevadm trigger --name-match=userfaultfd
+```
+
+```admonish warning
+A process with this access can stop a thread of the kernel at a chosen time. This makes it
+easier to use other defects of the kernel for an attack. Only give the access to users
+that run OpenVMM as the destination of a migration with post-copy.
+```
+
+The main process of OpenVMM opens the device for an attempt that allows post-copy, and
+passes it to the VM worker. The worker closes it before it receives the first message of
+the source.
+
 ## Blackout time
 
 The *blackout time* is how long no virtual processor could run: from the stop on
@@ -188,6 +298,10 @@ If the blackout takes longer than you expect:
    blackout, with their duration.
 2. Inspect the node `vm/migration` of OpenVMM during the migration. It shows what
    each state unit does or waits for, and when each operation started and ended.
+3. With [post-copy](#post-copy), look at `requested_pages_in_blackout` in the status of
+   the destination. If it is not 0, a device had to wait for memory that the source did
+   not know of. The log of the destination contains the addresses in the message `the
+   restore waited for memory`.
 
 ## Checks of the memory
 
@@ -229,6 +343,7 @@ After the transfer, the client acts like this:
 | Accepts `RESUME` | Waits, or its worker terminated | `RESUME` on the destination, then `STOP` on the source |
 | Failed | Continued the VM | Nothing |
 | Did not run the VM | Waits | `RESUME` on the source |
+| `RESUME` failed with `PAGES_LOST` | Waits | `STOP` on the source, then boot the VM again |
 | `RESUME` failed, `vm_has_run = true` | Waits | `STOP` on both nodes, then boot the VM again |
 
 The decision depends only on `allowed_actions` and `vm_has_run` in the status, not
@@ -322,6 +437,7 @@ and of the `details` of the RPC status when a call fails.
 | `CANCELLED` | The node, and the call on this node |
 | `WORKER_TERMINATED`, `WORKER_NOT_STOPPED` | The process, and its error or the exceeded limits |
 | `RELEASE_FAILED`, `RESOURCE_UNAVAILABLE` | Each external resource, with its error |
+| `PAGES_LOST` | Why the missing memory cannot arrive, for example the lost connection with its error |
 | `NOT_CONVERGED` | The limit that was reached, the number of passes, the memory that is left, and the estimated time for it |
 | `UNSUPPORTED_VM`, `INVALID_VALUE`, `MISSING_FIELD` | Each setting or field, with its path in the request |
 | `SOCKET_NOT_USABLE` | Each socket, with its error |

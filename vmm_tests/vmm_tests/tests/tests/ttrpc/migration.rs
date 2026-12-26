@@ -155,12 +155,21 @@ fn require(resolver: &petri::ArtifactResolver<'_>) -> Option<Artifacts> {
     })
 }
 
-/// Defines a test that gets two OpenVMM processes. A guest runs on the source.
+/// Defines a test that gets two OpenVMM processes. A guest runs on the source. The last
+/// parameter contains the test switches of the migration.
 macro_rules! lab_test {
     ($name:ident, $protocol:expr, $arguments:expr) => {
+        lab_test!($name, $protocol, $arguments, "");
+    };
+    ($name:ident, $protocol:expr, $arguments:expr, $switches:expr) => {
         petri::multitest!(vec![
             petri::SimpleTest::new_sync(stringify!($name), require, |params, artifacts| {
-                run_test(params, artifacts, $protocol, $arguments, $name)
+                let launch = Launch {
+                    protocol: $protocol,
+                    arguments: $arguments,
+                    switches: $switches,
+                };
+                run_test(params, artifacts, launch, $name)
             })
             .into()
         ]);
@@ -168,20 +177,28 @@ macro_rules! lab_test {
 }
 
 mod passes;
+mod post_copy;
+
+/// How the OpenVMM processes of a test run.
+#[derive(Copy, Clone)]
+struct Launch {
+    protocol: Protocol,
+    arguments: &'static [&'static str],
+    /// Separated by commas.
+    switches: &'static str,
+}
 
 fn run_test(
     params: petri::PetriTestParams<'_>,
     artifacts: Artifacts,
-    protocol: Protocol,
-    arguments: &'static [&'static str],
+    launch: Launch,
     test: impl AsyncFnOnce(Lab) -> anyhow::Result<()> + Send,
 ) -> anyhow::Result<()> {
     let log_source = params.log_source;
     let run = || {
         DefaultPool::run_with(async |driver| {
-            let test = async {
-                test(Lab::new(log_source, &driver, &artifacts, protocol, arguments).await?).await
-            };
+            let test =
+                async { test(Lab::new(log_source, &driver, &artifacts, launch).await?).await };
             mesh::CancelContext::new()
                 .with_timeout(TEST_TIMEOUT)
                 .until_cancelled(test)
@@ -359,6 +376,8 @@ struct Lab {
     options: vmservice::MigrationSourceOptions,
     /// The options of the source for the client.
     client_options: &'static [&'static str],
+    /// The guest can run on the destination before all of its memory has arrived.
+    allow_post_copy: bool,
     _dir: tempfile::TempDir,
 }
 
@@ -368,8 +387,11 @@ impl Lab {
         log_source: &petri::PetriLogSource,
         driver: &DefaultDriver,
         [openvmm, kernel, initrd]: &Artifacts,
-        protocol: Protocol,
-        arguments: &[&str],
+        Launch {
+            protocol,
+            arguments,
+            switches,
+        }: Launch,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
         let initrd = initrd_cpio::inject_into_initrd(
@@ -395,6 +417,7 @@ impl Lab {
                     log_file: name,
                     transport: "auto",
                     arguments,
+                    environment: &[("OPENVMM_MIGRATION_TEST", switches)],
                 },
             )
             .await?;
@@ -416,14 +439,20 @@ impl Lab {
             initrd: initrd_path,
             options: stop_first(),
             client_options: &["--max-passes", "0"],
+            allow_post_copy: false,
             _dir: dir,
         };
-        let arguments = lab.vm_arguments(&lab.source);
-        let created = lab.command(&lab.source, "create-vm", arguments).await?;
-        anyhow::ensure!(created == Verdict::Done);
-        lab.attach_console(&lab.source).await?;
-        lab.wait_for_ticks(&lab.source, 5).await?;
+        lab.boot().await?;
         Ok(lab)
+    }
+
+    /// Creates and starts a guest on the source.
+    async fn boot(&self) -> anyhow::Result<()> {
+        let arguments = self.vm_arguments(&self.source);
+        let created = self.command(&self.source, "create-vm", arguments).await?;
+        anyhow::ensure!(created == Verdict::Done);
+        self.attach_console(&self.source).await?;
+        self.wait_for_ticks(&self.source, 5).await
     }
 
     fn node(&self, on: On) -> &Node {
@@ -681,12 +710,27 @@ impl Lab {
         connections: TcpConnectionSet,
         timeouts: Timeouts,
     ) -> anyhow::Result<()> {
+        self.start_as(ID, node, connections, timeouts).await
+    }
+
+    async fn start_as(
+        &self,
+        id: &str,
+        node: &Node,
+        connections: TcpConnectionSet,
+        timeouts: Timeouts,
+    ) -> anyhow::Result<()> {
         let role = match connections.role {
             migration_transport_defs::Role::Source => Role::Source(self.options.clone()),
-            migration_transport_defs::Role::Destination => Role::Destination(Default::default()),
+            migration_transport_defs::Role::Destination => {
+                Role::Destination(vmservice::MigrationDestinationOptions {
+                    allow_post_copy: self.allow_post_copy,
+                    ..Default::default()
+                })
+            }
         };
         let parameters = StartParameters {
-            migration_id: ID.into(),
+            migration_id: id.into(),
             connections,
             timeouts,
             role,
@@ -781,6 +825,9 @@ impl Lab {
     ) -> anyhow::Result<Verdict> {
         let mut arguments = self.vm_arguments(&self.destination);
         arguments.extend(["--listen".into(), "127.0.0.1:0".into()]);
+        if self.allow_post_copy {
+            arguments.push("--allow-post-copy".into());
+        }
         let print = |text: &str| {
             if let Some(text) = text.strip_prefix("listening on ")
                 && let Some(address) = address.lock().take()
@@ -914,6 +961,11 @@ impl Relay {
     fn slow_down(&self) {
         self.gate.slow.store(true, Ordering::Relaxed);
         self.forward_all();
+    }
+
+    /// Stalls again after this number of bytes.
+    fn stall_after(&self, bytes: u64) {
+        *self.gate.budget.lock() = Some(bytes);
     }
 
     /// Closes all connections.

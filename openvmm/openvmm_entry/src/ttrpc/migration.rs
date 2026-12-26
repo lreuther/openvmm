@@ -205,15 +205,10 @@ pub(super) fn capabilities() -> Option<vmservice::MigrationCapabilities> {
     IS_SUPPORTED.then(|| vmservice::MigrationCapabilities {
         transports: vec![tcp::PROVIDER_ID.into()],
         memory_passes: openvmm_helpers::hypervisor::finds_changed_memory(),
-        post_copy: ACCEPTS_POST_COPY
-            && openvmm_helpers::hypervisor::supports_missing_pages()
+        post_copy: openvmm_helpers::hypervisor::supports_missing_pages()
             && crate::vm_controller::migration::can_wait_for_memory(),
     })
 }
-
-/// Whether a VM can run on the destination before all of its memory has arrived. Not until
-/// all tests run with this.
-const ACCEPTS_POST_COPY: bool = false;
 
 /// Checks whether a VM can migrate, and returns the settings that must be equal
 /// on both nodes.
@@ -453,7 +448,7 @@ pub(super) fn parse_start(
         settings,
         verify_memory_checksums: source.verify_memory_checksums,
         verify_received_pages: destination.verify_received_pages.unwrap_or(true),
-        allow_post_copy: ACCEPTS_POST_COPY && destination.allow_post_copy,
+        allow_post_copy: destination.allow_post_copy,
         readiness,
         memory_walkers,
     })
@@ -493,15 +488,8 @@ fn readiness(
         Some(Action::Unspecified) => default.not_ready_action,
         Some(Action::StartBlackout) => NotReadyAction::StartBlackout,
         Some(Action::Abort) => NotReadyAction::Abort,
-        Some(Action::PostCopy) if ACCEPTS_POST_COPY => {
-            if !openvmm_helpers::hypervisor::supports_missing_pages() {
-                let message = "the hypervisor of this host does not support POST_COPY";
-                let item = Item::new(field, "a virtual processor cannot wait for memory");
-                return Err(rejected(Reason::NotSupported, message).with(item).into());
-            }
-            NotReadyAction::PostCopy
-        }
-        Some(Action::PostCopy) | None => {
+        Some(Action::PostCopy) => NotReadyAction::PostCopy,
+        None => {
             let message = "the action is not supported";
             let item = Item::new(field, "not known to this version");
             return Err(rejected(Reason::NotSupported, message).with(item).into());
@@ -2469,18 +2457,18 @@ mod tests {
                 ..Default::default()
             })
         };
-        let destination = |verify_received_pages| {
+        let destination = |verify_received_pages, allow_post_copy| {
             Options::Destination(MigrationDestinationOptions {
                 verify_received_pages,
-                ..Default::default()
+                allow_post_copy,
             })
         };
-        for (options, checksums, pages) in [
-            (source(false), false, true),
-            (source(true), true, true),
-            (destination(None), false, true),
-            (destination(Some(false)), false, false),
-            (destination(Some(true)), false, true),
+        for (options, checksums, pages, post_copy) in [
+            (source(false), false, true, false),
+            (source(true), true, true, false),
+            (destination(None, false), false, true, false),
+            (destination(Some(false), true), false, false, true),
+            (destination(Some(true), false), false, true, false),
         ] {
             let role = match options {
                 Options::Source(_) => Role::Source,
@@ -2492,6 +2480,7 @@ mod tests {
             let (request, _peer) = server.start_accepted(request, role).await;
             assert_eq!(request.verify_memory_checksums, checksums);
             assert_eq!(request.verify_received_pages, pages);
+            assert_eq!(request.allow_post_copy, post_copy);
         }
     }
 
@@ -2529,6 +2518,16 @@ mod tests {
             max_post_copy: None,
             blackout_warning: ms(50),
         };
+        let post_copy = MigrationReadinessPolicy {
+            not_ready_action: Action::PostCopy as i32,
+            max_post_copy_ms: Some(500),
+            ..Default::default()
+        };
+        let with_post_copy = ReadinessPolicy {
+            not_ready_action: NotReadyAction::PostCopy,
+            max_post_copy: Some(ms(500)),
+            ..default
+        };
         let explicit = MigrationReadinessPolicy {
             not_ready_action: Action::StartBlackout as i32,
             ..Default::default()
@@ -2538,6 +2537,7 @@ mod tests {
             (Some(Default::default()), Some(1), default, 1),
             (Some(explicit), Some(64), default, 64),
             (Some(all), None, expected, 4),
+            (Some(post_copy), None, with_post_copy, 4),
         ] {
             let mut server = Server::new(&driver, false);
             let mut request = server.request(Role::Source);
@@ -2620,6 +2620,23 @@ mod tests {
                 ],
             ),
             (
+                |r| {
+                    source(r).verify_memory_checksums = true;
+                    source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
+                        not_ready_action: vmservice::MigrationNotReadyAction::PostCopy as i32,
+                        max_passes: Some(0),
+                        max_post_copy_ms: Some(0),
+                        ..Default::default()
+                    });
+                },
+                Api::InvalidValue,
+                &[
+                    "source.readiness.max_post_copy_ms",
+                    "source.verify_memory_checksums",
+                    "source.readiness.max_passes",
+                ],
+            ),
+            (
                 |r| r.transport = None,
                 Api::MissingField,
                 &["transport.backend"],
@@ -2664,7 +2681,7 @@ mod tests {
         }
         let mut newer = server.request(Role::Source);
         source(&mut newer).readiness = Some(vmservice::MigrationReadinessPolicy {
-            not_ready_action: 3,
+            not_ready_action: 1000,
             ..Default::default()
         });
         check_failed(

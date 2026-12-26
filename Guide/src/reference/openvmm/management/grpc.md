@@ -155,6 +155,10 @@ false, set `readiness.max_passes` to 0. OpenVMM then stops the VM before it send
 memory. Otherwise, OpenVMM
 [sends the memory while the VM runs](../../architecture/openvmm/live-migration.md#memory-passes).
 
+For a VM that changes its memory faster than the network can transfer it, consider
+[post-copy](../../architecture/openvmm/live-migration.md#post-copy). It keeps the blackout
+short, but a failure during the transfer can lose the VM.
+
 **Connections.** Establish the TCP connections, register the sockets with the
 [resource-passing protocol], and name them in `StartMigration`. OpenVMM checks the
 request, and then takes the sockets out of the registry. If the request itself is
@@ -191,7 +195,7 @@ always returns the complete error of an attempt.
 
 **Other calls.** While a migration is active, and while the VM waits for one,
 calls that change the VM fail with `FAILED_PRECONDITION`. `TeardownVM` and `Quit`
-cancel the migration.
+cancel the migration. During post-copy, `TeardownVM` fails on the source.
 
 ## Virtio-console file output
 
