@@ -6,12 +6,15 @@
 //! The orchestration runs on its own thread, because it copies guest memory.
 //! The loop that owns the VM stays responsive.
 
+mod post_copy;
+
 use super::*;
 use futures::future::BoxFuture;
 use guestmem::page_bitmap::Block;
 use membacking::ChangeTrackingError;
 use memory_range::MemoryRange;
 use mesh::CancelContext;
+use migration_orchestration::ClosableMemory;
 use migration_orchestration::Inventory;
 use migration_orchestration::Owner;
 use migration_orchestration::OwnerEvent;
@@ -26,6 +29,7 @@ use openvmm_defs::migration::GuestEvent;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
+use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use openvmm_defs::migration::StartMigrationParams;
 use state_unit::MigrationSession;
@@ -319,7 +323,10 @@ fn inventory(vm: &LoadedVm, hypervisor: ResourceName) -> Inventory {
 }
 
 /// Gives the control of all units to the orchestration.
-fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
+fn hand_over(
+    vm: &mut LoadedVm,
+    closable_memory: Result<Box<dyn ClosableMemory>, Vec<MigrationErrorItem>>,
+) -> (MigrationSession, Vm) {
     let session = vm.state_units.migration_session();
     let units = session.units().into_iter().map(|unit| Unit {
         name: unit.info().name.to_string(),
@@ -328,8 +335,7 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
         processors: *unit.info().name == *PARTITION_UNIT,
         control: Box::new(MigratedUnit(unit)),
     });
-    let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
-    let ram = ram.collect::<Vec<_>>();
+    let ram = ram(vm);
     let tracking = vm
         .inner
         .memory_manager
@@ -344,9 +350,14 @@ fn hand_over(vm: &mut LoadedVm) -> (MigrationSession, Vm) {
             changes: tracking,
             partition: vm.inner.partition.clone(),
         }),
-        closable_memory: Err(vec![MigrationErrorItem::new("RAM", "not supported")]),
+        closable_memory,
     };
     (session, migrated)
+}
+
+fn ram(vm: &LoadedVm) -> Vec<MemoryRange> {
+    let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
+    ram.collect()
 }
 
 /// Takes the control of all units back. Fails if the VM cannot continue, because
@@ -497,11 +508,37 @@ impl Migration {
     pub fn start(
         &mut self,
         vm: &mut LoadedVm,
-        params: StartMigrationParams,
+        mut params: StartMigrationParams,
     ) -> Result<(), MigrationError> {
         let role = self.role;
-        check_start(role, params.request.role, self.attempt.is_some())?;
-        inventory(vm, self.hypervisor.clone()).check(role)?;
+        let StartMigrationParams {
+            request,
+            userfaultfd,
+            ..
+        } = &mut params;
+        check_start(role, request.role, self.attempt.is_some())?;
+        let inventory = inventory(vm, self.hypervisor.clone());
+        let cannot_wait = inventory.cannot_wait();
+        inventory.check(role)?;
+        let closable_memory = match role {
+            Role::Source => {
+                let post_copy = request.readiness.not_ready_action == NotReadyAction::PostCopy;
+                if post_copy && !cannot_wait.is_empty() {
+                    let message = "the VM needs all of its memory when it starts";
+                    let mut error = rejected(MigrationErrorReason::UnsupportedVm, role, message);
+                    error.items = cannot_wait;
+                    return Err(error);
+                }
+                Err(Vec::new())
+            }
+            Role::Destination if request.allow_post_copy => {
+                post_copy::closable_memory(vm, ram(vm), userfaultfd.take(), cannot_wait)
+            }
+            Role::Destination => Err(vec![MigrationErrorItem::new(
+                "destination.allow_post_copy",
+                "the client of the destination does not allow this",
+            )]),
+        };
         if let Some(error) = &self.guest_halted {
             return Err(error.clone());
         }
@@ -531,7 +568,7 @@ impl Migration {
         let id = params.request.migration_id.clone();
         let (request_send, requests) = mesh::channel();
         let (events, event_recv) = mesh::channel();
-        let (session, vm) = hand_over(vm);
+        let (session, vm) = hand_over(vm, closable_memory);
         let owner = Owner {
             requests: request_send,
             events: event_recv,

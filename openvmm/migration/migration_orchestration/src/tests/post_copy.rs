@@ -122,6 +122,14 @@ async fn vm_runs_before_its_memory_is_complete() {
         let position = |event| events.iter().position(|other| *other == event);
         let succeeded = position(TransferEnded(TransferResult::Succeeded));
         assert!(position(OwnershipTransferReady) < succeeded, "{events:?}");
+        // The final numbers precede the result.
+        let last = &events[succeeded.unwrap() - 1];
+        let MissingPages(last) = last else {
+            panic!("{last:?}");
+        };
+        assert_eq!(last.pages, 0);
+        // Usually, somebody has to wait, but the pages can also arrive before.
+        assert!(last.requested <= expected, "{last:?}");
     }
     let position = |event| source.iter().position(|other| *other == event).unwrap();
     let started = position(PostCopyStarted {
@@ -657,6 +665,28 @@ async fn destination_decides_about_a_cancellation() {
             assert_eq!(destination.node.events().await, [end]);
         }
     }
+}
+
+/// A slow source must learn that the VM is not lost.
+#[async_test]
+async fn source_learns_that_the_memory_is_complete() {
+    let vm = vm();
+    let mut destination = Destination::new(&vm, |_| {}).await;
+    destination.send_content(&vm.ram, &[5..6]).await;
+    destination.hand_over().await;
+    destination.resume();
+    destination
+        .receive(MessageType::DESTINATION_BLACKOUT_ENDED)
+        .await;
+    destination.send_pages(&destination.memory, 5..6).await;
+    while destination.node.events.next().await.unwrap() != TransferEnded(TransferResult::Succeeded)
+    {
+    }
+    let mut limit = CancelContext::new().with_timeout(Duration::from_millis(1500));
+    let next = limit.until_cancelled(destination.node.events.next()).await;
+    assert!(next.is_err(), "{next:?}");
+    destination.receive(MessageType::ALL_PAGES_PRESENT).await;
+    assert_eq!(destination.node.events().await, [AttemptEnded]);
 }
 
 /// After the ownership transfer, a slow page is not a failure.

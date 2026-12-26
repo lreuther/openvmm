@@ -6493,6 +6493,7 @@ dependencies = [
  "tracelimit",
  "tracing",
  "uefi_specs",
+ "userfaultfd",
  "vfio_assigned_device",
  "vfio_assigned_device_resources",
  "virt",
