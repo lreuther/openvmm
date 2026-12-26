@@ -21,6 +21,7 @@ use crate::decision::source::Preparation;
 use crate::decision::source::Source;
 use crate::decision::source::SourceAction;
 use crate::decision::source::SourceEvent;
+use crate::decision::source::SourceWait;
 use crate::decision::source::State as SourceState;
 use crate::decision::source::ToDestination;
 use crate::transfer::units::UnitStep;
@@ -69,15 +70,25 @@ pub enum Mistake {
     LeavesTheTracking,
     /// The last pass does not wait until the VM has stopped.
     SendsMemoryEarly,
+    /// The destination does not notice that pages are missing.
+    IgnoresMissingPages,
+    /// The accesses to missing pages wait forever after a failure.
+    KeepsUnitsWaiting,
+    /// The source ends the attempt instead of asking the destination.
+    CancelsWithoutAsking,
+    /// The attempt ends if the missing pages need too long.
+    LimitsTheMissingPages,
 }
 
 /// How the source sends the memory.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
-pub enum Memory {
+pub enum Transfer {
     /// While the VM is stopped.
     Once,
     /// Also while the VM runs.
     Passes,
+    /// As `Passes`, but some of it follows when the VM runs on the destination.
+    PostCopy,
 }
 
 /// A kind of failure.
@@ -107,7 +118,7 @@ pub struct Limits {
     pub client_can_stop: bool,
     /// The guest can change its power state.
     pub halts: bool,
-    pub memory: Memory,
+    pub memory: Transfer,
     /// The units need a preparation.
     pub preparation: bool,
     /// The policy can end the attempt after a pass.
@@ -132,7 +143,7 @@ impl Limits {
         paused: false,
         client_can_stop: false,
         halts: false,
-        memory: Memory::Once,
+        memory: Transfer::Once,
         preparation: false,
         can_give_up: false,
         time_limit: false,
@@ -155,8 +166,10 @@ pub fn take_rows() -> BTreeSet<Row> {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum Waiting {
     ChannelsOpen,
+    MapComplete,
     MemoryComplete,
     NoGuestEvent,
+    MapSent,
     /// The answer of the owner of the VM.
     GuestHalted,
     Halted,
@@ -171,15 +184,18 @@ enum Waiting {
     Completed,
     PassFits,
     PassIsAbove,
+    PassNeedsPostCopy,
     PassIsTooLong,
     LimitReached,
     Prepared,
 }
 
-const EVENTS: [Waiting; 19] = [
+const EVENTS: [Waiting; 22] = [
     Waiting::ChannelsOpen,
+    Waiting::MapComplete,
     Waiting::MemoryComplete,
     Waiting::NoGuestEvent,
+    Waiting::MapSent,
     Waiting::GuestHalted,
     Waiting::Halted,
     Waiting::Resume,
@@ -193,6 +209,7 @@ const EVENTS: [Waiting; 19] = [
     Waiting::Completed,
     Waiting::PassFits,
     Waiting::PassIsAbove,
+    Waiting::PassNeedsPostCopy,
     Waiting::PassIsTooLong,
     Waiting::LimitReached,
     Waiting::Prepared,
@@ -275,6 +292,8 @@ enum Operation {
     None,
     Stop,
     Start,
+    /// The restore or the start waits for a missing page.
+    WaitsForPage,
     Failed,
 }
 
@@ -330,7 +349,18 @@ enum Walkers {
     Pass,
     /// The destination writes the rest of the pass.
     Flush,
+    /// With missing pages, this only sends the list of them, and the other memory.
     FinalPass,
+    MissingPages,
+}
+
+/// The memory that a node has sent or received.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Memory {
+    Incomplete,
+    /// Everything, except for the pages that are known to be missing.
+    PagesMissing,
+    Complete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -349,6 +379,8 @@ struct SourceNode {
     /// Passes that did not reach the target. More of them do not add anything.
     passes: u8,
     final_pass_allowed: bool,
+    /// The final pass leaves pages for later.
+    post_copy: bool,
     prepares: bool,
     limit_was_reached: bool,
     cleans_up: bool,
@@ -379,7 +411,9 @@ struct DestinationNode {
     ends: bool,
     completes: bool,
     connection_is_lost: bool,
-    memory_is_reported: bool,
+    memory: Memory,
+    /// All accesses to missing pages fail.
+    gave_up: bool,
     /// What the controller still has to process.
     to_controller: Queue<ToController>,
     cancelled: bool,
@@ -424,7 +458,7 @@ pub struct Pair {
     connected: bool,
     to_destination: Queue<FromSource>,
     to_source: Queue<FromDestination>,
-    memory_sent: bool,
+    memory_sent: Memory,
     states_sent: [bool; UNITS],
     guest_halted: bool,
     /// The processors of the destination ran.
@@ -436,6 +470,7 @@ pub struct Pair {
     halts: bool,
     can_give_up: bool,
     time_limit: bool,
+    transfer: Transfer,
     failures: u8,
     kinds: &'static [Failure],
     cancellations: u8,
@@ -453,14 +488,18 @@ impl Hash for Pair {
             ..
         } = self;
         let mut bits = Bits(0);
+        bits.add(source.waiting.0.into(), 32);
+        bits.add(destination.waiting.0.into(), 32);
+        state.write_u64(bits.0);
+        let mut bits = Bits(0);
         bits.add(source.core.state() as u64, 4);
         bits.add(destination.core.state() as u64, 3);
-        bits.add(source.waiting.0.into(), 19);
-        bits.add(destination.waiting.0.into(), 14);
         for unit in source.units.iter().chain(&destination.units) {
             bits.add(unit.stage as u64, 4);
-            bits.add(unit.operation as u64, 2);
+            bits.add(unit.operation as u64, 3);
         }
+        bits.add(self.memory_sent as u64, 2);
+        bits.add(destination.memory as u64, 2);
         state.write_u64(bits.0);
         let mut bits = Bits(0);
         bits.add(source.tracking as u64, 2);
@@ -485,8 +524,7 @@ impl Hash for Pair {
             self.connected,
             self.guest_halted,
             self.ran,
-            self.memory_sent,
-            destination.memory_is_reported,
+            destination.gave_up,
             source.checks_guest,
             source.result == Some(Outcome::Succeeded),
             source.connection_is_lost,
@@ -538,7 +576,7 @@ impl Pair {
             source: SourceNode {
                 core: Source::new(
                     UNITS,
-                    limits.memory == Memory::Passes,
+                    limits.memory != Transfer::Once,
                     match limits.preparation {
                         true => Preparation::Necessary,
                         false => Preparation::Done,
@@ -553,8 +591,13 @@ impl Pair {
                 release_allowed: false,
                 tracking: Tracking::Off,
                 walkers: Walkers::Idle,
-                passes: 0,
+                // Other tests cover the passes. This reduces the number of states.
+                passes: match limits.memory {
+                    Transfer::PostCopy => MAX_PASSES - 1,
+                    _ => 0,
+                },
                 final_pass_allowed: false,
+                post_copy: false,
                 prepares: false,
                 limit_was_reached: false,
                 cleans_up: false,
@@ -581,7 +624,8 @@ impl Pair {
                 ends: false,
                 completes: false,
                 connection_is_lost: false,
-                memory_is_reported: false,
+                memory: Memory::Incomplete,
+                gave_up: false,
                 to_controller: Queue::default(),
                 cancelled: false,
                 can_start: false,
@@ -598,7 +642,7 @@ impl Pair {
                 None,
             ]),
             to_source: Queue::default(),
-            memory_sent: false,
+            memory_sent: Memory::Incomplete,
             states_sent: [false; UNITS],
             guest_halted: false,
             ran: false,
@@ -608,6 +652,7 @@ impl Pair {
             halts: limits.halts,
             can_give_up: limits.can_give_up,
             time_limit: limits.time_limit,
+            transfer: limits.memory,
             failures: limits.failures,
             kinds: limits.kinds,
             cancellations: limits.cancellations,
@@ -679,7 +724,9 @@ impl Pair {
         }
         if !self.connected {
             // Nothing new arrives.
-            self.memory_sent &= destination.receives;
+            if !destination.receives {
+                self.memory_sent = Memory::Incomplete;
+            }
             source.opens = false;
         }
         // The failures that follow cannot change anything.
@@ -739,7 +786,13 @@ impl Pair {
                                 running: !self.paused,
                             }
                         }
+                        ToDestination::CancellationRequest => FromSource::CancellationRequest,
                     };
+                    if message == FromSource::CancellationRequest
+                        && self.mistake == Some(Mistake::CancelsWithoutAsking)
+                    {
+                        self.connected = false;
+                    }
                     if self.connected {
                         self.to_destination.push_back(message);
                     }
@@ -760,7 +813,10 @@ impl Pair {
                 // Each pass can end at any time.
                 SourceAction::EndPass => {}
                 SourceAction::Prepare => source.prepares = true,
-                SourceAction::SendMemory => source.final_pass_allowed = true,
+                SourceAction::SendMemory { post_copy } => {
+                    source.final_pass_allowed = true;
+                    source.post_copy = post_copy;
+                }
                 SourceAction::AllowRelease => source.release_allowed = true,
                 SourceAction::Abort => {
                     source.aborted = true;
@@ -796,6 +852,7 @@ impl Pair {
                 | SourceAction::ReportNotConverged
                 | SourceAction::ReportBlackoutStarted
                 | SourceAction::ReportOwnershipTransferReady
+                | SourceAction::ReportPostCopyStarted
                 | SourceAction::ReportBlackoutEnded
                 | SourceAction::AnswerResume => {}
             }
@@ -833,6 +890,7 @@ impl Pair {
                         },
                         ToSource::RestoreComplete => FromDestination::RestoreComplete,
                         ToSource::BlackoutEnded => FromDestination::BlackoutEnded,
+                        ToSource::AllPagesPresent => FromDestination::AllPagesPresent,
                     };
                     if self.connected {
                         self.to_source.push_back(message);
@@ -852,7 +910,11 @@ impl Pair {
                 }
                 DestinationAction::AllowStart => destination.start_allowed = true,
                 DestinationAction::Finish(outcome) => {
-                    destination.cancelled = event == DestinationEvent::Cancelled;
+                    destination.cancelled = matches!(
+                        event,
+                        DestinationEvent::Cancelled
+                            | DestinationEvent::Peer(FromSource::CancellationRequest)
+                    );
                     if outcome == Outcome::Succeeded {
                         destination.to_controller.push_back(ToController::Succeeded);
                     }
@@ -868,6 +930,9 @@ impl Pair {
                     self.connected = false;
                     self.to_destination.clear();
                 }
+                DestinationAction::GiveUp => {
+                    destination.gave_up = self.mistake != Some(Mistake::KeepsUnitsWaiting);
+                }
                 DestinationAction::EndWorker => {
                     destination.ends = true;
                     destination.connection_is_lost = true;
@@ -876,6 +941,7 @@ impl Pair {
                 }
                 DestinationAction::ReportSetupDone
                 | DestinationAction::ReportOwnershipTransferReady
+                | DestinationAction::ReportPostCopyStarted
                 | DestinationAction::ReportBlackoutEnded => {}
             }
         }
@@ -910,7 +976,7 @@ impl Pair {
             }
             Operation::Stop => return next(done(Stage::Stopped, false), Some(UnitStep::Stopped)),
             Operation::Start => return next(done(Stage::Returned, true), Some(UnitStep::Returned)),
-            Operation::None | Operation::Failed => {}
+            Operation::None | Operation::WaitsForPage | Operation::Failed => {}
         }
         if let Some(stops) = source.returns {
             // No operation of the transfer is in progress any more.
@@ -973,8 +1039,22 @@ impl Pair {
             operation: Operation::None,
             running,
         };
-        if unit.operation == Operation::Start {
-            return next(done(Stage::Started, true), Some(UnitStep::Started));
+        match unit.operation {
+            Operation::Start => {
+                return next(done(Stage::Started, true), Some(UnitStep::Started));
+            }
+            Operation::WaitsForPage if destination.gave_up => {
+                let operation = Operation::Failed;
+                return next(Unit { operation, ..unit }, None);
+            }
+            Operation::WaitsForPage if destination.memory != Memory::Complete => return None,
+            Operation::WaitsForPage => {
+                return match unit.stage {
+                    Stage::Attached => next(done(Stage::Started, true), Some(UnitStep::Started)),
+                    _ => next(done(Stage::Restored, false), Some(UnitStep::Restored)),
+                };
+            }
+            Operation::None | Operation::Stop | Operation::Failed => {}
         }
         if destination.ends || unit.operation == Operation::Failed || !destination.receives {
             return None;
@@ -1027,11 +1107,20 @@ impl Pair {
             });
             add(&|| format!("source: {message:?}"), true, next);
         } else if !self.connected && !source.connection_is_lost {
-            let next = self.change(|next| {
-                next.source.connection_is_lost = true;
-                next.source_event(SourceEvent::Failed);
-            });
-            add(&|| "source: the connection is lost".into(), true, next);
+            // The other node can say why, but this does not always arrive.
+            let lost = self.ran && self.destination.core.state() == DestinationState::Lost;
+            let reasons = [(SourceEvent::Failed, true), (SourceEvent::PagesLost, lost)];
+            for (event, _) in reasons.into_iter().filter(|(_, possible)| *possible) {
+                let next = self.change(|next| {
+                    next.source.connection_is_lost = true;
+                    next.source_event(event);
+                });
+                add(
+                    &|| format!("source: the connection is lost, {event:?}"),
+                    true,
+                    next,
+                );
+            }
         }
         let pass = |estimate| SourceEvent::PassDone {
             estimate,
@@ -1041,6 +1130,7 @@ impl Pair {
             let event = match waiting {
                 Waiting::ChannelsOpen => SourceEvent::ChannelsOpen,
                 Waiting::NoGuestEvent => SourceEvent::NoGuestEvent,
+                Waiting::MapSent => SourceEvent::MapSent,
                 Waiting::GuestHalted | Waiting::Halted => SourceEvent::Halted,
                 Waiting::Resume => SourceEvent::Resume,
                 Waiting::Cancelled => SourceEvent::Cancelled,
@@ -1049,6 +1139,7 @@ impl Pair {
                 Waiting::CleanedUp => SourceEvent::CleanedUp,
                 Waiting::PassFits => pass(Estimate::Fits),
                 Waiting::PassIsAbove => pass(Estimate::Above),
+                Waiting::PassNeedsPostCopy => pass(Estimate::PostCopy),
                 Waiting::PassIsTooLong => pass(Estimate::TooLong),
                 Waiting::LimitReached => SourceEvent::LimitReached,
                 Waiting::Prepared => SourceEvent::Prepared,
@@ -1137,12 +1228,14 @@ impl Pair {
                 add(&|| "source: the walkers are idle".into(), true, next);
             }
             Walkers::Flush => {
-                for result in [
-                    Waiting::PassFits,
-                    Waiting::PassIsAbove,
-                    Waiting::PassIsTooLong,
+                let post_copy = self.transfer == Transfer::PostCopy;
+                for (result, possible) in [
+                    (Waiting::PassFits, true),
+                    (Waiting::PassIsAbove, !post_copy),
+                    (Waiting::PassNeedsPostCopy, post_copy),
+                    (Waiting::PassIsTooLong, self.can_give_up),
                 ] {
-                    if result == Waiting::PassIsTooLong && !self.can_give_up {
+                    if !possible {
                         continue;
                     }
                     let next = self.change(|next| {
@@ -1157,10 +1250,18 @@ impl Pair {
                     add(&|| format!("source: {result:?}"), inside, next);
                 }
             }
-            Walkers::FinalPass => {
+            Walkers::FinalPass if source.post_copy => {
+                let next = self.change(|next| {
+                    next.source.walkers = Walkers::MissingPages;
+                    next.source.waiting.insert(Waiting::MapSent);
+                    next.memory_sent = Memory::PagesMissing;
+                });
+                add(&|| "source: the map is sent".into(), true, next);
+            }
+            Walkers::FinalPass | Walkers::MissingPages => {
                 let next = self.change(|next| {
                     next.source.walkers = Walkers::Idle;
-                    next.memory_sent = true;
+                    next.memory_sent = Memory::Complete;
                 });
                 add(&|| "source: the memory is sent".into(), true, next);
             }
@@ -1169,7 +1270,7 @@ impl Pair {
             true => source.stop_allowed,
             false => source.final_pass_allowed,
         };
-        let sent = self.memory_sent || source.walkers == Walkers::FinalPass;
+        let sent = self.memory_sent != Memory::Incomplete || source.walkers == Walkers::FinalPass;
         if allowed && !sent && !ends && source.tracking == Tracking::On {
             let next = self.change(|next| {
                 next.source.final_pass_allowed = false;
@@ -1205,10 +1306,21 @@ impl Pair {
             if let Some(next) = self.destination_unit(index) {
                 add(&|| format!("destination: unit {index}"), true, next);
             }
+            if self.needs_memory(index)
+                && destination.memory == Memory::PagesMissing
+                && !destination.gave_up
+            {
+                let next = self.change(|next| {
+                    next.destination.units[index].operation = Operation::WaitsForPage;
+                });
+                let name = || format!("destination: unit {index} waits for a page");
+                add(&name, true, next);
+            }
         }
         if destination.ends {
-            let units = destination.units.iter();
-            if units.clone().all(|unit| unit.operation != Operation::Start) {
+            let active =
+                |unit: &Unit| matches!(unit.operation, Operation::Start | Operation::WaitsForPage);
+            if !destination.units.iter().any(active) {
                 let next = self.change(|next| {
                     let destination = &mut next.destination;
                     destination.life = Life::Gone;
@@ -1248,9 +1360,15 @@ impl Pair {
             });
             add(&|| "destination: the connection is lost".into(), true, next);
         }
+        // The receiver of the memory reports its steps in their order.
+        let map_waits = (destination.waiting.iter()).any(|event| event == Waiting::MapComplete);
         for waiting in destination.waiting.iter() {
+            if waiting == Waiting::MemoryComplete && map_waits {
+                continue;
+            }
             let event = match waiting {
                 Waiting::ChannelsOpen => DestinationEvent::ChannelsOpen,
+                Waiting::MapComplete => DestinationEvent::MapComplete,
                 Waiting::MemoryComplete => DestinationEvent::MemoryComplete,
                 Waiting::Resume => DestinationEvent::Resume,
                 Waiting::Cancelled => DestinationEvent::Cancelled,
@@ -1270,10 +1388,19 @@ impl Pair {
             });
             add(&|| format!("destination: {event:?}"), true, next);
         }
-        if self.memory_sent && destination.receives && !destination.memory_is_reported {
+        if self.memory_sent > destination.memory && destination.receives && !destination.gave_up {
+            // The missing pages follow the map.
+            let map = self.source.post_copy && destination.memory == Memory::Incomplete;
             let next = self.change(|next| {
-                next.destination.memory_is_reported = true;
-                next.destination.waiting.insert(Waiting::MemoryComplete);
+                let (memory, event) = match map && !self.has(Mistake::IgnoresMissingPages) {
+                    true => (Memory::PagesMissing, Waiting::MapComplete),
+                    false => (Memory::Complete, Waiting::MemoryComplete),
+                };
+                next.destination.memory = match map {
+                    true => Memory::PagesMissing,
+                    false => memory,
+                };
+                next.destination.waiting.insert(event);
             });
             add(&|| "destination: the memory is written".into(), true, next);
         }
@@ -1438,16 +1565,45 @@ impl Pair {
         }
     }
 
+    /// Whether an operation of a unit of the destination accesses the memory.
+    fn needs_memory(&self, index: usize) -> bool {
+        let destination = &self.destination;
+        let unit = destination.units[index];
+        let restores = unit.stage == Stage::Waiting
+            && unit.operation == Operation::None
+            && destination.receives
+            && !destination.ends
+            && self.states_sent[index]
+            && destination.restore_allowed;
+        restores || unit.operation == Operation::Start
+    }
+
     fn failures(&self, source_exists: bool, destination_exists: bool, add: &mut Add<'_>) {
         let can = |kind| self.kinds.contains(&kind);
+        // If pages are missing, each failure except for a slow unit can cost the VM.
+        let post_copy = self.transfer == Transfer::PostCopy;
         if self.connected && can(Failure::Connection) {
-            let next = self.change(|next| next.connected = false);
+            let next = self.change(|next| {
+                next.connected = false;
+                next.loss_has_cause |= post_copy;
+            });
             add(&|| "the connection is lost".into(), false, next);
         }
         if source_exists && self.source.returns.is_none() {
             if can(Failure::Transfer) {
-                let next = self.change(|next| next.source.waiting.insert(Waiting::Failed));
+                let next = self.change(|next| {
+                    next.source.waiting.insert(Waiting::Failed);
+                    next.loss_has_cause |= post_copy;
+                });
                 add(&|| "the source fails".into(), false, next);
+            }
+            let limited = match self.has(Mistake::LimitsTheMissingPages) {
+                true => self.source.core.state() == SourceState::Ready,
+                false => self.source.core.waits_for() == Some(SourceWait::Restore),
+            };
+            if limited && post_copy && can(Failure::Transfer) {
+                let next = self.change(|next| next.source.waiting.insert(Waiting::Failed));
+                add(&|| "the source does not wait longer".into(), false, next);
             }
             if self.source.tracking == Tracking::Starting && can(Failure::Transfer) {
                 let next = self.change(|next| {
@@ -1475,23 +1631,22 @@ impl Pair {
         }
         if destination_exists {
             if self.destination.core.result().is_none() && can(Failure::Transfer) {
-                let next = self.change(|next| next.destination.waiting.insert(Waiting::Failed));
+                let next = self.change(|next| {
+                    next.destination.waiting.insert(Waiting::Failed);
+                    next.loss_has_cause |= post_copy;
+                });
                 add(&|| "the destination fails".into(), false, next);
             }
             for index in 0..UNITS {
-                let unit = self.destination.units[index];
-                let restores = unit.stage == Stage::Waiting
-                    && unit.operation == Operation::None
-                    && self.destination.receives
-                    && self.states_sent[index]
-                    && self.destination.restore_allowed;
-                let starts = unit.operation == Operation::Start;
-                if (restores || starts) && can(Failure::Unit) {
+                let operation = self.destination.units[index].operation;
+                let starts = operation == Operation::Start;
+                let waits = operation == Operation::WaitsForPage;
+                if (self.needs_memory(index) || waits) && can(Failure::Unit) {
                     let next = self.change(|next| {
                         let destination = &mut next.destination;
                         destination.units[index].operation = Operation::Failed;
                         destination.waiting.insert(Waiting::UnitFailed);
-                        next.loss_has_cause |= index == PROCESSORS && starts;
+                        next.loss_has_cause |= index == PROCESSORS && starts || post_copy;
                     });
                     add(&|| format!("destination: unit {index} fails"), false, next);
                     let next =
@@ -1574,8 +1729,18 @@ impl World for Pair {
         )?;
         fails(
             destination.units.iter().any(|u| u.stage != Stage::Waiting)
-                && !destination.memory_is_reported,
+                && destination.memory == Memory::Incomplete,
             "a unit was restored before the memory",
+        )?;
+        fails(
+            source.result == Some(Outcome::Succeeded)
+                && destination.life == Life::Alive
+                && destination.memory != Memory::Complete,
+            "the transfer succeeded, but pages are missing",
+        )?;
+        fails(
+            destination.life == Life::Ended && destination.memory != Memory::Complete,
+            "the attempt has ended, but pages are missing",
         )?;
         fails(
             *ran && source.core.state() < SourceState::Ready && !source_terminated,
@@ -1597,7 +1762,7 @@ impl World for Pair {
             "the VM ran after a cancellation",
         )?;
         fails(
-            source.walkers == Walkers::FinalPass
+            matches!(source.walkers, Walkers::FinalPass | Walkers::MissingPages)
                 && source
                     .units
                     .iter()

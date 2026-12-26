@@ -23,6 +23,9 @@ pub enum FromSource {
         /// Whether the VM ran before the migration.
         running: bool,
     },
+    /// A client cancelled the migration on the source after the ownership transfer.
+    /// Only this node knows whether the VM can already run.
+    CancellationRequest,
 }
 
 /// A message to the source. The driver adds its content.
@@ -30,8 +33,11 @@ pub enum FromSource {
 pub enum ToSource {
     Reply,
     Comparison,
+    /// All units are restored. Without missing pages, the transfer has ended.
     RestoreComplete,
     BlackoutEnded,
+    /// The missing pages have arrived, so the transfer has ended.
+    AllPagesPresent,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -39,6 +45,9 @@ pub enum DestinationEvent {
     /// A valid message. The state must expect it, see [`Destination::expects`].
     Peer(FromSource),
     ChannelsOpen,
+    /// The memory is complete, except for the pages that are known to be missing. They
+    /// follow, and an access to one of them waits for it.
+    MapComplete,
     /// The memory is complete.
     MemoryComplete,
     /// The task of a unit did a step.
@@ -81,9 +90,14 @@ pub enum DestinationAction {
     AllowStart,
     ReportSetupDone,
     ReportOwnershipTransferReady,
+    /// The VM can run while pages are missing.
+    ReportPostCopyStarted,
     ReportBlackoutEnded,
     /// End the transfer, and tell the other node why.
     Abort,
+    /// The missing pages will never arrive. Let all accesses to them fail, so that no
+    /// unit waits any more.
+    GiveUp,
     /// Report the result of the transfer.
     Finish(Outcome),
     /// Wait until the other node has all messages, but not for long.
@@ -118,9 +132,22 @@ pub enum State {
     /// The content arrives, and the units are restored and attached. The
     /// transfer ends in this state.
     Transfer,
-    /// The units start. Only from here on, a processor can run.
+    /// The units start. Only from here on, a processor can run. If pages are missing,
+    /// the transfer ends in this state.
     Running,
+    /// The VM could run, but its memory will never be complete.
+    Lost,
     Ended,
+}
+
+/// How much of the memory has arrived.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+enum Memory {
+    /// Nobody can use it.
+    Incomplete,
+    /// Everybody can use it, and waits at the missing pages.
+    PagesMissing,
+    Complete,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -131,10 +158,17 @@ pub struct Destination {
     restored: usize,
     attached: usize,
     started: usize,
-    memory_complete: bool,
+    memory: Memory,
+    /// Some of the memory follows after the restore.
+    post_copy: bool,
     /// Whether the VM ran before, after the source is ready.
     source_ready: Option<bool>,
     resumed: bool,
+    /// The source knows that all units are restored.
+    restore_reported: bool,
+    /// The controller knows that the processors can start, or will know it.
+    processors_can_start: bool,
+    blackout_ended: bool,
     result: Option<Outcome>,
 }
 
@@ -147,9 +181,13 @@ impl Destination {
             restored: 0,
             attached: 0,
             started: 0,
-            memory_complete: false,
+            memory: Memory::Incomplete,
+            post_copy: false,
             source_ready: None,
             resumed: false,
+            restore_reported: false,
+            processors_can_start: false,
+            blackout_ended: false,
             result: None,
         }
     }
@@ -168,9 +206,22 @@ impl Destination {
             State::Protocol => Some(DestinationWait::Negotiation),
             State::Compare | State::Select => Some(DestinationWait::Comparison),
             State::Open => Some(DestinationWait::Channels),
+            // A limit must not end the attempt when the VM can run here.
+            State::Transfer if self.waits_for_pages() => None,
             State::Transfer if self.result.is_none() => Some(DestinationWait::Content),
-            State::Transfer | State::Running | State::Ended => None,
+            State::Transfer | State::Running | State::Lost | State::Ended => None,
         }
+    }
+
+    /// Whether the source has given up the VM, while pages are missing.
+    fn waits_for_pages(&self) -> bool {
+        self.memory == Memory::PagesMissing && self.source_is_ready()
+    }
+
+    /// Whether an operation of a unit that takes long is not a failure, because it can
+    /// wait for a missing page.
+    pub fn ignores_unit_limits(&self) -> bool {
+        self.waits_for_pages()
     }
 
     /// Whether the source has given up the VM.
@@ -181,7 +232,7 @@ impl Destination {
     /// Whether the client may run the VM on this node. It does not have to wait
     /// for the end of the transfer.
     pub fn accepts_resume(&self) -> bool {
-        !self.resumed && !matches!(self.state, State::Running | State::Ended)
+        !self.resumed && !matches!(self.state, State::Running | State::Lost | State::Ended)
     }
 
     /// Whether the source may send `message` now. Everything else is a violation
@@ -196,6 +247,8 @@ impl Destination {
             FromSource::OwnershipTransferReady { .. } => {
                 matches!(self.state, State::Open | State::Transfer) && self.source_ready.is_none()
             }
+            // This can be too late.
+            FromSource::CancellationRequest => self.source_is_ready(),
         }
     }
 
@@ -238,11 +291,21 @@ impl Destination {
                 actions.extend(self.check());
                 (self.state, actions)
             }
-            (State::Transfer, Event::MemoryComplete) => {
-                self.memory_complete = true;
-                let mut actions = vec![Action::AllowRestore];
+            (State::Transfer, Event::MapComplete) => {
+                self.memory = Memory::PagesMissing;
+                self.post_copy = true;
+                let mut actions = vec![Action::ReportPostCopyStarted, Action::AllowRestore];
                 actions.extend(self.check());
                 (State::Transfer, actions)
+            }
+            (State::Transfer | State::Running, Event::MemoryComplete) => {
+                let mut actions = Vec::new();
+                if self.memory == Memory::Incomplete {
+                    actions.push(Action::AllowRestore);
+                }
+                self.memory = Memory::Complete;
+                actions.extend(self.check());
+                (self.state, actions)
             }
             (State::Transfer, Event::Unit(UnitStep::Restored)) => {
                 self.restored += 1;
@@ -259,16 +322,16 @@ impl Destination {
                 self.attached += 1;
                 match self.source_ready {
                     _ if self.attached != self.units => (State::Transfer, Vec::new()),
-                    Some(true) => (State::Transfer, vec![Action::ReportProcessorsCanStart]),
+                    Some(true) => {
+                        self.processors_can_start = true;
+                        (State::Transfer, vec![Action::ReportProcessorsCanStart])
+                    }
                     // No unit starts.
-                    Some(false) => (
-                        State::Running,
-                        vec![
-                            Action::AllowStart,
-                            Action::ReportBlackoutEnded,
-                            Action::Complete,
-                        ],
-                    ),
+                    Some(false) => {
+                        let mut actions = vec![Action::AllowStart, Action::ReportBlackoutEnded];
+                        self.end_blackout(&mut actions);
+                        (State::Running, actions)
+                    }
                     None => unreachable!("the units wait for the source"),
                 }
             }
@@ -280,30 +343,36 @@ impl Destination {
                 if self.started != self.units {
                     return Vec::new();
                 }
-                let actions = vec![
+                let mut actions = vec![
                     Action::ReportBlackoutEnded,
                     Action::Send(ToSource::BlackoutEnded),
-                    Action::Complete,
                 ];
+                self.end_blackout(&mut actions);
                 (State::Running, actions)
             }
             (State::Running, Event::Completed) => (State::Ended, vec![Action::End]),
 
+            // The controller thinks that the VM runs here, so a cancellation is too late.
+            (
+                State::Transfer | State::Running,
+                Event::Cancelled | Event::Peer(FromSource::CancellationRequest),
+            ) if self.processors_can_start => return Vec::new(),
+            // The unit can wait for a missing page.
+            (State::Transfer, Event::UnitTimeout) if self.waits_for_pages() => return Vec::new(),
             (
                 State::Protocol | State::Compare | State::Select | State::Open | State::Transfer,
                 Event::Cancelled
+                | Event::Peer(FromSource::CancellationRequest)
                 | Event::Failed
                 | Event::UnitFailed
                 | Event::UnitTimeout
                 | Event::VmGone,
-            ) if !succeeded => (
-                State::Ended,
-                vec![
-                    Action::Abort,
-                    self.finish(Outcome::Failed),
-                    Action::EndWorker,
-                ],
-            ),
+            ) if !succeeded => (State::Ended, self.fail()),
+            // The driver knows whether a processor ran. If not, the VM can continue on the
+            // source.
+            (State::Running, Event::Failed | Event::UnitFailed | Event::VmGone) if !succeeded => {
+                (State::Lost, self.fail())
+            }
             // The transfer stays a success, but the VM cannot run here.
             (State::Transfer, Event::UnitFailed | Event::UnitTimeout | Event::VmGone)
             | (State::Running, Event::UnitFailed | Event::VmGone) => {
@@ -311,7 +380,10 @@ impl Destination {
             }
             // The result is final, so these events are late or have no meaning.
             // Ending the worker would lose the VM.
-            (State::Transfer | State::Running, Event::Cancelled | Event::Failed)
+            (
+                State::Transfer | State::Running,
+                Event::Cancelled | Event::Peer(FromSource::CancellationRequest) | Event::Failed,
+            )
             | (State::Running, Event::UnitTimeout) => return Vec::new(),
             (state, event) => panic!("unexpected {event:?} in {state:?}"),
         };
@@ -325,16 +397,45 @@ impl Destination {
         DestinationAction::Finish(outcome)
     }
 
+    /// Ends the transfer without a success, and then the worker.
+    fn fail(&mut self) -> Vec<DestinationAction> {
+        let mut actions = vec![DestinationAction::Abort];
+        // Otherwise, a unit could wait forever.
+        if self.memory == Memory::PagesMissing {
+            actions.push(DestinationAction::GiveUp);
+        }
+        actions.extend([self.finish(Outcome::Failed), DestinationAction::EndWorker]);
+        actions
+    }
+
     /// The transfer succeeds when the memory is complete, all units are
     /// restored, and the source is ready.
     fn check(&mut self) -> Vec<DestinationAction> {
-        let complete = self.memory_complete && self.restored == self.units;
-        if !complete || self.source_ready.is_none() || self.result.is_some() {
-            return Vec::new();
+        let mut actions = Vec::new();
+        let restored = self.memory != Memory::Incomplete && self.restored == self.units;
+        if !restored || !self.source_is_ready() {
+            return actions;
         }
-        vec![
-            DestinationAction::Send(ToSource::RestoreComplete),
-            self.finish(Outcome::Succeeded),
-        ]
+        if !std::mem::replace(&mut self.restore_reported, true) {
+            actions.push(DestinationAction::Send(ToSource::RestoreComplete));
+        }
+        if self.memory == Memory::Complete && self.result.is_none() {
+            if self.post_copy {
+                actions.push(DestinationAction::Send(ToSource::AllPagesPresent));
+            }
+            actions.push(self.finish(Outcome::Succeeded));
+            if self.blackout_ended {
+                actions.push(DestinationAction::Complete);
+            }
+        }
+        actions
+    }
+
+    /// The attempt ends after the blackout and the transfer.
+    fn end_blackout(&mut self, actions: &mut Vec<DestinationAction>) {
+        self.blackout_ended = true;
+        if self.result == Some(Outcome::Succeeded) {
+            actions.push(DestinationAction::Complete);
+        }
     }
 }

@@ -332,7 +332,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.stop_allowed.open();
                 }
                 SourceAction::CheckGuest => operations.start(source.check_guest()),
-                SourceAction::SendMemory => operations.start(async {
+                SourceAction::SendMemory { post_copy: _ } => operations.start(async {
                     let verify = request.verify_memory_checksums;
                     memory
                         .final_pass(verify.then_some(&tasks.state_saved))
@@ -342,6 +342,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     memory.check_late_changes().await;
                     Ok(Completed::Transferred)
                 }),
+                SourceAction::ReportPostCopyStarted => unreachable!("no page is missing"),
                 SourceAction::AllowRelease => tasks.state_saved.open(),
                 SourceAction::Finish(outcome) => source.finish(outcome),
                 SourceAction::Undo => {
@@ -514,6 +515,7 @@ impl SourceIo {
                 features: Vec::new(),
                 channels: data_channels(self.description.units.len()),
             }),
+            ToDestination::CancellationRequest => unreachable!("no page is missing"),
             ToDestination::OwnershipTransferReady => {
                 ControlMessage::OwnershipTransferReady(OwnershipTransferReady {
                     running: self.running,
@@ -584,7 +586,7 @@ impl SourceIo {
     fn finish(&self, outcome: Outcome) {
         let result = match outcome {
             Outcome::Succeeded => TransferResult::Succeeded,
-            Outcome::Failed => {
+            Outcome::Failed | Outcome::Lost => {
                 let error = self.error.get();
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
