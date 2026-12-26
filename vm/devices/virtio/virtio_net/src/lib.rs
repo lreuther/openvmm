@@ -260,6 +260,26 @@ enum QueuePairState {
     },
     /// Both queues started, worker running.
     Active,
+    /// Worker removed. Holds the state of each queue until the queue is
+    /// stopped, because stopping one queue removes the worker of both.
+    Stopped {
+        rx: Option<QueueState>,
+        tx: Option<QueueState>,
+    },
+}
+
+/// Returns the state from which a stopped `queue` must be restarted.
+///
+/// Descriptors are completed in order, so the outstanding ones are exactly
+/// `[used_index, avail_index)`. Their buffers are lost with the backend queue,
+/// so the restarted queue must fetch them again. The backend may already have
+/// sent an outstanding TX packet, which is then sent twice.
+fn restart_state(queue: &VirtioQueue) -> QueueState {
+    let used_index = queue.queue_state().used_index;
+    QueueState {
+        avail_index: used_index,
+        used_index,
+    }
 }
 
 impl VirtioDevice for Device {
@@ -344,7 +364,7 @@ impl VirtioDevice for Device {
         let is_rx = idx.is_multiple_of(2);
 
         match &self.pairs[pair_idx] {
-            QueuePairState::Empty => {
+            QueuePairState::Empty | QueuePairState::Stopped { .. } => {
                 // First queue of the pair — buffer it.
 
                 // Build the driver for this queue pair
@@ -468,35 +488,51 @@ impl VirtioDevice for Device {
 
     async fn stop_queue(&mut self, idx: u16) -> Option<QueueState> {
         let pair_idx = (idx / 2) as usize;
+        let stopping_rx = idx.is_multiple_of(2);
 
-        if pair_idx < self.pairs.len() {
-            if let QueuePairState::HalfOpen { is_rx, .. } = self.pairs[pair_idx] {
-                let stopping_rx = idx.is_multiple_of(2);
-                if is_rx != stopping_rx {
-                    // The caller is stopping the queue that wasn't started;
-                    // leave the pending half intact.
-                    return None;
+        if matches!(self.pairs.get(pair_idx)?, QueuePairState::Active) {
+            let was_running = self.coordinator.stop().await;
+            if let Some(coordinator) = self.coordinator.state_mut() {
+                for worker in &mut coordinator.workers {
+                    worker.stop().await;
                 }
-                // Drop the pending half-open queue.
-                self.pairs[pair_idx] = QueuePairState::Empty;
-            } else if matches!(self.pairs[pair_idx], QueuePairState::Active) {
-                let was_running = self.coordinator.stop().await;
-                if let Some(coordinator) = self.coordinator.state_mut() {
-                    for worker in &mut coordinator.workers {
-                        worker.stop().await;
-                    }
+            }
+            // The coordinator owns the workers of all pairs, so keep the queue
+            // states of all pairs.
+            for (pair, worker) in self.pairs.iter_mut().zip(self.coordinator.remove().workers) {
+                if let Some(worker) = worker.state() {
+                    *pair = QueuePairState::Stopped {
+                        rx: Some(restart_state(&worker.virtio_state.rx_queue)),
+                        tx: Some(restart_state(&worker.virtio_state.tx_queue)),
+                    };
                 }
-                let _ = self.coordinator.remove();
-                self.pairs[pair_idx] = QueuePairState::Empty;
-                // Device-wide shutdown stops the coordinator before stopping queues.
-                if was_running {
-                    self.start_device();
-                }
+            }
+            // Device-wide shutdown stops the coordinator before stopping queues.
+            if was_running {
+                self.start_device();
             }
         }
 
-        // We don't support save/restore of virtio-net queue state yet.
-        None
+        match &mut self.pairs[pair_idx] {
+            QueuePairState::HalfOpen { queue, is_rx, .. } if *is_rx == stopping_rx => {
+                // Drop the pending half-open queue.
+                let state = queue.queue_state();
+                self.pairs[pair_idx] = QueuePairState::Empty;
+                Some(state)
+            }
+            QueuePairState::Stopped { rx, tx } => {
+                if stopping_rx {
+                    rx.take()
+                } else {
+                    tx.take()
+                }
+            }
+            // The caller is stopping a queue that wasn't started; leave a
+            // pending half intact.
+            QueuePairState::Empty | QueuePairState::HalfOpen { .. } | QueuePairState::Active => {
+                None
+            }
+        }
     }
 
     async fn reset(&mut self) {
