@@ -112,6 +112,8 @@ pub struct Session {
     /// The transport delivers each signal once, but several operations can wait
     /// for the reason of the other node.
     peer_signals: futures::lock::Mutex<PeerSignals>,
+    /// What the other node said when it ended the transfer.
+    peer_reason: Mutex<Option<MigrationError>>,
 }
 
 /// Reports to the controller. The threads that send the memory share it.
@@ -212,6 +214,7 @@ impl Session {
                 missing_pages: Default::default(),
             }),
             peer_signals: Default::default(),
+            peer_reason: Default::default(),
         }
     }
 
@@ -399,15 +402,18 @@ impl Session {
         }
         // The reason of the other node is more exact than the failure that
         // follows when it closes its connections.
-        known
-            .details
-            .clone()
-            .or_else(|| {
-                let AbortReason { code, text } = known.abort.clone()?;
-                let peer = Some(self.role.peer());
-                Some(MigrationError::new(code.into(), peer, text))
-            })
-            .or_else(|| known.failure.clone())
+        let reason = known.details.clone().or_else(|| {
+            let AbortReason { code, text } = known.abort.clone()?;
+            let peer = Some(self.role.peer());
+            Some(MigrationError::new(code.into(), peer, text))
+        });
+        *self.peer_reason.lock() = reason.clone();
+        reason.or_else(|| known.failure.clone())
+    }
+
+    /// Whether the other node ended the transfer with this error.
+    pub fn is_from_peer(&self, error: &MigrationError) -> bool {
+        self.peer_reason.lock().as_ref() == Some(error)
     }
 
     fn fatal(&self, error: &FatalError) -> MigrationError {

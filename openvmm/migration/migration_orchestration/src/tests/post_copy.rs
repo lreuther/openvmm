@@ -674,6 +674,64 @@ async fn destination_decides_about_a_cancellation() {
     }
 }
 
+/// The connection fails while this node still processes the last pages.
+#[async_test]
+async fn pages_that_arrived_before_a_failure_are_used() {
+    let vm = vm();
+    let mut destination = Destination::new(&vm, |_| {}).await;
+    // More messages than there are threads.
+    destination.send_content(&vm.ram, &[0..2560]).await;
+    destination.hand_over().await;
+    destination.resume();
+    destination
+        .receive(MessageType::DESTINATION_BLACKOUT_ENDED)
+        .await;
+    let installs_wait = destination.node.memory.installs_wait.clone();
+    installs_wait.store(true, Ordering::Relaxed);
+    destination.send_pages(&destination.memory, 0..2560).await;
+    let wait = async || {
+        let mut limit = CancelContext::new().with_timeout(Duration::from_millis(300));
+        limit.cancelled().await;
+    };
+    wait().await;
+    let Destination { mut node, peer, .. } = destination;
+    peer.session.abort(&crate::session::cancelled(Role::Source));
+    wait().await;
+    installs_wait.store(false, Ordering::Relaxed);
+    let events = node.events().await;
+    assert!(events.contains(&TransferEnded(TransferResult::Succeeded)));
+    assert_eq!(events.last(), Some(&AttemptEnded));
+    assert_eq!(node.returned().await, Some(true));
+}
+
+/// The VM is removed while its pages are missing. The source must not continue it.
+#[async_test]
+async fn source_learns_that_a_removed_vm_ran() {
+    for runs in [false, true] {
+        let vm = vm();
+        let mut destination = Destination::new(&vm, |_| {}).await;
+        destination.send_content(&vm.ram, &[5..6]).await;
+        destination.hand_over().await;
+        destination.receive(MessageType::VM_RESTORE_COMPLETE).await;
+        if runs {
+            destination.resume();
+            destination
+                .receive(MessageType::DESTINATION_BLACKOUT_ENDED)
+                .await;
+        }
+        drop(destination.node.owner.take());
+        let Peer { session, channels } = &mut destination.peer;
+        let error = receive(session, channels, MessageType::ALL_PAGES_PRESENT);
+        let error = error.await.err().unwrap();
+        let expected = match runs {
+            true => MigrationErrorReason::PagesLost,
+            false => MigrationErrorReason::Cancelled,
+        };
+        assert_eq!(error.reason, expected, "{error:?}");
+        assert_eq!(error.node, Some(Role::Destination));
+    }
+}
+
 /// A slow source must learn that the VM is not lost.
 #[async_test]
 async fn source_learns_that_the_memory_is_complete() {
@@ -1022,4 +1080,25 @@ async fn source_does_not_cancel_alone() {
         source.node.transfer().await.last(),
         Some(&TransferEnded(TransferResult::Succeeded))
     );
+}
+
+/// The source says that it does not know whether the VM ran, unless the destination has
+/// told it.
+#[async_test]
+async fn source_says_what_it_does_not_know() {
+    let last_item = |error: &MigrationError| error.items.last().map(|item| item.name.clone());
+    // The VM is removed from the source.
+    let mut source = Source::new(100..900).await;
+    drop(source.node.owner.take());
+    let error = source.node.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::Cancelled);
+    assert_eq!(last_item(&error).as_deref(), Some("destination"));
+    // The destination cancels before the VM runs.
+    let mut source = Source::new(100..900).await;
+    let cancelled = crate::session::cancelled(Role::Destination);
+    source.peer.session.abort(&cancelled);
+    let error = source.node.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::Cancelled);
+    assert_eq!(last_item(&error), None);
+    source.node.resume().await.unwrap();
 }

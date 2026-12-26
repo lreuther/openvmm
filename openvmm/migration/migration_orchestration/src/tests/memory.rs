@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::ThreadId;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
@@ -37,6 +38,8 @@ pub struct TestMemory {
     state: Mutex<State>,
     /// Only for [`TestMemory::closable`], and until somebody takes it.
     closable: Mutex<Option<Box<dyn ClosableMemory>>>,
+    /// The installation of missing pages waits while this is set.
+    pub installs_wait: Arc<AtomicBool>,
     /// The owner of the memory.
     _manager: Option<Box<dyn Send + Sync>>,
 }
@@ -82,6 +85,7 @@ impl TestMemory {
             memory: GuestMemory::new_multi_region("test", 1 << 30, blocks).unwrap(),
             state: Default::default(),
             closable: Default::default(),
+            installs_wait: Default::default(),
             _manager: None,
         })
     }
@@ -98,15 +102,18 @@ impl TestMemory {
             let memory = manager.client().guest_memory().await.unwrap();
             (manager, memory)
         });
+        let installs_wait = Arc::new(AtomicBool::new(false));
         let closable = real::Closable {
             memory: manager.closable_ram().unwrap(),
             ram: ram.to_vec(),
+            installs_wait: installs_wait.clone(),
         };
         Arc::new(Self {
             ram: ram.to_vec(),
             memory,
             state: Default::default(),
             closable: Mutex::new(Some(Box::new(closable))),
+            installs_wait,
             _manager: Some(Box::new(Mutex::new(manager))),
         })
     }
@@ -197,10 +204,14 @@ mod real {
     use memory_range::MemoryRange;
     use openvmm_defs::migration::MigrationError;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     pub struct Closable {
         pub memory: membacking::ClosableRam,
         pub ram: Vec<MemoryRange>,
+        pub installs_wait: Arc<AtomicBool>,
     }
 
     impl ClosableMemory for Closable {
@@ -216,14 +227,14 @@ mod real {
             Box::pin(async move {
                 let (pages, requests) = self.memory.close(self.ram, handling).await.unwrap();
                 Ok(ClosedMemory {
-                    pages: Arc::new(Real(pages)),
+                    pages: Arc::new(Real(pages, self.installs_wait)),
                     requests,
                 })
             })
         }
     }
 
-    struct Real(membacking::MissingPages);
+    struct Real(membacking::MissingPages, Arc<AtomicBool>);
 
     fn failed(error: membacking::MissingPagesError) -> MissingPagesError {
         MissingPagesError::Invalid(error.into())
@@ -247,6 +258,9 @@ mod real {
             range: MemoryRange,
             content: &[u8],
         ) -> Result<InstalledPages, MissingPagesError> {
+            while self.1.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let installed = self.0.install(range, content).map_err(failed)?;
             Ok(InstalledPages {
                 installed: installed.installed,

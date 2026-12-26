@@ -150,6 +150,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
     // The destination asks for the clock after the selection.
     let mut clock_replies = 0;
     let mut peer_blackout_ended = false;
+    let mut handed_over = false;
     let mut vm_is_gone = false;
     let mut resume = None;
     // When the VM must not wait longer for the end of the passes.
@@ -313,6 +314,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::ReportOwnershipTransferReady => {
                     source.describe_handover();
+                    handed_over = true;
                     session.event(MigrationEventKind::OwnershipTransferReady);
                 }
                 SourceAction::ReportPeerBlackoutEnded => {
@@ -379,7 +381,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::AllowRelease => tasks.state_saved.open(),
                 SourceAction::Finish(outcome) => {
-                    source.finish(outcome, core.is_post_copy());
+                    source.finish(outcome, core.is_post_copy() && handed_over);
                 }
                 SourceAction::Undo => {
                     memory.vm_returns();
@@ -639,20 +641,18 @@ impl SourceIo {
         }
     }
 
-    /// Reports the result of the transfer. `post_copy`: the VM could run on the
+    /// Reports the result of the transfer. `could_run`: the VM could run on the
     /// destination before the end of the transfer.
-    fn finish(&self, outcome: Outcome, post_copy: bool) {
+    fn finish(&self, outcome: Outcome, could_run: bool) {
         let result = match outcome {
             Outcome::Succeeded => TransferResult::Succeeded,
             Outcome::Failed | Outcome::Lost => {
                 let mut error = self.error.get();
-                let unknown = matches!(
-                    error.reason,
-                    MigrationErrorReason::ConnectionLost | MigrationErrorReason::PeerTimeout
-                );
+                // The destination would have said so.
+                let knows = self.session.is_from_peer(&error);
                 if outcome == Outcome::Lost {
                     error = pages_lost(Role::Source, error);
-                } else if post_copy && unknown {
+                } else if could_run && !knows {
                     let text = "this node does not know whether the VM ran there";
                     error = error.with(MigrationErrorItem::new("destination", text));
                 }
