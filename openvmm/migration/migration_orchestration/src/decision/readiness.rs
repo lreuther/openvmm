@@ -233,8 +233,10 @@ impl Readiness {
         // The search for the changes is a part of both blackouts. If it needs longer than the
         // transfer, missing pages would only be a risk.
         let is_shorter = times.is_none_or(|(time, post_copy)| post_copy.blackout < time);
-        let action = match self.policy.not_ready_action {
-            NotReadyAction::PostCopy if !is_shorter => NotReadyAction::StartBlackout,
+        let action = self.policy.not_ready_action;
+        let force = self.policy.force_post_copy && action == NotReadyAction::PostCopy;
+        let action = match action {
+            NotReadyAction::PostCopy if !is_shorter && !force => NotReadyAction::StartBlackout,
             action => action,
         };
         let otherwise = match action {
@@ -252,9 +254,11 @@ impl Readiness {
             NotReadyAction::PostCopy => Estimate::PostCopy,
         };
         Assessment {
-            estimate: match above(time, self.policy.target_transfer) {
-                false => Estimate::Fits,
-                true => otherwise,
+            estimate: match (above(time, self.policy.target_transfer), otherwise) {
+                (false, Estimate::PostCopy) if force => Estimate::FitsPostCopy,
+                // The other limits of the policy apply in any case.
+                (false, _) if !force => Estimate::Fits,
+                (_, otherwise) => otherwise,
             },
             limit: !self.limits.is_empty(),
             rest: rest * PAGE_SIZE,
@@ -361,6 +365,7 @@ mod tests {
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
+            force_post_copy: false,
             blackout_warning: ms(8000),
         }
     }
@@ -612,6 +617,38 @@ mod tests {
         };
         let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
         assert_eq!(readiness.pass_done(&report).estimate, Estimate::PostCopy);
+    }
+
+    /// Without the option, none of these has missing pages.
+    #[test]
+    fn policy_can_force_missing_pages() {
+        let log = tracking(FinalQuery::AllMemory, true);
+        // The search defines both blackouts, and the target is reached or not.
+        for (refresh, max_transfer, max_post_copy, normal, forced) in [
+            (400, None, None, Estimate::Fits, Estimate::FitsPostCopy),
+            (1200, None, None, Estimate::Above, Estimate::PostCopy),
+            // The other limits still apply.
+            (400, None, Some(1), Estimate::Fits, Estimate::TooLong),
+            (1200, Some(1000), None, Estimate::Above, Estimate::PostCopy),
+            (1200, Some(200), None, Estimate::TooLong, Estimate::TooLong),
+            (1200, None, Some(1), Estimate::Above, Estimate::TooLong),
+        ] {
+            for (force_post_copy, expected) in [(false, normal), (true, forced)] {
+                let policy = ReadinessPolicy {
+                    not_ready_action: NotReadyAction::PostCopy,
+                    max_transfer: max_transfer.map(ms),
+                    max_post_copy: max_post_copy.map(ms),
+                    force_post_copy,
+                    ..policy()
+                };
+                let mut report = pass(2 * GIB / 4096, exact(10_000));
+                report.refresh = ms(refresh);
+                let mut readiness = Readiness::new(policy, log, 4, 16 * GIB);
+                let result = readiness.pass_done(&report);
+                assert_eq!(result.estimate, expected, "{policy:?} {result:?}");
+                assert!(!result.limit);
+            }
+        }
     }
 
     #[test]

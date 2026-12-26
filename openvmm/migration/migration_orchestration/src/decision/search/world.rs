@@ -183,6 +183,7 @@ enum Waiting {
     CleanedUp,
     Completed,
     PassFits,
+    PassFitsPostCopy,
     PassIsAbove,
     PassNeedsPostCopy,
     PassIsTooLong,
@@ -190,7 +191,7 @@ enum Waiting {
     Prepared,
 }
 
-const EVENTS: [Waiting; 22] = [
+const EVENTS: [Waiting; 23] = [
     Waiting::ChannelsOpen,
     Waiting::MapComplete,
     Waiting::MemoryComplete,
@@ -208,6 +209,7 @@ const EVENTS: [Waiting; 22] = [
     Waiting::CleanedUp,
     Waiting::Completed,
     Waiting::PassFits,
+    Waiting::PassFitsPostCopy,
     Waiting::PassIsAbove,
     Waiting::PassNeedsPostCopy,
     Waiting::PassIsTooLong,
@@ -1138,6 +1140,7 @@ impl Pair {
                 Waiting::VmGone => SourceEvent::VmGone,
                 Waiting::CleanedUp => SourceEvent::CleanedUp,
                 Waiting::PassFits => pass(Estimate::Fits),
+                Waiting::PassFitsPostCopy => pass(Estimate::FitsPostCopy),
                 Waiting::PassIsAbove => pass(Estimate::Above),
                 Waiting::PassNeedsPostCopy => pass(Estimate::PostCopy),
                 Waiting::PassIsTooLong => pass(Estimate::TooLong),
@@ -1231,6 +1234,7 @@ impl Pair {
                 let post_copy = self.transfer == Transfer::PostCopy;
                 for (result, possible) in [
                     (Waiting::PassFits, true),
+                    (Waiting::PassFitsPostCopy, post_copy),
                     (Waiting::PassIsAbove, !post_copy),
                     (Waiting::PassNeedsPostCopy, post_copy),
                     (Waiting::PassIsTooLong, self.can_give_up),

@@ -477,6 +477,7 @@ fn readiness(
         not_ready_action,
         max_transfer,
         max_post_copy: None,
+        force_post_copy: false,
         blackout_warning,
     })
 }
@@ -2246,6 +2247,7 @@ mod tests {
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
+            force_post_copy: false,
             blackout_warning: ms(8000),
         };
         let all = MigrationReadinessPolicy {
@@ -2263,6 +2265,7 @@ mod tests {
             not_ready_action: NotReadyAction::Abort,
             max_transfer: Some(ms(100)),
             max_post_copy: None,
+            force_post_copy: false,
             blackout_warning: ms(50),
         };
         let explicit = MigrationReadinessPolicy {

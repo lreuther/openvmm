@@ -587,6 +587,8 @@ const EXPECTED_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
 
 /// As [`EXPECTED`].
 const EXPECTED_POST_COPY: &str = "
+source Brownout PassFitsPostCopy =
+source Brownout PassFitsPostCopy Blackout
 source Brownout PassPostCopy =
 source Brownout PassPostCopy Blackout
 source Blackout MapSent =
@@ -610,7 +612,7 @@ const EXPECTED_POST_COPY_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
     (
         "source",
         &["Recovering", "Cleanup"],
-        &["PassPostCopy", "MapSent"],
+        &["PassFitsPostCopy", "PassPostCopy", "MapSent"],
         "=",
     ),
     (

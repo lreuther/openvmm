@@ -26,6 +26,9 @@ pub enum FromDestination {
 pub enum Estimate {
     /// The target is reached.
     Fits,
+    /// The target is reached. But the policy requires that the VM runs on the destination
+    /// before all of its memory has arrived.
+    FitsPostCopy,
     /// Above the target.
     Above,
     /// Above the target. But the VM can run on the destination before all of its memory
@@ -490,7 +493,8 @@ impl Source {
     /// Decides what follows a pass.
     fn pass_done(&mut self, estimate: Estimate) -> Vec<SourceAction> {
         let mut actions = Vec::new();
-        self.state = if estimate != Estimate::Fits && !self.limit {
+        let fits = matches!(estimate, Estimate::Fits | Estimate::FitsPostCopy);
+        self.state = if !fits && !self.limit {
             actions.push(SourceAction::StartPass { paced: false });
             State::Brownout
         } else if estimate == Estimate::TooLong {
@@ -501,7 +505,7 @@ impl Source {
             ]);
             State::Recovering
         } else if self.preparation == Preparation::Done {
-            self.post_copy = estimate == Estimate::PostCopy;
+            self.post_copy = matches!(estimate, Estimate::PostCopy | Estimate::FitsPostCopy);
             self.stop(&mut actions)
         } else {
             self.prepare(&mut actions);
