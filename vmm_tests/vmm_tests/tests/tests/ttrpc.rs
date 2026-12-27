@@ -33,6 +33,7 @@ use petri::ResolvedArtifact;
 use petri::TestChild;
 use petri::pipette::cmd;
 use petri_artifacts_vmm_test::artifacts;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
@@ -3032,6 +3033,8 @@ struct LaunchOptions<'a> {
     arguments: &'a [&'a str],
     /// Additional environment variables.
     environment: &'a [(&'a str, &'a str)],
+    /// A program that runs OpenVMM in its own process, and the arguments of this program.
+    prefix: &'a [String],
 }
 
 /// Like [`launch_openvmm_with`], with a ttrpc endpoint.
@@ -3047,6 +3050,7 @@ async fn launch_openvmm(
         transport: "ttrpc",
         arguments: &[],
         environment: &[],
+        prefix: &[],
     };
     launch_openvmm_with(
         driver,
@@ -3078,12 +3082,16 @@ async fn launch_openvmm_with(
         transport,
         arguments,
         environment,
+        prefix,
     } = options;
     tracing::info!(socket_path = %socket_path.display(), transport, "launching OpenVMM");
 
     let (stderr_read, stderr_write) = std::io::pipe()?;
     let (stdout_read, stdout_write) = std::io::pipe()?;
-    let child = std::process::Command::new(openvmm)
+    let prefix = prefix.iter().map(OsStr::new);
+    let mut program = prefix.chain([openvmm.get().as_os_str()]);
+    let child = std::process::Command::new(program.next().expect("ends with OpenVMM"))
+        .args(program)
         .arg("--rpc")
         .arg(format!(
             "path={},transport={transport}",

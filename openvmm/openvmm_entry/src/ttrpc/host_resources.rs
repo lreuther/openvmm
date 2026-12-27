@@ -14,6 +14,8 @@ use disk_backend_resources::DiskProperties;
 use disk_backend_resources::MovableDiskHandle;
 use disk_backend_resources::MovableDiskState;
 use futures::executor::block_on;
+use guid::Guid;
+use net_backend_resources::migration::MovableEndpointHandle;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::worker::HostResource;
@@ -30,6 +32,8 @@ use std::sync::Arc;
 use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
+use vm_resource::kind::NetEndpointHandleKind;
+use vmservice::nic_backend::Kind as Nic;
 
 /// How to open the external resources of a VM, by their names. A name is equal on both
 /// nodes.
@@ -43,6 +47,10 @@ enum Settings {
         path: PathBuf,
         options: OpenDiskOptions,
     },
+    #[cfg(target_os = "linux")]
+    Tap { name: String },
+    #[cfg(windows)]
+    SwitchPort(net_backend_resources::dio::SwitchPortId),
 }
 
 impl Settings {
@@ -52,6 +60,18 @@ impl Settings {
             Self::Disk { path, options } => {
                 let disk = open_disk_type(&path, options);
                 Ok(HostResource::Disk(block_on(disk)?))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Tap { name } => {
+                let fd = net_tap::tap::open_persistent_tap(&name)
+                    .with_context(|| format!("cannot open the TAP device '{name}'"))?;
+                let tap = net_backend_resources::tap::TapHandle { fd };
+                Ok(HostResource::NetworkEndpoint(tap.into_resource()))
+            }
+            #[cfg(windows)]
+            Self::SwitchPort(switch_port_id) => {
+                let port = net_backend_resources::dio::WindowsDirectIoHandle { switch_port_id };
+                Ok(HostResource::NetworkEndpoint(port.into_resource()))
             }
         }
     }
@@ -63,6 +83,16 @@ pub const VMGS_NAME: &str = "vmgs";
 /// The name of a disk of the SCSI controller. There is only one controller.
 pub fn scsi_name(lun: u32) -> String {
     format!("scsi0/{lun}")
+}
+
+/// The name of the backend of a network adapter without a PCIe port.
+pub fn net_name(nic_id: &str) -> String {
+    // A client can write the same GUID in several ways.
+    match nic_id.parse::<Guid>() {
+        Ok(id) => format!("net/{id}"),
+        // The VM cannot be created.
+        Err(_) => format!("net/{nic_id}"),
+    }
 }
 
 /// The name of the resource of a PCIe device.
@@ -82,6 +112,8 @@ fn file_lock(exclusive_lock: bool) -> FileLock {
 pub struct NewResources {
     /// Only on a destination: what the guest sees of the disks that the source still uses.
     closed_disks: Option<BTreeMap<String, DiskProperties>>,
+    /// The resources that the VM can use, but that a migration cannot open again.
+    blockers: Vec<MigrationErrorItem>,
 }
 
 impl NewResources {
@@ -111,6 +143,7 @@ impl NewResources {
         }
         Ok(Self {
             closed_disks: Some(closed_disks),
+            blockers: Vec::new(),
         })
     }
 
@@ -135,12 +168,67 @@ impl NewResources {
         Ok(MovableDiskHandle { name, state }.into_resource())
     }
 
-    /// Fails if the client described a disk that the VM does not have.
-    pub fn ensure_complete(self) -> Result<(), CallError> {
+    /// Creates the backend of a network adapter. A destination closes it again, after it has
+    /// read the properties. This has no effect on the source, which uses another port.
+    pub fn endpoint(
+        &mut self,
+        name: String,
+        backend: Resource<NetEndpointHandleKind>,
+    ) -> Resource<NetEndpointHandleKind> {
+        let used_by_migration_source = self.closed_disks.is_some();
+        MovableEndpointHandle {
+            name,
+            backend,
+            used_by_migration_source,
+        }
+        .into_resource()
+    }
+
+    /// Creates the backend of a network adapter that uses the port of a switch.
+    #[cfg(windows)]
+    pub fn switch_port(
+        &mut self,
+        name: String,
+        port: net_backend_resources::dio::WindowsDirectIoHandle,
+    ) -> Resource<NetEndpointHandleKind> {
+        let backend = match self.closed_disks {
+            None => port.into_resource(),
+            // All ports have the same properties. If the source is on this host, it still uses
+            // the MAC address of the adapter, and the switch does not accept an address twice.
+            Some(_) => net_backend_resources::dio::DisconnectedDirectIoHandle.into_resource(),
+        };
+        self.endpoint(name, backend)
+    }
+
+    /// Creates the backend of a network adapter that uses a TAP device.
+    #[cfg(target_os = "linux")]
+    pub fn tap(
+        &mut self,
+        name: String,
+        tap: net_backend_resources::tap::TapHandle,
+    ) -> anyhow::Result<Resource<NetEndpointHandleKind>> {
+        // This cannot change, because nobody else can use the device now.
+        if net_tap::tap::is_persistent(&tap.fd)? {
+            return Ok(self.endpoint(name, tap.into_resource()));
+        }
+        let text = "not supported: a TAP device that disappears when it is closed. It must be \
+                    persistent";
+        let item = MigrationErrorItem::new(name, text);
+        if self.closed_disks.is_some() {
+            let error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
+            return Err(CallError::from(error.with(item)).into());
+        }
+        self.blockers.push(item);
+        Ok(tap.into_resource())
+    }
+
+    /// Returns why the new VM cannot migrate. Fails if the client described a disk that the VM
+    /// does not have.
+    pub fn complete(self) -> Result<Vec<MigrationErrorItem>, CallError> {
         let mut disks = self.closed_disks.unwrap_or_default().into_keys();
         match disks.next() {
             Some(name) => Err(invalid_disk(&name, "the VM has no such disk")),
-            None => Ok(()),
+            None => Ok(self.blockers),
         }
     }
 }
@@ -266,6 +354,10 @@ impl HostResources {
             let settings = device_settings(device);
             this.0.extend(settings.map(|s| (pcie_name(port), s)));
         }
+        for (name, backend) in network_adapters(config) {
+            let settings = backend.as_ref().and_then(endpoint_settings);
+            this.0.extend(settings.map(|settings| (name, settings)));
+        }
         this
     }
 
@@ -336,6 +428,60 @@ pub fn pcie_devices(config: &vmservice::VmConfig) -> Vec<(&str, &vmservice::Pcie
         }
     }
     devices
+}
+
+/// Returns the names of all network adapters, together with their backends.
+pub fn network_adapters(config: &vmservice::VmConfig) -> Vec<(String, Option<Nic>)> {
+    use vmservice::pcie_device_kind::Kind as Pcie;
+    use vmservice::virtio_device::Kind as Virtio;
+    let adapters = config.devices_config.iter().flat_map(|c| &c.nic_config);
+    let adapters = adapters.map(|nic| (net_name(&nic.nic_id), nic_backend(nic)));
+    let devices = pcie_devices(config).into_iter();
+    let on_ports = devices.filter_map(|(port, device)| match &device.kind {
+        Some(Pcie::Virtio(vmservice::VirtioDevice {
+            kind: Some(Virtio::Net(nic)),
+        })) => Some((pcie_name(port), nic.backend.clone().and_then(|b| b.kind))),
+        _ => None,
+    });
+    adapters.chain(on_ports).collect()
+}
+
+/// Returns the backend of an adapter in the form that is common to all types of adapters.
+pub fn nic_backend(nic: &vmservice::NicConfig) -> Option<Nic> {
+    use vmservice::nic_config::Backend;
+    Some(match nic.backend.clone()? {
+        Backend::LegacyPortId(port_id) => Nic::Dio(vmservice::DioBackend {
+            switch_id: nic.legacy_switch_id.clone(),
+            port_id,
+        }),
+        Backend::Dio(port) => Nic::Dio(port),
+        Backend::Tap(tap) => Nic::Tap(tap),
+        Backend::Consomme(consomme) => Nic::Consomme(consomme),
+    })
+}
+
+/// Returns how to open the backend of a network adapter, unless only the client can open it.
+fn endpoint_settings(backend: &Nic) -> Option<Settings> {
+    match backend {
+        #[cfg(target_os = "linux")]
+        Nic::Tap(vmservice::TapBackend {
+            source: Some(vmservice::tap_backend::Source::Name(name)),
+        }) => Some(Settings::Tap { name: name.clone() }),
+        #[cfg(windows)]
+        Nic::Dio(port) => Some(Settings::SwitchPort(switch_port(port).ok()?)),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub fn switch_port(
+    port: &vmservice::DioBackend,
+) -> anyhow::Result<net_backend_resources::dio::SwitchPortId> {
+    let vmservice::DioBackend { switch_id, port_id } = port;
+    Ok(net_backend_resources::dio::SwitchPortId {
+        switch: switch_id.parse().context("invalid switch ID")?,
+        port: port_id.parse().context("invalid port ID")?,
+    })
 }
 
 /// Returns the VMGS file, unless it is in memory.

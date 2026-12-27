@@ -39,9 +39,7 @@ use tracing::Instrument as _;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::RefreshDetail;
 use vm_resource::ResourceName;
-use vmcore::migration::MigrationPhase;
 use vmcore::migration::PendingIoAfterStop;
-use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::SavedStateBlob;
 
 /// How long a VM that stops waits for its migration. A node that still reacts
@@ -638,6 +636,10 @@ impl Migration {
             OwnerRequest::UnitsReturned => {
                 if let Some(attempt) = self.attempt.take() {
                     take_back(vm, attempt.session).inspect_err(|_| self.units_differ = true)?;
+                    vm.paused_on = (!vm.running).then_some(match self.role {
+                        Role::Source => MigrationNode::Source,
+                        Role::Destination => MigrationNode::Destination,
+                    });
                 }
                 // The VM can be migrated again.
                 self.role = Role::Source;

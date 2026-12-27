@@ -129,8 +129,28 @@ disk_info() {
     echo "disk end"
 }
 
+# Uses all network adapters. The last byte of its address is the number of an adapter. The guest
+# knows the address of the host, so it has no reason to send anything.
+net_up() {
+    /bin/busybox mkdir -p /proc
+    /bin/busybox mount -t proc proc /proc
+    echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+    for path in /sys/class/net/eth*; do
+        dev=${path##*/}
+        i=$(/bin/busybox cut -d: -f6 $path/address)
+        i=${i#0}
+        /bin/busybox ip link set $dev up
+        /bin/busybox ip addr add 10.0.$i.2/24 dev $dev
+        /bin/busybox arp -i $dev -s 10.0.$i.1 02:00:00:00:00:01
+        # A single server would refuse connections if all adapters start at the same time.
+        /bin/busybox nc -lk -s 10.0.$i.2 -p 5000 -e /bin/busybox cat &
+    done
+    echo "net up"
+}
+
 (while read command; do
     case $command in
+        net-up) net_up ;;
         disk-load) disk_loads ;;
         disk-info) disk_info ;;
         checksum) echo "checksum $(/bin/busybox md5sum < /tmp/data)" ;;
@@ -247,6 +267,7 @@ macro_rules! lab_test {
 }
 
 mod disks;
+mod network;
 mod passes;
 mod post_copy;
 mod uefi;
@@ -269,6 +290,7 @@ struct Devices {
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
     vmgs: Option<PathBuf>,
+    network: Option<Arc<network::Network>>,
 }
 
 impl Devices {
@@ -277,16 +299,25 @@ impl Devices {
             scsi_disks,
             pcie,
             vmgs,
+            network,
         } = self;
-        scsi_disks.is_empty() && pcie.is_empty() && vmgs.is_none()
+        scsi_disks.is_empty() && pcie.is_empty() && vmgs.is_none() && network.is_none()
     }
 
-    fn add_to(&self, config: &mut vmservice::VmConfig) {
+    /// Adds the devices to the configuration of a VM on a node.
+    fn add_to(&self, config: &mut vmservice::VmConfig, node: &Node) {
         let Self {
             scsi_disks,
-            pcie,
+            mut pcie,
             vmgs,
+            network,
         } = self.clone();
+        let mut nic_config = Vec::new();
+        if network.is_some() {
+            let (adapters, on_port) = network::adapters(node.computer);
+            nic_config = adapters;
+            pcie.push(on_port);
+        }
         if let Some(path) = vmgs {
             // It stores its state in the file.
             config.guest_watchdog = true;
@@ -300,9 +331,10 @@ impl Devices {
                 ..Default::default()
             });
         }
-        if !scsi_disks.is_empty() {
+        if !scsi_disks.is_empty() || !nic_config.is_empty() {
             config.devices_config = Some(vmservice::DevicesConfig {
                 scsi_disks,
+                nic_config,
                 ..Default::default()
             });
         }
@@ -338,8 +370,16 @@ fn run_test(
     let log_source = params.log_source;
     let run = || {
         DefaultPool::run_with(async |driver| {
-            let test =
-                async { test(Lab::new(log_source, &driver, &artifacts, launch).await?).await };
+            let test = async {
+                let lab = Lab::new(log_source, &driver, &artifacts, launch).await;
+                if let Err(error) = &lab
+                    && let Some(error) = error.downcast_ref::<network::NoNetwork>()
+                {
+                    tracing::warn!(%error, "skips the test");
+                    return Ok(());
+                }
+                test(lab?).await
+            };
             mesh::CancelContext::new()
                 .with_timeout(TEST_TIMEOUT)
                 .until_cancelled(test)
@@ -397,6 +437,8 @@ fn ticks(text: &str) -> anyhow::Result<Vec<u64>> {
 /// An OpenVMM process.
 struct Node {
     name: &'static str,
+    /// The first name, which does not change when the nodes swap their roles.
+    computer: &'static str,
     child: TestChild,
     _stderr: Task<anyhow::Result<()>>,
     endpoint: Endpoint,
@@ -579,6 +621,8 @@ impl Lab {
                 }
             }
         };
+        let prefix = devices.network.as_ref().map(|network| network.prefix());
+        let prefix = prefix.unwrap_or_default();
         let launch = async |name: &'static str| {
             let endpoint = Endpoint {
                 rpc: dir.path().join(format!("{name}.sock")),
@@ -595,11 +639,13 @@ impl Lab {
                     transport: "auto",
                     arguments,
                     environment: &[("OPENVMM_MIGRATION_TEST", switches)],
+                    prefix: &prefix,
                 },
             )
             .await?;
             anyhow::Ok(Node {
                 name,
+                computer: name,
                 child,
                 _stderr: stderr,
                 vmm: Vmm::new(driver, &endpoint),
@@ -755,7 +801,7 @@ impl Lab {
             }),
             ..Default::default()
         };
-        self.devices.add_to(&mut config);
+        self.devices.add_to(&mut config, node);
         config
     }
 
