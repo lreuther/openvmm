@@ -10,6 +10,7 @@ mod other_node;
 mod passes;
 #[cfg(any(windows, target_os = "linux"))]
 mod post_copy;
+mod resources;
 mod simulation;
 
 use crate::gate::Gate;

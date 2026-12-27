@@ -27,7 +27,7 @@ pub struct Inbox {
 pub struct Outbox(mesh::Sender<Outgoing>);
 
 enum Outgoing {
-    Message(ControlMessage),
+    Message(Box<ControlMessage>),
     Flush(mesh::OneshotSender<()>),
 }
 
@@ -80,7 +80,7 @@ impl Inbox {
 
 impl Outbox {
     pub fn send(&self, message: ControlMessage) {
-        self.0.send(Outgoing::Message(message));
+        self.0.send(Outgoing::Message(Box::new(message)));
     }
 
     /// Completes when the other node has received all messages up to now. Never

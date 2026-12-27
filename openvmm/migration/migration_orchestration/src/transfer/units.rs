@@ -1,10 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Moves the state units. Each unit has its own task and its own channel.
+//! Moves the state units and the external resources.
 //!
-//! The comments with the mark `PHASE 3` show where a unit will release and open
-//! its external resources. The units have no functions for this yet.
+//! Each unit has its own task and its own channel, and each external resource has its own
+//! task. No task of a resource waits for a unit, or the other way round. Only the gates
+//! connect them.
+
+mod resources;
 
 use crate::clock::HostTime;
 use crate::gate::Gate;
@@ -31,36 +34,48 @@ use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use parking_lot::Mutex;
+use resources::Resource;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use thiserror::Error;
+use vmcore::migration::ExternalResource;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationNode;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::OnPhaseFailure;
+use vmcore::migration::PhaseCompletion;
+use vmcore::migration::PhaseCompletionReport;
+use vmcore::migration::PhaseFailure;
 use vmcore::migration::SaveSupport;
 
 /// The name of the transfer in errors.
 const STEP: &str = "transfer of the state";
 
+const PREPARE: MigrationPhase = MigrationPhase::PrepareForBlackout;
+
 /// If a unit fails, how long to wait for errors of the other units.
 const OTHER_UNITS: Duration = Duration::from_secs(1);
 
-/// What a unit did.
+/// What a unit or an external resource did.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UnitStep {
     /// The source has stopped the unit.
     Stopped,
     /// The state of the unit is final.
     Saved,
-    /// The unit has no external resources any more.
+    /// The unit does not need its external resources any more, or a resource is closed.
     Released,
     /// The unit has the state that it needs after the attempt.
     Returned,
     /// The destination has restored the unit.
     Restored,
-    /// The unit has its external resources, and can start.
+    /// The unit can start, or a resource is open.
     Attached,
     /// The unit runs.
     Started,
@@ -77,6 +92,8 @@ pub enum Report {
     UnitTimeout(MigrationError),
     /// All external resources are open again on the source.
     ResourcesReopened,
+    /// One of them cannot be opened. All are closed.
+    ReopenFailed(MigrationError),
 }
 
 /// The result of a task. It has reported its error, or the attempt ends for
@@ -84,15 +101,20 @@ pub enum Report {
 #[derive(Debug)]
 struct Ended;
 
-/// An operation that each unit performs.
+/// An operation that each unit, or each external resource, performs.
 struct Operation {
     name: &'static str,
+    /// The first task that performs it.
+    first: usize,
     /// The error of the attempt if the operation fails.
     reason: Reason,
     message: &'static str,
     /// Whether the other units continue after a failure. The error then contains
     /// all units that failed.
     independent: bool,
+    /// Whether nothing happens if the operation ends early. Then, its limit is a failure, and
+    /// the end of the transfer interrupts it.
+    interruptible: bool,
     /// Opens for each unit when its operation has ended. If the units are
     /// independent, this includes a failure.
     ended: Vec<Gate>,
@@ -100,13 +122,15 @@ struct Operation {
 }
 
 impl Operation {
-    fn new(name: &'static str, reason: Reason, message: &'static str, units: usize) -> Self {
+    fn new(name: &'static str, reason: Reason, message: &'static str, tasks: Range<usize>) -> Self {
         Self {
             name,
+            first: tasks.start,
             reason,
             message,
             independent: true,
-            ended: gates(units),
+            interruptible: false,
+            ended: gates(tasks.len()),
             failed: Mutex::default(),
         }
     }
@@ -115,6 +139,16 @@ impl Operation {
     fn dependent(mut self) -> Self {
         self.independent = false;
         self
+    }
+
+    fn interruptible(mut self) -> Self {
+        self.interruptible = true;
+        self
+    }
+
+    /// The end of the operation of a task.
+    fn ended(&self, index: usize) -> &Gate {
+        &self.ended[index - self.first]
     }
 
     async fn all_ended(&self) {
@@ -166,23 +200,28 @@ fn check_state(
     }
 }
 
-/// What the tasks of both nodes have in common.
+/// What the tasks of both nodes have in common. The tasks of the resources follow the ones of
+/// the units.
 struct Tasks<'a> {
     session: &'a Session,
     timeline: &'a Timeline,
-    /// The name of each unit, and what its task does.
+    /// The name of each unit and each resource, and what its task does.
     activities: Vec<(String, Mutex<&'static str>)>,
+    resources: Vec<Resource>,
     /// When the unit with the virtual processors started.
     processors_started: OnceLock<HostTime>,
     /// Opens when the transfer ends early. The tasks end their current
     /// operation, and wait for nothing else.
     aborted: Gate,
     reports: mesh::Sender<Report>,
-    /// Open when the task of each unit does nothing for the transfer any more.
+    /// Open when each task does nothing for the transfer any more.
     transfer_ended: Vec<Gate>,
     direction: OnceLock<Return>,
     returning: Gate,
+    /// Open when each unit has the state that it needs after the attempt.
     returned: Vec<Gate>,
+    /// Open when each unit and each resource knows that the attempt is over.
+    left: Vec<Gate>,
     /// A unit could not return to the state that it needs.
     lost: AtomicBool,
 }
@@ -192,25 +231,42 @@ impl<'a> Tasks<'a> {
         session: &'a Session,
         timeline: &'a Timeline,
         reports: mesh::Sender<Report>,
-        names: Vec<String>,
+        units: &[Unit],
+        resources: Vec<Box<dyn ExternalResource>>,
+        open: bool,
     ) -> Self {
-        let units = names.len();
-        let activities = names.into_iter();
+        let names = units.iter().map(|unit| unit.name.clone());
+        let resource_names = resources.iter().map(|r| r.resource_name().to_owned());
+        let activities = names
+            .chain(resource_names)
+            .map(|name| (name, Mutex::new("waits for the start")))
+            .collect::<Vec<_>>();
+        let tasks = activities.len();
+        let resources = resources.into_iter();
         Self {
             session,
             timeline,
-            activities: activities
-                .map(|name| (name, Mutex::new("waits for the start")))
-                .collect(),
+            activities,
+            resources: resources.map(|r| Resource::new(r, open)).collect(),
             processors_started: OnceLock::new(),
             aborted: Gate::default(),
             reports,
-            transfer_ended: gates(units),
+            transfer_ended: gates(tasks),
             direction: OnceLock::new(),
             returning: Gate::default(),
-            returned: gates(units),
+            returned: gates(units.len()),
+            left: gates(tasks),
             lost: AtomicBool::new(false),
         }
+    }
+
+    fn units(&self) -> Range<usize> {
+        0..self.returned.len()
+    }
+
+    /// The tasks of the resources.
+    fn resources(&self) -> Range<usize> {
+        self.returned.len()..self.activities.len()
     }
 
     fn report(&self, step: UnitStep) {
@@ -225,6 +281,10 @@ impl<'a> Tasks<'a> {
         future: impl Future<Output = T>,
     ) -> Result<T, Ended> {
         *self.activities[index].1.lock() = activity;
+        self.until_aborted(future).await
+    }
+
+    async fn until_aborted<T>(&self, future: impl Future<Output = T>) -> Result<T, Ended> {
         futures::select_biased! {
             () = pin!(self.aborted.wait().fuse()) => Err(Ended),
             result = pin!(future.fuse()) => Ok(result),
@@ -232,7 +292,7 @@ impl<'a> Tasks<'a> {
     }
 
     /// Runs an operation of a unit to its end, because its effect would be
-    /// unknown otherwise.
+    /// unknown otherwise. An interruptible operation can end early.
     async fn run<T>(
         &self,
         operation: &Operation,
@@ -244,14 +304,18 @@ impl<'a> Tasks<'a> {
         let label = format!("{} {name}", operation.name);
         let mut future = pin!(self.timeline.time(&label, future));
         let limit = self.session.timeouts().step;
-        let result = CancelContext::new()
-            .with_timeout(limit)
-            .until_cancelled(&mut future)
-            .await;
+        let mut context = CancelContext::new().with_timeout(limit);
+        let result = context.until_cancelled(&mut future);
+        let result = match operation.interruptible {
+            true => self.until_aborted(result).await?,
+            false => result.await,
+        };
+        let late = || format!("the {} is not complete after {limit:?}", operation.name);
         let result = match result {
             Ok(result) => result,
+            Err(_) if operation.interruptible => Err(UnitError::Failed(late().into())),
             Err(_) => {
-                let error = format!("the {} is not complete after {limit:?}", operation.name);
+                let error = late();
                 let error = self
                     .session
                     .local(operation.reason, operation.message)
@@ -262,7 +326,7 @@ impl<'a> Tasks<'a> {
         };
         let (reason, error) = match result {
             Ok(value) => {
-                operation.ended[index].open();
+                operation.ended(index).open();
                 return Ok(value);
             }
             Err(UnitError::InvalidState(error)) => (Reason::StateInvalid, error),
@@ -272,7 +336,7 @@ impl<'a> Tasks<'a> {
         operation.failed.lock().push((index, item));
         let others = async {
             if operation.independent {
-                operation.ended[index].open();
+                operation.ended(index).open();
                 let _ = CancelContext::new()
                     .with_timeout(OTHER_UNITS)
                     .until_cancelled(operation.all_ended())
@@ -304,7 +368,6 @@ impl<'a> Tasks<'a> {
     /// starts before all operations of the transfer have ended.
     async fn give_back(&self, index: usize, unit: &mut Unit, starts: bool) {
         let operation = if starts {
-            // PHASE 3: the unit opens its external resources again.
             for &dependency in &unit.dependencies {
                 self.returned[dependency].wait().await;
             }
@@ -342,13 +405,49 @@ impl<'a> Tasks<'a> {
         self.returned[index].open();
     }
 
-    fn inspect_units(&self, resp: &mut inspect::Response<'_>) {
-        resp.child("units", |req| {
-            let mut resp = req.respond();
-            for (name, activity) in &self.activities {
-                resp.field(name, *activity.lock());
+    /// Tells a unit about a phase, if its contract contains this phase.
+    async fn enter_phase(&self, unit: &mut Unit, phase: MigrationPhase) -> Option<PhaseCompletion> {
+        unit.contract.phase(phase)?;
+        let (report, completion) = PhaseCompletionReport::new();
+        match unit.control.enter_migration_phase(phase, report).await {
+            Ok(()) => Some(completion),
+            Err(error) => {
+                phase_failed(&unit.name, phase, &error);
+                None
             }
-        });
+        }
+    }
+
+    /// Tells a unit that the VM runs on `node`, and then that the attempt is over.
+    async fn unit_leaves(&self, index: usize, unit: &mut Unit, resumed: Option<MigrationNode>) {
+        let mut resumed_completion = None;
+        if let Some(node) = resumed {
+            let phase = MigrationPhase::VmResumed { node };
+            resumed_completion = self.enter_phase(unit, phase).await.map(|c| (phase, c));
+        }
+        self.enter_phase(unit, MigrationPhase::MigrationEnded).await;
+        self.leave(index, resumed_completion);
+    }
+
+    fn leave(&self, index: usize, resumed: Option<(MigrationPhase, PhaseCompletion)>) {
+        // Nobody waits for this phase.
+        if let Some((phase, completion)) = resumed
+            && let Some(Err(error @ PhaseFailure::Failed(_))) = completion.wait().now_or_never()
+        {
+            phase_failed(&self.activities[index].0, phase, &error);
+        }
+        self.left[index].open();
+    }
+
+    fn inspect(&self, resp: &mut inspect::Response<'_>) {
+        for (name, tasks) in [("units", self.units()), ("resources", self.resources())] {
+            resp.child(name, |req| {
+                let mut resp = req.respond();
+                for (name, activity) in &self.activities[tasks] {
+                    resp.field(name, *activity.lock());
+                }
+            });
+        }
     }
 
     fn end(&self, direction: Return) {
@@ -357,17 +456,38 @@ impl<'a> Tasks<'a> {
     }
 }
 
+/// Nothing waits for most phases, but a failure must not be silent.
+fn phase_failed(name: &str, phase: MigrationPhase, error: &(dyn std::error::Error + 'static)) {
+    tracing::warn!(
+        name,
+        ?phase,
+        error,
+        "a part of the VM did not handle a phase of the migration"
+    );
+}
+
 /// The tasks of the source.
 pub struct SourceTasks<'a> {
     tasks: Tasks<'a>,
     /// Whether the VM ran before the migration.
     running: bool,
+    /// Opens when the units prepare their stop, while the VM runs. Without this, no unit does
+    /// so before `stop_allowed`.
+    pub prepare_allowed: Gate,
+    /// Open when each unit and each resource is prepared.
+    prepared: Vec<Gate>,
     /// Opens when the units may stop.
     pub stop_allowed: Gate,
+    /// Opens when all units have stopped, and the guest did not halt. Nobody uses the external
+    /// resources any more.
+    pub units_stopped: Gate,
     /// Opens when the state of all units is saved, and the guest did not halt.
     pub state_saved: Gate,
     stop: Operation,
     save: Operation,
+    /// All operations of a resource, except for its end.
+    finish: Operation,
+    close: Operation,
     /// Open when the destination has received the state of each unit.
     sent: Vec<Gate>,
 }
@@ -377,26 +497,61 @@ impl<'a> SourceTasks<'a> {
         session: &'a Session,
         timeline: &'a Timeline,
         reports: mesh::Sender<Report>,
-        names: Vec<String>,
+        units: &[Unit],
+        resources: Vec<Box<dyn ExternalResource>>,
         running: bool,
     ) -> Self {
-        let units = names.len();
+        let tasks = Tasks::new(session, timeline, reports, units, resources, true);
+        let prepared = gates(tasks.activities.len());
+        for (unit, prepared) in units.iter().zip(&prepared) {
+            if unit.contract.phase(PREPARE).is_none() {
+                prepared.open();
+            }
+        }
+        const CANNOT_CLOSE: &str = "an external resource of the VM cannot be closed";
+        let (units, resources) = (tasks.units(), tasks.resources());
         Self {
-            tasks: Tasks::new(session, timeline, reports, names),
+            tasks,
             running,
+            prepare_allowed: Gate::default(),
+            prepared,
             stop_allowed: Gate::default(),
+            units_stopped: Gate::default(),
             state_saved: Gate::default(),
             // A unit must not stop before the ones that depend on it.
-            stop: Operation::new("stop", Reason::Internal, "the VM cannot be stopped", units)
-                .dependent(),
+            stop: Operation::new(
+                "stop",
+                Reason::Internal,
+                "the VM cannot be stopped",
+                units.clone(),
+            )
+            .dependent(),
             save: Operation::new(
                 "save",
                 Reason::SaveFailed,
                 "the state of the VM cannot be saved",
-                units,
+                units.clone(),
             ),
-            sent: gates(units),
+            finish: Operation::new(
+                "finish the I/O of",
+                Reason::ReleaseFailed,
+                CANNOT_CLOSE,
+                resources.clone(),
+            )
+            .interruptible(),
+            close: Operation::new("close", Reason::ReleaseFailed, CANNOT_CLOSE, resources),
+            sent: gates(units.len()),
         }
+    }
+
+    /// Whether a unit or a resource can do something that makes the blackout shorter.
+    pub fn needs_preparation(&self) -> bool {
+        self.running && self.prepared.iter().any(|prepared| !prepared.is_open())
+    }
+
+    /// Waits until all units and resources are prepared, or can do no more.
+    pub async fn all_prepared(&self) {
+        all_open(&self.prepared).await;
     }
 
     /// Ends the transfer. The units keep their current state.
@@ -416,17 +571,7 @@ impl<'a> SourceTasks<'a> {
     }
 
     pub fn inspect(&self, resp: &mut inspect::Response<'_>) {
-        self.tasks.inspect_units(resp);
-    }
-
-    /// Ends the transfer. When no unit does anything for it any more, opens the external
-    /// resources again.
-    pub async fn reopen_resources(&self) {
-        // After a success, a unit can still wait for an acknowledgement.
-        self.abort();
-        all_open(&self.tasks.transfer_ended).await;
-        // PHASE 3: external resources. The report follows the ones of the transfer.
-        self.tasks.reports.send(Report::ResourcesReopened);
+        self.tasks.inspect(resp);
     }
 
     /// Whether the VM can continue after all units have returned.
@@ -443,15 +588,109 @@ impl<'a> SourceTasks<'a> {
     /// open when the units may stop.
     pub async fn run(&self, index: usize, mut unit: Unit, channel: impl FnOnce() -> Channel) {
         let _ = self.transfer(index, &mut unit, channel).await;
-        match self.tasks.transfer_ended(index).await {
-            Return::Original if self.running => {
-                self.tasks.give_back(index, &mut unit, true).await;
+        let tasks = &self.tasks;
+        match tasks.transfer_ended(index).await {
+            Return::Original => {
+                match self.running {
+                    true => tasks.give_back(index, &mut unit, true).await,
+                    // Each unit was already stopped.
+                    false => tasks.returned[index].open(),
+                }
+                all_open(&tasks.returned).await;
+                tasks.unit_leaves(index, &mut unit, self.resumed()).await;
             }
-            // The VM was paused, so each unit was already stopped.
-            Return::Original => {}
-            Return::Stopped => self.tasks.give_back(index, &mut unit, false).await,
+            Return::Stopped => {
+                tasks.give_back(index, &mut unit, false).await;
+                tasks.left[index].open();
+            }
         }
-        self.tasks.report(UnitStep::Returned);
+        // The owner of the VM gets the resources together with the units.
+        all_open(&tasks.left).await;
+        tasks.report(UnitStep::Returned);
+    }
+
+    /// Whether the processors run again after an interruption.
+    fn resumed(&self) -> Option<MigrationNode> {
+        (self.running && self.stop_allowed.is_open()).then_some(MigrationNode::Source)
+    }
+
+    /// Lets a unit prepare its stop while the VM runs, if this has an advantage.
+    async fn prepare(&self, index: usize, unit: &mut Unit) -> Result<(), Ended> {
+        let Some(contract) = unit.contract.phase(PREPARE).cloned() else {
+            return Ok(());
+        };
+        if !self.starts_preparation(index).await? {
+            return Ok(());
+        }
+        let tasks = &self.tasks;
+        let name = unit.name.clone();
+        let error = |reason, item| {
+            let message = "a part of the VM is not prepared for its stop";
+            tasks.session.local(reason, message).with(item)
+        };
+        let allowed = self.preparation_limit(contract.limit);
+        let deadline = Instant::now() + allowed;
+        let late = || {
+            let text = format!("not complete after {allowed:?}");
+            error(Reason::PreparationTimeout, Item::new(&name, text))
+        };
+        let limit = || {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            CancelContext::new().with_timeout(rest)
+        };
+        let (report, completion) = PhaseCompletionReport::new();
+        let result = {
+            let mut entered = pin!(unit.control.enter_migration_phase(PREPARE, report));
+            match limit().until_cancelled(&mut entered).await {
+                Ok(result) => result,
+                Err(_) => {
+                    // The unit does not answer any more, so it could not be stopped either.
+                    tasks.reports.send(Report::UnitFailed(late()));
+                    let _ = entered.await;
+                    return Err(Ended);
+                }
+            }
+        };
+        let result = match result {
+            Ok(()) => match tasks
+                .until_aborted(limit().until_cancelled(completion.wait()))
+                .await?
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(failure)) => {
+                    let item = Item::from_error(&name, &failure);
+                    Err(error(Reason::PreparationTimeout, item))
+                }
+                Err(_) => Err(late()),
+            },
+            Err(failure) => Err(error(Reason::Internal, Item::from_error(&name, &failure))),
+        };
+        match (result, contract.on_failure) {
+            (Ok(()), _) => {}
+            (Err(error), OnPhaseFailure::Continue) => phase_failed(&name, PREPARE, &error),
+            (Err(error), OnPhaseFailure::Abort) => {
+                tasks.reports.send(Report::UnitFailed(error));
+                return Err(Ended);
+            }
+        }
+        self.prepared[index].open();
+        Ok(())
+    }
+
+    /// The destination waits for the content of the VM meanwhile, and has a similar limit.
+    fn preparation_limit(&self, limit: Duration) -> Duration {
+        limit.min(self.tasks.session.timeouts().step / 2)
+    }
+
+    /// Waits until the preparation starts. Returns `false` if the blackout starts without it.
+    async fn starts_preparation(&self, index: usize) -> Result<bool, Ended> {
+        let either = async {
+            futures::select_biased! {
+                () = pin!(self.prepare_allowed.wait().fuse()) => true,
+                () = pin!(self.stop_allowed.wait().fuse()) => false,
+            }
+        };
+        self.tasks.unless_aborted(index, "runs", either).await
     }
 
     async fn transfer(
@@ -461,13 +700,13 @@ impl<'a> SourceTasks<'a> {
         channel: impl FnOnce() -> Channel,
     ) -> Result<(), Ended> {
         let tasks = &self.tasks;
-        // PHASE 3: the unit prepares its stop while the VM runs.
+        self.prepare(index, unit).await?;
         let blackout = self.stop_allowed.wait();
         tasks
             .unless_aborted(index, "waits for the blackout", blackout)
             .await?;
         for &dependent in &unit.dependents {
-            let stopped = self.stop.ended[dependent].wait();
+            let stopped = self.stop.ended(dependent).wait();
             tasks
                 .unless_aborted(index, "waits until its dependents stop", stopped)
                 .await?;
@@ -501,12 +740,10 @@ impl<'a> SourceTasks<'a> {
             Ok(())
         };
         let release = async {
-            // PHASE 3: the unit ends its outstanding I/O.
             let saved = self.state_saved.wait();
             tasks
                 .unless_aborted(index, "waits until all units are saved", saved)
                 .await?;
-            // PHASE 3: the unit closes its external resources.
             tasks.report(UnitStep::Released);
             Ok(())
         };
@@ -548,7 +785,12 @@ pub struct DestinationTasks<'a> {
     start_allowed: Gate,
     /// Whether the VM ran before, after `start_allowed` has opened.
     running: AtomicBool,
+    /// Opens when the virtual processors run.
+    processors_run: Gate,
+    /// Opens when the transfer has succeeded, and the VM is in its state from before.
+    pub migration_ended: Gate,
     restore: Operation,
+    open: Operation,
     start: Operation,
     /// Open when the state of each unit has arrived.
     received: Vec<Gate>,
@@ -563,26 +805,42 @@ impl<'a> DestinationTasks<'a> {
         session: &'a Session,
         timeline: &'a Timeline,
         reports: mesh::Sender<Report>,
-        names: Vec<String>,
+        units: &[Unit],
+        resources: Vec<Box<dyn ExternalResource>>,
     ) -> Self {
-        let units = names.len();
+        let tasks = Tasks::new(session, timeline, reports, units, resources, false);
+        let (units, resources) = (tasks.units(), tasks.resources());
         Self {
-            tasks: Tasks::new(session, timeline, reports, names),
+            tasks,
             memory_complete: Gate::default(),
             source_ready: Gate::default(),
             resumed: Gate::default(),
             start_allowed: Gate::default(),
             running: AtomicBool::new(false),
+            processors_run: Gate::default(),
+            migration_ended: Gate::default(),
             restore: Operation::new(
                 "restore",
                 Reason::RestoreFailed,
                 "the state of the VM cannot be restored",
-                units,
+                units.clone(),
             ),
+            open: Operation::new(
+                "open",
+                Reason::ResourceUnavailable,
+                "an external resource of the VM cannot be opened",
+                resources,
+            )
+            .interruptible(),
             // A unit must not start before the ones that it depends on.
-            start: Operation::new("start", Reason::Internal, "the VM cannot be started", units)
-                .dependent(),
-            received: gates(units),
+            start: Operation::new(
+                "start",
+                Reason::Internal,
+                "the VM cannot be started",
+                units.clone(),
+            )
+            .dependent(),
+            received: gates(units.len()),
             received_bytes: AtomicU64::new(0),
             processors_ran: AtomicBool::new(false),
         }
@@ -605,13 +863,18 @@ impl<'a> DestinationTasks<'a> {
         all_open(&self.tasks.returned).await;
     }
 
+    /// Waits until all units and resources know that the migration has ended.
+    pub async fn all_left(&self) {
+        all_open(&self.tasks.left).await;
+    }
+
     /// When the virtual processors ran on this node.
     pub fn processors_started(&self) -> Option<HostTime> {
         self.tasks.processors_started.get().copied()
     }
 
     pub fn inspect(&self, resp: &mut inspect::Response<'_>) {
-        self.tasks.inspect_units(resp);
+        self.tasks.inspect(resp);
     }
 
     /// Whether a processor of the VM can have run on this node.
@@ -663,7 +926,7 @@ impl<'a> DestinationTasks<'a> {
                 .await?;
         }
         for &dependency in &unit.dependencies {
-            let restored = self.restore.ended[dependency].wait();
+            let restored = self.restore.ended(dependency).wait();
             tasks
                 .unless_aborted(index, "waits until its dependencies are restored", restored)
                 .await?;
@@ -686,7 +949,6 @@ impl<'a> DestinationTasks<'a> {
         tasks
             .unless_aborted(index, "waits for the client", client)
             .await?;
-        // PHASE 3: the unit opens its external resources.
         tasks.report(UnitStep::Attached);
         let others = self.start_allowed.wait();
         tasks
@@ -694,7 +956,7 @@ impl<'a> DestinationTasks<'a> {
             .await?;
         if self.running.load(Ordering::Relaxed) {
             for &dependency in &unit.dependencies {
-                let started = self.start.ended[dependency].wait();
+                let started = self.start.ended(dependency).wait();
                 tasks
                     .unless_aborted(index, "waits until its dependencies run", started)
                     .await?;
@@ -707,10 +969,40 @@ impl<'a> DestinationTasks<'a> {
                 .await?;
             if unit.processors {
                 let _ = tasks.processors_started.set(HostTime::now());
+                self.processors_run.open();
             }
             tasks.report(UnitStep::Started);
         }
+        let resumed = self.resumed(index).await?;
+        let resumed = match resumed {
+            Some(phase) => tasks.enter_phase(unit, phase).await.map(|c| (phase, c)),
+            None => None,
+        };
+        let ended = self.migration_ended.wait();
+        tasks.unless_aborted(index, "runs", ended).await?;
+        tasks
+            .enter_phase(unit, MigrationPhase::MigrationEnded)
+            .await;
+        tasks.leave(index, resumed);
         Ok(())
+    }
+
+    /// Waits until the processors run. Returns `None` if the VM stays paused.
+    async fn resumed(&self, index: usize) -> Result<Option<MigrationPhase>, Ended> {
+        let allowed = self.start_allowed.wait();
+        let tasks = &self.tasks;
+        tasks
+            .unless_aborted(index, "waits until all units can start", allowed)
+            .await?;
+        if !self.running.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let run = self.processors_run.wait();
+        tasks
+            .unless_aborted(index, "waits until the processors run", run)
+            .await?;
+        let node = MigrationNode::Destination;
+        Ok(Some(MigrationPhase::VmResumed { node }))
     }
 
     /// Returns `None` if the unit has no state.

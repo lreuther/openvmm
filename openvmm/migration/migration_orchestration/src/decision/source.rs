@@ -64,8 +64,6 @@ pub enum SourceEvent {
     /// The VM must not wait longer for the blackout.
     LimitReached,
     /// All units and resources have done what is possible before the blackout.
-    // PHASE 3: units that need a preparation.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no unit needs a preparation"))]
     Prepared,
     /// The task of a unit or a resource did a step.
     Unit(UnitStep),
@@ -73,8 +71,6 @@ pub enum SourceEvent {
     /// on this node.
     ResourcesReopened,
     /// A resource cannot be opened again. All resources are closed.
-    // PHASE 3: external resources.
-    #[cfg_attr(not(test), expect(dead_code, reason = "there are no resources"))]
     ReopenFailed,
     /// The guest did not change its power state before the VM stopped.
     NoGuestEvent,

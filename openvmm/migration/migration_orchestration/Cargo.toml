@@ -25,6 +25,7 @@ vmcore.workspace = true
 mesh.workspace = true
 open_enum.workspace = true
 
+anyhow.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
@@ -37,6 +38,7 @@ migration_transport_loopback.workspace = true
 
 inspect = { workspace = true, features = ["initiate"] }
 
+async-trait.workspace = true
 pal_async.workspace = true
 test_with_tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }

@@ -106,6 +106,9 @@ pub struct OwnershipTransferReady {
     /// client sets it on the source.
     #[mesh(3)]
     pub blackout_warning_ms: u64,
+    /// What the source has left in each external resource, in the order of the description.
+    #[mesh(4)]
+    pub fingerprints: Vec<Vec<u8>>,
 }
 
 /// Why a message cannot be decoded.

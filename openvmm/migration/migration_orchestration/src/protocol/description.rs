@@ -12,6 +12,7 @@ use mesh::payload::Protobuf;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::VmSettings;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use vmcore::migration::MigrationContract;
 use vmcore::migration::SaveSupport;
 
@@ -38,6 +39,44 @@ pub struct VmDescription {
     /// The features that the source uses if the destination supports them.
     #[mesh(8)]
     pub optional_features: Vec<u32>,
+    /// Requires [`EXTERNAL_RESOURCES`], unless it is empty.
+    #[mesh(9)]
+    pub resources: Vec<ResourceDescription>,
+}
+
+/// Describes something outside of the VM that moves to the destination.
+#[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct ResourceDescription {
+    /// Equal on both nodes.
+    #[mesh(1)]
+    pub name: String,
+    /// The names and the values of what must be equal.
+    #[mesh(2)]
+    pub properties: Vec<(String, String)>,
+}
+
+impl ResourceDescription {
+    /// Returns an item for each property that is not equal.
+    fn differences<'a>(
+        &'a self,
+        destination: &'a Self,
+    ) -> impl Iterator<Item = MigrationErrorItem> + 'a {
+        let value = |of: &Self, name: &str| {
+            let property = of.properties.iter().find(|(other, _)| other == name);
+            property.map_or_else(|| "nothing".into(), |(_, value)| value.clone())
+        };
+        let all = self.properties.iter().chain(&destination.properties);
+        let names = all.map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
+        names.into_iter().filter_map(move |name| {
+            let [source, destination] = [self, destination].map(|of| value(of, name));
+            (source != destination).then(|| {
+                let error =
+                    format!("{name}: {source} on the source, {destination} on the destination");
+                MigrationErrorItem::new(&self.name, error).values(source, destination)
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
@@ -181,8 +220,17 @@ pub struct Selection {
 /// The VM can run on the destination before all of its memory has arrived.
 pub const POST_COPY: u32 = 1;
 
+/// The VM has external resources. An older destination would not know that it has to open them.
+pub const EXTERNAL_RESOURCES: u32 = 2;
+
 /// The features that this build supports, unless the source requires them.
 const FEATURES: &[u32] = &[];
+
+/// The features that the source can require.
+const REQUIRED_FEATURES: &[u32] = &[POST_COPY, EXTERNAL_RESOURCES];
+
+/// The most external resources of a VM. The message with their fingerprints has a limit.
+pub const MAX_RESOURCES: usize = 256;
 
 /// Whether the destination can run its VM before all memory has arrived.
 pub enum PostCopySupport {
@@ -192,6 +240,25 @@ pub enum PostCopySupport {
     },
     /// The reasons why this is not possible.
     NotSupported(Vec<MigrationErrorItem>),
+}
+
+fn positions<'a>(names: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usize> {
+    names
+        .enumerate()
+        .map(|(index, name)| (name, index))
+        .collect()
+}
+
+/// Returns the position of each name of the source on the destination, or `None` if the names
+/// are not the same.
+fn match_names<'a>(
+    source: impl Iterator<Item = &'a str>,
+    mut destination: BTreeMap<&str, usize>,
+) -> Option<Vec<usize>> {
+    let matches = source
+        .map(|name| destination.remove(name))
+        .collect::<Option<Vec<_>>>()?;
+    destination.is_empty().then_some(matches)
 }
 
 impl VmDescription {
@@ -207,6 +274,8 @@ impl VmDescription {
             units: units.collect(),
             required_features,
             optional_features: FEATURES.to_vec(),
+            // They are not known yet, because it can take long to read them.
+            resources: Vec::new(),
         }
     }
 
@@ -219,19 +288,22 @@ impl VmDescription {
     /// Returns the position of each unit of the source in the units of the
     /// destination, or `None` if the units are not the same.
     pub fn match_units(&self, destination: &Self) -> Option<Vec<usize>> {
-        let mut positions = destination.unit_positions();
-        let units = self.units.iter();
-        let matches = units
-            .map(|unit| positions.remove(unit.name.as_str()))
-            .collect::<Option<Vec<_>>>()?;
-        positions.is_empty().then_some(matches)
+        let units = self.units.iter().map(|unit| unit.name.as_str());
+        match_names(units, destination.unit_positions())
+    }
+
+    /// As [`Self::match_units`], for the external resources.
+    pub fn match_resources(&self, destination: &Self) -> Option<Vec<usize>> {
+        let resources = self.resources.iter().map(|r| r.name.as_str());
+        match_names(resources, destination.resource_positions())
     }
 
     fn unit_positions(&self) -> BTreeMap<&str, usize> {
-        let units = self.units.iter().enumerate();
-        units
-            .map(|(index, unit)| (unit.name.as_str(), index))
-            .collect()
+        positions(self.units.iter().map(|unit| unit.name.as_str()))
+    }
+
+    fn resource_positions(&self) -> BTreeMap<&str, usize> {
+        positions(self.resources.iter().map(|r| r.name.as_str()))
     }
 
     /// Compares the VM of the source with the one of the destination.
@@ -319,13 +391,28 @@ impl VmDescription {
             let error = "the source does not have this state unit";
             items.push(MigrationErrorItem::new(name, error));
         }
+        let mut missing = destination.resource_positions();
+        for resource in &self.resources {
+            match missing.remove(resource.name.as_str()) {
+                Some(index) => items.extend(resource.differences(&destination.resources[index])),
+                None => {
+                    let error =
+                        "the destination does not have this external resource, or it is not unique";
+                    items.push(MigrationErrorItem::new(&resource.name, error));
+                }
+            }
+        }
+        for name in missing.into_keys() {
+            let error = "the source does not have this external resource";
+            items.push(MigrationErrorItem::new(name, error));
+        }
         if let PostCopySupport::NotSupported(reasons) = post_copy
             && self.requires_post_copy()
         {
             items.extend(reasons.iter().cloned());
         }
         for feature in &self.required_features {
-            if *feature != POST_COPY && !FEATURES.contains(feature) {
+            if !REQUIRED_FEATURES.contains(feature) && !FEATURES.contains(feature) {
                 let error = "the source requires it, and the destination does not support it";
                 items.push(MigrationErrorItem::new(format!("feature {feature}"), error));
             }
@@ -358,6 +445,7 @@ mod tests {
             units: units(&["a", "b"]),
             required_features: Vec::new(),
             optional_features: Vec::new(),
+            resources: Vec::new(),
         }
     }
 
@@ -486,7 +574,7 @@ mod tests {
     fn size_of_the_result_is_limited() {
         let mut source = description();
         source.architecture = "x".repeat(MAX_SETUP as usize);
-        source.required_features = (2..100_002).collect();
+        source.required_features = (3..100_003).collect();
         let post_copy = PostCopySupport::NotSupported(Vec::new());
         let comparison = source.compare(&description(), &post_copy);
         assert_eq!(

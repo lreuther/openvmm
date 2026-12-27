@@ -53,6 +53,10 @@ impl Gate {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        self.0.lock().open
+    }
+
     /// Waits until the gate is open.
     pub async fn wait(&self) {
         struct Waiter<'a>(&'a Gate, Option<u64>);

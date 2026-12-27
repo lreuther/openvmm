@@ -180,6 +180,10 @@ pub enum MigrationEventKind {
     /// The progress after [`Self::PostCopyStarted`].
     MissingPages(MissingPages),
     OwnershipTransferReady,
+    /// Only on the source, and before [`Self::TransferEnded`]: the VM cannot continue on this
+    /// node, because an external resource cannot be opened again. The VM waits until the client
+    /// decides, although the source was not ready for the ownership transfer.
+    VmCannotReturn,
     TransferEnded(TransferResult),
     /// The VM is in the state from before the migration, on this node.
     BlackoutEnded {
@@ -393,6 +397,7 @@ numbered_enum! {
         DeviceSetupFailed = 16,
         Internal = 17,
         NotConverged = 18,
+        PreparationTimeout = 19,
         PagesLost = 20,
         NotSupported = 100,
         MissingField = 101,

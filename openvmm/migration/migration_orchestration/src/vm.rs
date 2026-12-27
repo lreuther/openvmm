@@ -16,7 +16,10 @@ use std::sync::Arc;
 use thiserror::Error;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
+use vmcore::migration::ExternalResource;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 
 /// A VM that takes part in a migration.
 pub struct Vm {
@@ -28,6 +31,11 @@ pub struct Vm {
     pub processors: u32,
     /// All state units. Nobody else controls them during the attempt.
     pub units: Vec<Unit>,
+    /// Everything outside of the VM that only one node can use at a time. All of them are open
+    /// on the source, and closed on the destination.
+    ///
+    /// The orchestration drops them before it returns the units.
+    pub resources: Vec<Box<dyn ExternalResource>>,
     /// Whether the VM runs, and not only waits. Ignored on the destination.
     pub running: bool,
     /// Finds the changes of the guest memory. Only used on the source.
@@ -193,6 +201,13 @@ pub trait UnitControl: Send {
     fn restore(&mut self, state: Vec<u8>) -> BoxFuture<'_, Result<(), UnitError>>;
     /// Starts the unit. Has no effect if it runs already.
     fn start(&mut self) -> BoxFuture<'_, Result<(), UnitError>>;
+    /// Enters a phase of the migration, which the contract contains. Ends at once. The unit
+    /// uses the report when it has reached the goal of the phase.
+    fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) -> BoxFuture<'_, Result<(), UnitError>>;
 }
 
 /// Why an operation of a unit failed.
