@@ -44,6 +44,8 @@ pub enum Error {
     Power(#[source] ResolveError),
     #[error("failed to resolve vmgs disk")]
     Vmgs(#[source] ResolveError),
+    #[error("a VM with this device cannot migrate")]
+    Migration,
 }
 
 #[async_trait]
@@ -92,6 +94,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, GuestEmulationDeviceHandle>
                 disk.encryption_policy,
                 GuestStateLifetime::Reprovision,
             ),
+            VmgsResource::UsedByMigrationSource => return Err(Error::Migration),
             VmgsResource::Ephemeral => (
                 None,
                 GuestStateEncryptionPolicy::None(false),

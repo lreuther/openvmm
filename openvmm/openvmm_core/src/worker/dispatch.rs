@@ -20,6 +20,8 @@ use self::device_removal::can_run_during_device_removal;
 use self::device_removal::wait_for_vpci_eject;
 use super::external_resources::DetachableDiskResolver;
 use super::external_resources::HostResources;
+use super::external_resources::VmgsBroker;
+use super::external_resources::start_vmgs_broker;
 use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
@@ -162,6 +164,7 @@ use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
 use vmcore::migration::ExternalResource as _;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::ResourceRegistration;
 use vmcore::save_restore::SavedStateRoot;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vm_task::thread::ThreadDriverBackend;
@@ -996,6 +999,7 @@ struct LoadedVmInner {
     igvm_file: Option<IgvmFile>,
     next_igvm_file: Option<IgvmFile>,
     _vmgs_task: Option<Task<()>>,
+    _vmgs_registration: Option<ResourceRegistration>,
     vmgs_client_inspect_handle: Option<vmgs_broker::VmgsClient>,
 
     /// VFIO container manager inspect handle (Linux only).
@@ -1690,7 +1694,7 @@ impl InitializedVm {
         resolver.add_async_resolver(DetachableDiskResolver {
             resources: external_resources.clone(),
             disks: detachable_disks.clone(),
-            host_resources,
+            host_resources: host_resources.clone(),
         });
 
         // Expose the partition reference time source, if available.
@@ -1708,47 +1712,24 @@ impl InitializedVm {
             unimplemented!("guest state encryption not supported on openvmm");
         }
 
-        let vmgs = match cfg.vmgs {
-            Some(VmgsResource::Disk(disk)) => Some(
-                vmgs::Vmgs::try_open(
-                    open_simple_disk(&resolver, disk.disk, false, &driver_source).await?,
-                    None,
-                    true,
-                    false,
-                )
-                .await
-                .context("failed to open vmgs file")?,
-            ),
-            Some(VmgsResource::ReprovisionOnFailure(disk)) => Some(
-                vmgs::Vmgs::try_open(
-                    open_simple_disk(&resolver, disk.disk, false, &driver_source).await?,
-                    None,
-                    true,
-                    true,
-                )
-                .await
-                .context("failed to open vmgs file")?,
-            ),
-            Some(VmgsResource::ReprovisionSingle(disk)) => Some(
-                vmgs::Vmgs::request_format(
-                    open_simple_disk(&resolver, disk.disk, false, &driver_source).await?,
-                    None,
-                )
-                .await
-                .context("failed to format vmgs file")?,
-            ),
-            Some(VmgsResource::Ephemeral) => None,
-            // TODO: make sure we don't need a VMGS
-            None => None,
-        };
-
-        let (vmgs_client, vmgs_task) = if let Some(vmgs) = vmgs {
-            let (vmgs_client, vmgs_task) =
-                vmgs_broker::spawn_vmgs_broker(driver_source.builder().build("vmgs_broker"), vmgs);
-            resolver.add_resolver(vmgs_client.clone());
-            (Some(vmgs_client), Some(vmgs_task))
-        } else {
-            (None, None)
+        let vmgs = start_vmgs_broker(
+            cfg.vmgs,
+            &resolver,
+            &driver_source,
+            &external_resources,
+            host_resources,
+        )
+        .await?;
+        let (vmgs_client, vmgs_task, vmgs_registration) = match vmgs {
+            Some(VmgsBroker {
+                client,
+                task,
+                registration,
+            }) => {
+                resolver.add_resolver(client.clone());
+                (Some(client), Some(task), registration)
+            }
+            None => (None, None, None),
         };
 
         resolver.add_async_resolver(
@@ -2004,7 +1985,10 @@ impl InitializedVm {
             };
 
             // Create the base watchdog platform
-            let mut base_watchdog_platform = BaseWatchdogPlatform::new(store).await?;
+            let mut base_watchdog_platform = match initial_state {
+                InitialState::Migration => BaseWatchdogPlatform::new_unread(store),
+                _ => BaseWatchdogPlatform::new(store).await?,
+            };
 
             // Create the callback that raises the watchdog halt reason on timeout
             let watchdog_callback = WatchdogTimeout {
@@ -3414,6 +3398,7 @@ impl InitializedVm {
                 igvm_file,
                 next_igvm_file: None,
                 _vmgs_task: vmgs_task,
+                _vmgs_registration: vmgs_registration,
                 vmgs_client_inspect_handle,
                 #[cfg(target_os = "linux")]
                 vfio_inspect,

@@ -7,7 +7,7 @@
 //! `CUSTOM_UEFI` NVRAM delta in the VMGS) that this application reads at
 //! startup. When the variable is absent or unrecognized, the default action is
 //! to run the normal test suite; specific values select alternate behaviors
-//! such as requesting hibernation.
+//! such as requesting hibernation, or counting in a variable.
 
 use uefi::cstr16;
 use uefi::runtime;
@@ -23,6 +23,8 @@ pub enum GuestAction {
     RunTests,
     /// Request hibernation from the platform, then never return.
     Hibernate,
+    /// Count in a non-volatile variable, and never return.
+    Count,
 }
 
 impl GuestAction {
@@ -31,6 +33,7 @@ impl GuestAction {
         let value = value.split(|&b| b == 0).next().unwrap_or(value);
         match value {
             b"hibernate" => GuestAction::Hibernate,
+            b"count" => GuestAction::Count,
             _ => GuestAction::RunTests,
         }
     }

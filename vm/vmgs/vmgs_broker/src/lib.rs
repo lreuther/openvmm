@@ -7,12 +7,16 @@
 
 mod broker;
 mod client;
+mod movable;
 pub mod non_volatile_store;
 pub mod resolver;
 
 pub use broker::VmgsBrokerError;
 pub use client::VmgsClient;
 pub use client::VmgsClientError;
+pub use movable::MovableVmgs;
+pub use movable::OpenVmgsDisk;
+pub use movable::spawn_movable_vmgs_broker;
 
 use crate::broker::VmgsBrokerTask;
 use pal_async::task::Spawn;

@@ -64,6 +64,7 @@ use vmservice::MigrationNode;
 use vmservice::MigrationPhase as Phase;
 use vmservice::MigrationResult as Outcome;
 use vmservice::start_migration_request::Role;
+use vmservice::uefi::initial_variables::SecureBootTemplate;
 
 /// The first process of the guest.
 const INIT: &str = r#"#!/bin/busybox sh
@@ -175,20 +176,40 @@ fn stop_first() -> vmservice::MigrationSourceOptions {
     }
 }
 
-type Artifacts = [ResolvedArtifact; 3];
+struct Artifacts {
+    openvmm: ResolvedArtifact,
+    guest: GuestArtifacts,
+}
+
+#[derive(Clone)]
+enum GuestArtifacts {
+    /// A kernel and an initrd.
+    Linux([ResolvedArtifact; 2]),
+    /// The firmware, and the boot disk.
+    Uefi([ResolvedArtifact; 2]),
+}
 
 fn require(resolver: &petri::ArtifactResolver<'_>) -> Option<Artifacts> {
-    // Live migration is not supported on other architectures yet.
-    (MachineArch::host() == MachineArch::X86_64).then(|| {
-        [
-            resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+    require_guest(resolver, || {
+        GuestArtifacts::Linux([
             resolver
                 .require(artifacts::loadable::LINUX_DIRECT_TEST_KERNEL_NATIVE)
                 .erase(),
             resolver
                 .require(artifacts::loadable::LINUX_DIRECT_TEST_INITRD_NATIVE)
                 .erase(),
-        ]
+        ])
+    })
+}
+
+fn require_guest(
+    resolver: &petri::ArtifactResolver<'_>,
+    guest: impl FnOnce() -> GuestArtifacts,
+) -> Option<Artifacts> {
+    // Live migration is not supported on other architectures yet.
+    (MachineArch::host() == MachineArch::X86_64).then(|| Artifacts {
+        openvmm: resolver.require(artifacts::OPENVMM_NATIVE).erase(),
+        guest: guest(),
     })
 }
 
@@ -204,8 +225,14 @@ macro_rules! lab_test {
         ));
     };
     ($name:ident, $protocol:expr, $arguments:expr, $switches:expr, $devices:expr) => {
+        lab_test!($name, $protocol, $arguments, $switches, $devices, require);
+    };
+    (
+        $name:ident, $protocol:expr, $arguments:expr, $switches:expr, $devices:expr,
+        $require:expr
+    ) => {
         petri::multitest!(vec![
-            petri::SimpleTest::new_sync(stringify!($name), require, |params, artifacts| {
+            petri::SimpleTest::new_sync(stringify!($name), $require, |params, artifacts| {
                 let launch = Launch {
                     protocol: $protocol,
                     arguments: $arguments,
@@ -222,6 +249,7 @@ macro_rules! lab_test {
 mod disks;
 mod passes;
 mod post_copy;
+mod uefi;
 
 /// How the OpenVMM processes of a test run.
 #[derive(Copy, Clone)]
@@ -240,16 +268,38 @@ struct Devices {
     scsi_disks: Vec<vmservice::ScsiDisk>,
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
+    vmgs: Option<PathBuf>,
 }
 
 impl Devices {
     fn is_empty(&self) -> bool {
-        let Self { scsi_disks, pcie } = self;
-        scsi_disks.is_empty() && pcie.is_empty()
+        let Self {
+            scsi_disks,
+            pcie,
+            vmgs,
+        } = self;
+        scsi_disks.is_empty() && pcie.is_empty() && vmgs.is_none()
     }
 
     fn add_to(&self, config: &mut vmservice::VmConfig) {
-        let Self { scsi_disks, pcie } = self.clone();
+        let Self {
+            scsi_disks,
+            pcie,
+            vmgs,
+        } = self.clone();
+        if let Some(path) = vmgs {
+            // It stores its state in the file.
+            config.guest_watchdog = true;
+            let source = vmservice::file_disk::Source::Path(path.display().to_string());
+            let file = vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+                source: Some(source),
+                ..Default::default()
+            });
+            config.vmgs = Some(vmservice::VmgsConfig {
+                backend: Some(vmservice::DiskBackend { kind: Some(file) }),
+                ..Default::default()
+            });
+        }
         if !scsi_disks.is_empty() {
             config.devices_config = Some(vmservice::DevicesConfig {
                 scsi_disks,
@@ -455,14 +505,25 @@ enum On {
     Destination,
 }
 
+/// What a VM boots.
+enum Guest {
+    Linux {
+        kernel: PathBuf,
+        initrd: PathBuf,
+    },
+    Uefi {
+        firmware: PathBuf,
+        variables: PathBuf,
+    },
+}
+
 /// Two OpenVMM processes.
 struct Lab {
     driver: DefaultDriver,
     log_source: petri::PetriLogSource,
     source: Node,
     destination: Node,
-    kernel: PathBuf,
-    initrd: PathBuf,
+    guest: Guest,
     /// The options of the source for direct calls.
     options: vmservice::MigrationSourceOptions,
     /// The options of the source for the client.
@@ -478,7 +539,7 @@ impl Lab {
     async fn new(
         log_source: &petri::PetriLogSource,
         driver: &DefaultDriver,
-        [openvmm, kernel, initrd]: &Artifacts,
+        Artifacts { openvmm, guest }: &Artifacts,
         Launch {
             protocol,
             arguments,
@@ -487,14 +548,37 @@ impl Lab {
         }: Launch,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
-        let initrd = initrd_cpio::inject_into_initrd(
-            &std::fs::read(initrd.get())?,
-            "migration-test-init",
-            INIT.as_bytes(),
-            0o100755,
-        )?;
-        let initrd_path = dir.path().join("initrd");
-        std::fs::write(&initrd_path, initrd)?;
+        let mut devices = devices(dir.path())?;
+        let guest = match guest {
+            GuestArtifacts::Linux([kernel, initrd]) => {
+                let data = initrd_cpio::inject_into_initrd(
+                    &std::fs::read(initrd.get())?,
+                    "migration-test-init",
+                    INIT.as_bytes(),
+                    0o100755,
+                )?;
+                let initrd = dir.path().join("initrd");
+                std::fs::write(&initrd, data)?;
+                Guest::Linux {
+                    kernel: kernel.get().into(),
+                    initrd,
+                }
+            }
+            GuestArtifacts::Uefi([firmware, disk]) => {
+                devices.scsi_disks.push(vmservice::ScsiDisk {
+                    lun: 63,
+                    host_path: disk.get().display().to_string(),
+                    read_only: true,
+                    ..Default::default()
+                });
+                let variables = dir.path().join("variables.json");
+                std::fs::write(&variables, uefi::VARIABLES)?;
+                Guest::Uefi {
+                    firmware: firmware.get().into(),
+                    variables,
+                }
+            }
+        };
         let launch = async |name: &'static str| {
             let endpoint = Endpoint {
                 rpc: dir.path().join(format!("{name}.sock")),
@@ -528,12 +612,11 @@ impl Lab {
             log_source: log_source.clone(),
             source: launch("source").await?,
             destination: launch("destination").await?,
-            kernel: kernel.get().into(),
-            initrd: initrd_path,
+            guest,
             options: stop_first(),
             client_options: &["--max-passes", "0"],
             allow_post_copy: false,
-            devices: devices(dir.path())?,
+            devices,
             dir,
         };
         lab.boot().await?;
@@ -611,9 +694,12 @@ impl Lab {
 
     /// The options of the client for the VM.
     fn vm_arguments(&self, node: &Node) -> Vec<String> {
+        let Guest::Linux { kernel, initrd } = &self.guest else {
+            unreachable!("the client only supports Linux");
+        };
         [
-            ("--kernel", self.kernel.display().to_string()),
-            ("--initrd", self.initrd.display().to_string()),
+            ("--kernel", kernel.display().to_string()),
+            ("--initrd", initrd.display().to_string()),
             ("--cmdline", Self::cmdline()),
             ("--memory", MEMORY_MB.to_string()),
             ("--processors", PROCESSORS.to_string()),
@@ -640,13 +726,26 @@ impl Lab {
                 processor_count: PROCESSORS,
                 ..Default::default()
             }),
-            boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
-                vmservice::DirectBoot {
-                    kernel_path: self.kernel.display().to_string(),
-                    initrd_path: self.initrd.display().to_string(),
-                    kernel_cmdline: Self::cmdline(),
-                },
-            )),
+            boot_config: Some(match &self.guest {
+                Guest::Linux { kernel, initrd } => {
+                    vmservice::vm_config::BootConfig::DirectBoot(vmservice::DirectBoot {
+                        kernel_path: kernel.display().to_string(),
+                        initrd_path: initrd.display().to_string(),
+                        kernel_cmdline: Self::cmdline(),
+                    })
+                }
+                Guest::Uefi {
+                    firmware,
+                    variables,
+                } => vmservice::vm_config::BootConfig::Uefi(vmservice::Uefi {
+                    firmware_path: firmware.display().to_string(),
+                    initial_variables: Some(vmservice::uefi::InitialVariables {
+                        secure_boot_template: SecureBootTemplate::MicrosoftWindows as i32,
+                        custom_uefi_json_path: Some(variables.display().to_string()),
+                    }),
+                    secure_boot_enabled: false,
+                }),
+            }),
             serial_config: Some(vmservice::SerialConfig {
                 ports: vec![vmservice::serial_config::Config {
                     port: 0,

@@ -35,6 +35,7 @@ pub use vmgs_format::FileId;
 pub use vmgs_impl::GspType;
 pub use vmgs_impl::Vmgs;
 pub use vmgs_impl::VmgsFileInfo;
+pub use vmgs_impl::VmgsRevision;
 #[cfg(feature = "save_restore")]
 pub use vmgs_impl::save_restore;
 

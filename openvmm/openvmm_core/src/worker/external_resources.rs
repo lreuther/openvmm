@@ -15,16 +15,23 @@ use disk_detachable::DetachableDisk;
 use disk_detachable::DetachableDisks;
 use disk_detachable::DiskParameters;
 use disk_detachable::OpenDisk;
+use futures::FutureExt;
 use mesh::rpc::RpcSend;
 use migration_orchestration::TestSwitches;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
+use pal_async::task::Task;
+use std::sync::Arc;
 use std::time::Duration;
 use vm_resource::AsyncResolveResource;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
 use vmcore::migration::ExternalResources;
+use vmcore::migration::ResourceRegistration;
 use vmcore::vm_task::VmTaskDriverSource;
+use vmgs::Vmgs;
+use vmgs_broker::VmgsClient;
+use vmgs_resources::VmgsResource;
 
 /// Requests to the process that can open the resources of the VM.
 #[derive(Clone)]
@@ -36,6 +43,93 @@ impl HostResources {
         let result = requests.call_failable(HostResourceRequest::OpenResource, name.into());
         Ok(result.await?)
     }
+}
+
+/// The broker of the VMGS file, and what must exist as long as the VM.
+pub struct VmgsBroker {
+    pub client: VmgsClient,
+    pub task: Task<()>,
+    pub registration: Option<ResourceRegistration>,
+}
+
+/// Starts the broker of the VMGS file, unless the VM has none.
+pub async fn start_vmgs_broker(
+    vmgs: Option<VmgsResource>,
+    resolver: &ResourceResolver,
+    driver_source: &VmTaskDriverSource,
+    resources: &ExternalResources,
+    host_resources: HostResources,
+) -> anyhow::Result<Option<VmgsBroker>> {
+    const NAME: &str = "vmgs";
+    let open = async |disk| {
+        let parameters = ResolveDiskParameters {
+            read_only: false,
+            driver_source,
+        };
+        let disk: ResolvedDisk = resolver.resolve(disk, parameters).await?;
+        anyhow::Ok(disk.0)
+    };
+    let (disk, vmgs) = match vmgs {
+        // TODO: make sure we don't need a VMGS
+        None | Some(VmgsResource::Ephemeral) => return Ok(None),
+        Some(VmgsResource::UsedByMigrationSource) => (None, None),
+        Some(VmgsResource::Disk(disk)) => {
+            let disk = open(disk.disk).await?;
+            let vmgs = Vmgs::try_open(disk.clone(), None, true, false).await;
+            (Some(disk), Some(vmgs.context("failed to open vmgs file")?))
+        }
+        Some(VmgsResource::ReprovisionOnFailure(disk)) => {
+            let disk = open(disk.disk).await?;
+            let vmgs = Vmgs::try_open(disk.clone(), None, true, true).await;
+            (Some(disk), Some(vmgs.context("failed to open vmgs file")?))
+        }
+        Some(VmgsResource::ReprovisionSingle(disk)) => {
+            let disk = open(disk.disk).await?;
+            let vmgs = Vmgs::request_format(disk.clone(), None).await;
+            (
+                Some(disk),
+                Some(vmgs.context("failed to format vmgs file")?),
+            )
+        }
+    };
+    let blocker = match &disk {
+        Some(disk) => blocks_migration(disk).await,
+        None => None,
+    };
+    drop(disk);
+    let driver = driver_source.builder().build("vmgs_broker");
+    if let Some(reason) = &blocker {
+        resources.reject(NAME, reason);
+    }
+    Ok(Some(match vmgs {
+        Some(vmgs) if blocker.is_some() || host_resources.0.is_none() => {
+            let (client, task) = vmgs_broker::spawn_vmgs_broker(driver, vmgs);
+            VmgsBroker {
+                client,
+                task,
+                registration: None,
+            }
+        }
+        vmgs => {
+            let opener = Arc::new(Opener {
+                name: NAME.into(),
+                read_only: false,
+                host_resources,
+                resolver: resolver.clone(),
+                driver_source: driver_source.clone(),
+            });
+            let open = Box::new(move || {
+                let opener = opener.clone();
+                async move { opener.open().await }.boxed()
+            });
+            let (client, task, vmgs) = vmgs_broker::spawn_movable_vmgs_broker(driver, vmgs, open);
+            VmgsBroker {
+                client,
+                task,
+                registration: Some(resources.register(Box::new(vmgs))),
+            }
+        }
+    }))
 }
 
 /// Creates the disks that a migration can close.

@@ -72,7 +72,7 @@ pub enum VmgsBrokerRpc {
 }
 
 pub struct VmgsBrokerTask {
-    vmgs: Vmgs,
+    pub(crate) vmgs: Vmgs,
 }
 
 impl VmgsBrokerTask {
@@ -90,7 +90,7 @@ impl VmgsBrokerTask {
         }
     }
 
-    async fn process_message(&mut self, message: VmgsBrokerRpc) {
+    pub(crate) async fn process_message(&mut self, message: VmgsBrokerRpc) {
         match message {
             VmgsBrokerRpc::Inspect(req) => {
                 req.inspect(&self.vmgs);

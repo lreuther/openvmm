@@ -11693,9 +11693,13 @@ dependencies = [
 name = "vmgs_broker"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "async-trait",
+ "blocking",
  "constant_time_eq",
+ "disk_backend",
  "disk_hook",
+ "futures",
  "inspect",
  "mesh",
  "pal_async",

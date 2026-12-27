@@ -712,6 +712,56 @@ mod tests {
         assert_eq!(watchdog.read(Register::Config).unwrap() & 0b11, 0);
     }
 
+    /// Another host uses the store until the VM has moved.
+    #[async_test]
+    async fn base_platform_reads_a_store_late() {
+        use crate::platform::BaseWatchdogPlatform;
+        use vmcore::non_volatile_store::NonVolatileStore;
+        use vmcore::non_volatile_store::NonVolatileStoreError;
+
+        /// `None` as long as another host uses it.
+        #[derive(Clone, Default)]
+        struct SharedStore(Arc<parking_lot::Mutex<Option<Vec<u8>>>>);
+
+        impl SharedStore {
+            fn access(&self, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), NonVolatileStoreError> {
+                let mut data = self.0.lock();
+                let data = data.as_mut().ok_or(std::io::ErrorKind::WouldBlock);
+                f(data.map_err(|e| NonVolatileStoreError::new(std::io::Error::from(e)))?);
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl NonVolatileStore for SharedStore {
+            async fn persist(&mut self, new: Vec<u8>) -> Result<(), NonVolatileStoreError> {
+                self.access(|data| *data = new)
+            }
+
+            async fn restore(&mut self) -> Result<Option<Vec<u8>>, NonVolatileStoreError> {
+                let mut result = None;
+                self.access(|data| result = Some(data.clone()))?;
+                Ok(result)
+            }
+        }
+
+        let store = SharedStore::default();
+        assert!(
+            BaseWatchdogPlatform::new(Box::new(store.clone()))
+                .await
+                .is_err()
+        );
+        let mut platform = BaseWatchdogPlatform::new_unread(Box::new(store.clone()));
+        // The other host has recorded a failure.
+        *store.0.lock() = Some(vec![1]);
+        assert!(platform.read_and_clear_boot_status().await);
+        assert_eq!(*store.0.lock(), Some(vec![0]));
+
+        let mut platform = BaseWatchdogPlatform::new_unread(Box::new(store.clone()));
+        platform.on_timeout().await;
+        assert_eq!(*store.0.lock(), Some(vec![1]));
+    }
+
     #[async_test]
     async fn base_platform_persists_before_callbacks(driver: DefaultDriver) {
         use crate::platform::BaseWatchdogPlatform;

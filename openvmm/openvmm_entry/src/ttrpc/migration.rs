@@ -248,26 +248,27 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         virtiofs_config,
         virtio_consoles,
     } = &devices_config.clone().unwrap_or_default();
+    // PHASE 3: accept these VMs always.
+    let accepts_devices = std::env::var("OPENVMM_MIGRATION_TEST")
+        .is_ok_and(|switches| switches.split(',').any(|switch| switch == "devices"));
     let isolated = isolation_config.as_ref().is_some_and(|config| {
         !matches!(
             config.isolation_type,
             Some(vmservice::isolation_config::IsolationType::None(_))
         )
     });
-    let direct_boot = matches!(
-        boot_config,
-        Some(vmservice::vm_config::BootConfig::DirectBoot(_))
-    );
+    let supported_boot = match boot_config {
+        Some(vmservice::vm_config::BootConfig::DirectBoot(_)) => true,
+        Some(vmservice::vm_config::BootConfig::Uefi(_)) => accepts_devices,
+        _ => false,
+    };
     let backing_file = memory_config
         .as_ref()
         .and_then(|config| config.backing_file_path.as_deref())
         .is_some_and(|path| !path.is_empty());
-    // PHASE 3: accept these VMs always.
-    let accepts_devices = std::env::var("OPENVMM_MIGRATION_TEST")
-        .is_ok_and(|switches| switches.split(',').any(|switch| switch == "devices"));
     let mut error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
     for (used, field, name) in [
-        (!direct_boot, "boot_config", "only direct boot"),
+        (!supported_boot, "boot_config", "only direct boot"),
         (memory_config.is_none(), "memory_config", "a missing value"),
         (
             backing_file,
@@ -310,8 +311,17 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         (!iommufds.is_empty(), "iommufds", "iommufd contexts"),
         (isolated, "isolation_config", "isolation"),
         (*nested_virt, "nested_virt", "nested virtualization"),
-        (vmgs.is_some(), "vmgs", "a VMGS file"),
-        (*guest_watchdog, "guest_watchdog", "a guest watchdog"),
+        (vmgs.is_some() && !accepts_devices, "vmgs", "a VMGS file"),
+        (
+            vmgs.is_some() && accepts_devices && host_resources::vmgs_file(config).is_none(),
+            "vmgs.backend",
+            "a VMGS file in memory",
+        ),
+        (
+            *guest_watchdog && !accepts_devices,
+            "guest_watchdog",
+            "a guest watchdog",
+        ),
     ] {
         if used {
             let text = match field {

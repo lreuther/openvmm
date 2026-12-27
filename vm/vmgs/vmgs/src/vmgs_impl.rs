@@ -342,6 +342,15 @@ impl<'a> AllocResult<'a> {
     }
 }
 
+/// Identifies the content of a VMGS file.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct VmgsRevision {
+    /// The number of the active header. It increases with each write, and can wrap.
+    pub sequence: u32,
+    /// The checksum of all files.
+    pub checksum: u32,
+}
+
 /// Implementation of the VMGS file format, backed by a generic [`Disk`]
 /// device.
 #[cfg_attr(feature = "inspect", derive(Inspect))]
@@ -460,6 +469,19 @@ impl Vmgs {
         tracing::debug!(CVM_ALLOWED, "opening VMGS datastore");
         let storage = VmgsStorage::new_validated(disk).map_err(Error::Initialization)?;
         Self::open_inner(storage, logger).await
+    }
+
+    /// Open the VMGS file of a VM that has moved to this host.
+    ///
+    /// This never changes or formats the file. In particular, it keeps the
+    /// reprovisioned marker, because the VM did not start again.
+    pub async fn open_moved(
+        disk: Disk,
+        logger: Option<Arc<dyn VmgsLogger>>,
+    ) -> Result<Self, Error> {
+        let mut storage = VmgsStorage::new_validated(disk).map_err(Error::Initialization)?;
+        let (header, header_index) = Self::open_header(&mut storage).await?;
+        Self::finish_open(storage, header, header_index, logger).await
     }
 
     /// Format and open a new VMGS file.
@@ -1297,6 +1319,25 @@ impl Vmgs {
     /// Returns [`Error::FlushDisk`] if the backing store cannot complete the flush.
     pub async fn flush(&mut self) -> Result<(), Error> {
         self.storage.flush().await.map_err(Error::FlushDisk)
+    }
+
+    /// Reads what identifies the current content of the file.
+    ///
+    /// The checksum of the header is not sufficient, because it only depends on the
+    /// positions of the files.
+    pub async fn revision(&mut self) -> Result<VmgsRevision, Error> {
+        let mut files = self.state.fcbs.keys().copied().collect::<Vec<_>>();
+        files.sort_unstable();
+        let mut hasher = crc32fast::Hasher::new();
+        for file in files {
+            let data = self.read_file_internal(file, false, None).await?;
+            hasher.update(&file.0.to_le_bytes());
+            hasher.update(&data);
+        }
+        Ok(VmgsRevision {
+            sequence: self.state.active_header_sequence_number,
+            checksum: hasher.finalize(),
+        })
     }
 
     /// Whether the VMGS file was provisioned during the most recent boot
@@ -2302,6 +2343,46 @@ mod tests {
             vmgs.read_file(FileId::BIOS_NVRAM).await,
             Err(Error::FileInfoNotAllocated(id)) if id == FileId::BIOS_NVRAM
         ));
+    }
+
+    /// The host that a VM moves to must find the content that the other host has left, and
+    /// must not change it.
+    #[async_test]
+    async fn moved_file_does_not_change() {
+        let disk = new_test_file();
+        assert!(matches!(
+            Vmgs::open_moved(disk.clone(), None).await,
+            Err(Error::EmptyFile)
+        ));
+        // This sets the marker that prevents that the file is formatted again.
+        let mut vmgs = Vmgs::request_format(disk.clone(), None).await.unwrap();
+        let mut revisions = vec![vmgs.revision().await.unwrap()];
+        for data in [b"a", b"b"] {
+            vmgs.write_file(FileId::BIOS_NVRAM, data).await.unwrap();
+            revisions.push(vmgs.revision().await.unwrap());
+        }
+        assert!(
+            revisions
+                .iter()
+                .is_sorted_by(|a, b| a.sequence < b.sequence)
+        );
+        drop(vmgs);
+
+        for _ in 0..2 {
+            let mut vmgs = Vmgs::open_moved(disk.clone(), None).await.unwrap();
+            assert_eq!(vmgs.revision().await.unwrap(), revisions[2]);
+            assert_eq!(vmgs.read_file(FileId::BIOS_NVRAM).await.unwrap(), b"b");
+            assert!(vmgs.state.reprovisioned);
+        }
+        // Another file with the same number of writes is not the same.
+        let other = new_test_file();
+        let mut vmgs = Vmgs::request_format(other, None).await.unwrap();
+        for data in [b"a", b"c"] {
+            vmgs.write_file(FileId::BIOS_NVRAM, data).await.unwrap();
+        }
+        let other = vmgs.revision().await.unwrap();
+        assert_eq!(other.sequence, revisions[2].sequence);
+        assert_ne!(other.checksum, revisions[2].checksum);
     }
 
     #[async_test]
