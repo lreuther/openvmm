@@ -111,6 +111,7 @@ sparse_mmap.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
+blocking.workspace = true
 futures.workspace = true
 futures-concurrency.workspace = true
 getrandom.workspace = true

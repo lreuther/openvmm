@@ -21,7 +21,7 @@ These components take part on each node:
 
 | Setting | Supported |
 | --- | --- |
-| Boot | Linux direct boot, or UEFI. The variables of UEFI can be in a VMGS file |
+| Boot | Linux direct boot, or UEFI. The variables of UEFI can be in a VMGS file, which both nodes share, or which OpenVMM [copies](#vmgs-files) |
 | Memory | Fixed size, without a backing file or a NUMA configuration |
 | Disks | SCSI disks, and `virtio-blk` with a PCIe port: raw files, VHD1 files with a fixed size, block devices, and physical disks. A disk must not support persistent reservations |
 | Network adapters | VMBus adapters, and `virtio-net` with a PCIe port. On Linux also `virtio-net` without a PCIe port. The backend is a persistent TAP device or a port of a Hyper-V switch |
@@ -136,7 +136,7 @@ sequenceDiagram
 | Resource | Preparation |
 | --- | --- |
 | Disk | Put it on storage that both hosts can access. The path can be different on each node. Read the properties of all disks from the source with `PropertiesVM`, and pass them to `CreateVM` of the destination. The destination needs them to describe the disks before it can open them |
-| VMGS file | The same, but without properties |
+| VMGS file | Put it on storage that both hosts can access, or let OpenVMM [copy it](#vmgs-files) |
 | TAP device | Create a persistent one on each host, and connect it to the network. A device that is not persistent would disappear when OpenVMM closes it |
 | Switch port | Create one on each host. OpenVMM uses the one of the destination only after `RESUME`, so an error in its ID appears late |
 | Serial port | Nothing. The client of the console must connect again on the destination. To lose no output, set `connect`, and wait for the connection of OpenVMM |
@@ -182,6 +182,35 @@ step timeout, the attempt ends with `RESOURCE_UNAVAILABLE` while the VM runs.
 **Before the VM stops,** the devices finish their requests to the disks: a disk controller or a
 `virtio-blk` queue only starts 4 requests at the same time. The guest can be slower for this
 time, which is a few hundred milliseconds in most cases, and 10 seconds at most.
+
+#### VMGS files
+
+`storage` in `VmgsConfig` tells OpenVMM where the nodes find the VMGS file. Both nodes must use
+the same value.
+
+| Value | Meaning |
+| --- | --- |
+| `STORAGE_SHARED` (default) | Both nodes can open the file. It moves as a disk |
+| `STORAGE_LOCAL` | Each node has its own file. OpenVMM copies the content together with the state of the devices |
+
+With `STORAGE_LOCAL`:
+
+1. Set the path of the destination in its `CreateVM`. The file must not exist, because
+   OpenVMM never overwrites one. OpenVMM creates it.
+2. Migrate the VM. If the VM never ran on the destination, OpenVMM deletes the new file together
+   with the VM. The file is gone when `FinalizeMigration` or `TeardownVM` returns.
+3. **After the VM runs on the destination, delete the file of the source.** It is outdated, and
+   OpenVMM does not delete it. If it still exists when the VM returns to this host, `CreateVM`
+   fails.
+
+The VM is stopped while OpenVMM copies the file, so it can have 64 MiB at most. OpenVMM does not
+send the parts that contain only zeros. The types of both files can be different, for example a
+`.vmgs` file and a raw file.
+
+```admonish warning
+If the OpenVMM process of the destination ends unexpectedly before the VM has arrived, the new
+file remains. Delete it before the next attempt.
+```
 
 ### Memory passes
 

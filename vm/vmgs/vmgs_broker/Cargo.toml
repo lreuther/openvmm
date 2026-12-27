@@ -19,6 +19,8 @@ vm_resource.workspace = true
 vmcore.workspace = true
 
 disk_backend.workspace = true
+guestmem.workspace = true
+scsi_buffers.workspace = true
 inspect = { workspace = true, features = ["defer"] }
 mesh.workspace = true
 pal_async.workspace = true

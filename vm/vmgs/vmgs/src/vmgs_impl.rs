@@ -1321,6 +1321,11 @@ impl Vmgs {
         self.storage.flush().await.map_err(Error::FlushDisk)
     }
 
+    /// Returns the disk with the file. Others must only read it.
+    pub fn disk(&self) -> &Disk {
+        self.storage.disk()
+    }
+
     /// Reads what identifies the current content of the file.
     ///
     /// The checksum of the header is not sufficient, because it only depends on the

@@ -3147,6 +3147,7 @@ async fn run_control_inner(
             rpc: rpc_recv,
             notify: notify_send,
             host_resources: None,
+            vmgs_location: Default::default(),
         };
         vm_host
             .launch_worker(VM_WORKER, params)

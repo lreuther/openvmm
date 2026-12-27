@@ -34,6 +34,7 @@ use openvmm_defs::migration::ResumeMigratedVmRpc;
 use openvmm_defs::migration::StartMigrationParams;
 use state_unit::MigrationSession;
 use state_unit::UnitControl;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::Instrument as _;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
@@ -342,6 +343,7 @@ fn hand_over(
     closable_memory: Result<Box<dyn ClosableMemory>, Vec<MigrationErrorItem>>,
 ) -> (MigrationSession, Vm) {
     let session = vm.state_units.migration_session();
+    vm.inner.migrates.store(true, Ordering::Relaxed);
     let units = session.units().into_iter().map(|unit| Unit {
         name: unit.info().name.to_string(),
         dependencies: unit.info().dependencies.clone(),
@@ -405,6 +407,7 @@ fn ram(vm: &LoadedVm) -> Vec<MemoryRange> {
 /// Takes the control of all units back. Fails if the VM cannot continue, because
 /// the units have different states.
 fn take_back(vm: &mut LoadedVm, session: MigrationSession) -> anyhow::Result<()> {
+    vm.inner.migrates.store(false, Ordering::Relaxed);
     session.end().context("the VM is not usable any more")?;
     vm.running = vm.state_units.is_running();
     Ok(())

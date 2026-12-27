@@ -519,6 +519,23 @@ message VmgsConfig {
     DiskBackend backend = 1;
     // Required provisioning policy.
     ProvisionCondition provision_condition = 2;
+
+    enum Storage {
+        // The same as STORAGE_SHARED.
+        STORAGE_UNSPECIFIED = 0;
+        // Both nodes of a migration can open the file, for example on a network file system.
+        STORAGE_SHARED = 1;
+        // Each node has its own file. A migration copies the content while the VM is stopped,
+        // so the file must not be larger than 64 MiB.
+        //
+        // The file of a migration destination must not exist. CreateVM creates it, and OpenVMM
+        // deletes it if the VM does not move there. It never deletes the file of the source,
+        // which is outdated as soon as the VM runs on the destination. The client must delete
+        // it, at the latest before the VM returns to this path.
+        STORAGE_LOCAL = 2;
+    }
+    // Where a migration finds the file. Must be equal on both nodes.
+    Storage storage = 3;
 }
 
 // virtio-blk block device configuration.

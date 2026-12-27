@@ -152,6 +152,7 @@ use vm_resource::kind::SerialBackendHandle;
 use vm_resource::kind::VirtioDeviceHandle;
 use vm_resource::kind::VmbusDeviceHandleKind;
 use vmgs_resources::GuestStateEncryptionPolicy;
+use vmgs_resources::VmgsLocation;
 use vmgs_resources::VmgsResource;
 use vmservice::uefi::initial_variables::SecureBootTemplate;
 
@@ -440,8 +441,9 @@ impl Worker for TtrpcWorker {
                 registry: ResourceRegistry::default(),
                 migration_settings: Err(migration::no_vm()),
                 is_destination: false,
+                new_vmgs: None,
                 attempt: None,
-                stop_response: None,
+                stop_responses: Vec::new(),
                 worker_mode: self.worker_mode,
                 trace_dir: self.trace_dir,
             };
@@ -1003,10 +1005,13 @@ struct VmService {
         Result<openvmm_defs::migration::VmSettings, openvmm_defs::migration::MigrationError>,
     /// The VM waits for a migration, and must not start in another way.
     is_destination: bool,
+    /// The VMGS file that the destination of a migration has created. Deleted if the VM does not
+    /// arrive.
+    new_vmgs: Option<host_resources::NewVmgs>,
     /// The latest migration attempt.
     attempt: Option<Arc<parking_lot::Mutex<migration::Attempt>>>,
     /// Completed when the VM that FinalizeMigration stops is gone.
-    stop_response: Option<mesh::OneshotSender<anyhow::Result<()>>>,
+    stop_responses: Vec<mesh::OneshotSender<anyhow::Result<()>>>,
 }
 
 /// How CreateVM and RestoreVM start a VM.
@@ -1461,11 +1466,14 @@ impl VmService {
             Action::Unspecified => {
                 return Err(migration::missing("action").into());
             }
-            // The VM is already gone.
+            // The VM is already gone. Its files can be used when its process has ended.
             Action::Stop
                 if attempt.is_ended() && (attempt.vm_is_gone() || self.vm_controller.is_none()) =>
             {
-                send.send(Ok(()));
+                match self.controller_task.is_some() {
+                    true => self.stop_responses.push(send),
+                    false => send.send(Ok(())),
+                }
             }
             Action::Resume => {
                 attempt.check_accepts(action)?;
@@ -1479,7 +1487,7 @@ impl VmService {
                 drop(attempt);
                 // Do not wait here, because the service must stay responsive.
                 self.begin_stop("FinalizeMigration");
-                self.stop_response = Some(send);
+                self.stop_responses.push(send);
             }
         }
         Ok(async move { migration_response(ctx.until_cancelled(recv).await) })
@@ -1493,6 +1501,9 @@ impl VmService {
             Some(migration::VmChange::Stopped) => self.lifecycle = VmLifecycle::Paused,
             Some(migration::VmChange::Continues { running }) => {
                 self.is_destination = false;
+                if let Some(file) = self.new_vmgs.take() {
+                    file.keep();
+                }
                 self.lifecycle = if running {
                     VmLifecycle::Running
                 } else {
@@ -1501,10 +1512,10 @@ impl VmService {
             }
             None => {}
         }
-        if let Err(error) = attempt.check_stopped()
-            && let Some(response) = self.stop_response.take()
-        {
-            response.send(Err(error.into()));
+        if attempt.check_stopped().is_err() {
+            for response in self.stop_responses.drain(..) {
+                response.send(attempt.check_stopped().map_err(Into::into));
+            }
         }
     }
 
@@ -1530,25 +1541,33 @@ impl VmService {
     /// Waits until the controller has ended, and completes all calls that wait
     /// for the VM. `reason` is the error of a pending WaitVM.
     async fn finish_stop(&mut self, reason: &'static str) {
-        // The controller reports the end of a migration before it ends.
-        if let Some(mut events) = self.vm_controller_events.take() {
-            while let Some(event) = events.next().await {
-                if let VmControllerEvent::Migration(update) = event {
-                    self.update_migration(update);
-                }
+        // The controller reports the end of a migration before it ends. The caller can cancel this
+        // at any time, and call it again.
+        while let Some(events) = &mut self.vm_controller_events {
+            match events.next().await {
+                Some(VmControllerEvent::Migration(update)) => self.update_migration(update),
+                Some(_) => {}
+                None => self.vm_controller_events = None,
             }
         }
-        if let Some(task) = self.controller_task.take() {
+        if let Some(task) = &mut self.controller_task {
             task.await;
+            self.controller_task = None;
         }
         self.lifecycle = VmLifecycle::Uninitialized;
         self.is_destination = false;
+        // Nobody uses the file any more. The guest can have changed it before all of the VM ran.
+        if let Some(file) = self.new_vmgs.take()
+            && self.attempt.as_ref().is_some_and(|a| a.lock().vm_has_run())
+        {
+            file.keep();
+        }
         self.snapshot_saved = false;
         self.memory_backing_file = None;
         if let Some((_, response)) = self.wait_vm_response.take() {
             response.send(Err(grpc_error(anyhow!(reason))));
         }
-        if let Some(response) = self.stop_response.take() {
+        for response in self.stop_responses.drain(..) {
             response.send(Ok(()));
         }
     }
@@ -1637,10 +1656,15 @@ impl VmService {
         if self.vm.is_some() {
             bail!("VM already created");
         }
-        if self.stop_response.is_some() {
+        if !self.stop_responses.is_empty() {
             let error =
                 migration::rejected(Reason::StopPending, "the previous VM is not stopped yet");
             return Err(migration::CallError::from(error).into());
+        }
+        // The worker of the last VM has ended by itself. Its files can be used only when its
+        // process has ended, too.
+        if self.controller_task.is_some() {
+            self.finish_stop("VM worker stopped").await;
         }
         if let Some(attempt) = &self.attempt {
             attempt.lock().check_stopped()?;
@@ -1674,7 +1698,12 @@ impl VmService {
             );
         }
 
-        let host_resources = HostResources::new(&req_config);
+        let mut host_resources = HostResources::new(&req_config);
+        let vmgs_location = host_resources::vmgs_location(&req_config)?;
+        let new_vmgs = match vmgs_location {
+            VmgsLocation::Local if is_destination => host_resources.new_vmgs()?,
+            VmgsLocation::Local | VmgsLocation::Shared => None,
+        };
         let vmgs = match req_config.vmgs.take() {
             // The migration opens it later.
             Some(_) if is_destination => Some(VmgsResource::UsedByMigrationSource),
@@ -2181,6 +2210,7 @@ impl VmService {
                     rpc: recv,
                     notify: notify_send,
                     host_resources: Some(host_resources_send),
+                    vmgs_location,
                 },
             )
             .await?;
@@ -2236,6 +2266,7 @@ impl VmService {
         self.snapshot_saved = false;
         self.migration_settings = migration_settings;
         self.is_destination = is_destination;
+        self.new_vmgs = new_vmgs;
         self.attempt = None;
         self.memory_backing_file = active_memory_backing_file;
         self.lifecycle = VmLifecycle::Paused;
@@ -2248,7 +2279,7 @@ impl VmService {
         }
         // A FinalizeMigration that stops the VM can be pending. Both calls
         // complete then.
-        if !self.begin_stop("TeardownVM") && self.stop_response.is_none() {
+        if !self.begin_stop("TeardownVM") && self.stop_responses.is_empty() {
             bail!("vm not created");
         }
         self.finish_stop("VM torn down").await;
@@ -5179,8 +5210,9 @@ mod tests {
             registry: ResourceRegistry::default(),
             migration_settings: Err(migration::no_vm()),
             is_destination: false,
+            new_vmgs: None,
             attempt: None,
-            stop_response: None,
+            stop_responses: Vec::new(),
             worker_mode: WorkerMode::SingleProcess,
             trace_dir: None,
         }
@@ -5533,6 +5565,7 @@ mod tests {
                 let resource = build_vmgs(Some(vmservice::VmgsConfig {
                     backend: Some(memory_disk()),
                     provision_condition: provision_condition as i32,
+                    ..Default::default()
                 }))
                 .await
                 .unwrap()
@@ -5577,6 +5610,7 @@ mod tests {
                         backend: Some(Default::default()),
                         provision_condition: vmservice::vmgs_config::ProvisionCondition::OnEmpty
                             as i32,
+                        ..Default::default()
                     },
                     "missing disk backend kind",
                 ),
@@ -5584,6 +5618,7 @@ mod tests {
                     vmservice::VmgsConfig {
                         backend: Some(memory_disk()),
                         provision_condition: i32::MAX,
+                        ..Default::default()
                     },
                     "unknown VMGS provision condition",
                 ),
@@ -5594,6 +5629,7 @@ mod tests {
                         }),
                         provision_condition: vmservice::vmgs_config::ProvisionCondition::OnEmpty
                             as i32,
+                        ..Default::default()
                     },
                     "missing memory diff lower disk",
                 ),
@@ -5608,6 +5644,7 @@ mod tests {
                         }),
                         provision_condition: vmservice::vmgs_config::ProvisionCondition::OnEmpty
                             as i32,
+                        ..Default::default()
                     },
                     "missing disk backend kind",
                 ),
@@ -5637,6 +5674,7 @@ mod tests {
                     kind: Some(vmservice::disk_backend::Kind::File(file)),
                 }),
                 provision_condition: vmservice::vmgs_config::ProvisionCondition::OnEmpty as i32,
+                ..Default::default()
             };
             let error = build_vmgs(Some(config(backend.clone()))).await.unwrap_err();
             assert!(format!("{error:#}").contains("failed to open VMGS disk"));
@@ -6678,8 +6716,9 @@ mod tests {
                     registry: ResourceRegistry::default(),
                     migration_settings: Err(migration::no_vm()),
                     is_destination: false,
+                    new_vmgs: None,
                     attempt: None,
-                    stop_response: None,
+                    stop_responses: Vec::new(),
                     worker_mode: WorkerMode::SingleProcess,
                     trace_dir: None,
                 };

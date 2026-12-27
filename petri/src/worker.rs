@@ -53,7 +53,14 @@ pub(crate) fn detachable_file(
 fn serve_files(vmgs_path: Option<PathBuf>) -> mesh::Sender<HostResourceRequest> {
     let (send, mut recv) = mesh::channel();
     let serve = async move {
-        while let Ok(HostResourceRequest::OpenResource(rpc)) = recv.recv().await {
+        while let Ok(request) = recv.recv().await {
+            let rpc = match request {
+                HostResourceRequest::OpenResource(rpc) => rpc,
+                HostResourceRequest::CreateVmgs(rpc) => {
+                    rpc.fail(anyhow::anyhow!("the VM is not a migration destination"));
+                    continue;
+                }
+            };
             rpc.handle_failable(async |name| {
                 let path = match name.strip_prefix(FILE) {
                     Some(path) => Some(path.into()),
@@ -94,6 +101,7 @@ impl Worker {
             rpc: rpc_recv,
             notify: notify_send,
             host_resources: Some(serve_files(vmgs_path)),
+            vmgs_location: Default::default(),
         };
         let vm_worker = host.launch_worker(VM_WORKER, params).await?;
 
