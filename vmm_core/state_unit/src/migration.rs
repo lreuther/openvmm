@@ -20,6 +20,8 @@ use std::fmt::Debug;
 use std::sync::Arc;
 use thiserror::Error;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::SavedStateBlob;
 
 /// Controls each unit of a [`StateUnits`] on its own.
@@ -239,6 +241,33 @@ impl UnitControl {
             to: State::Running,
         };
         self.run(transition, StateRequest::Start, ()).await?;
+        Ok(())
+    }
+
+    /// Enters a phase of the migration. The unit can run or be stopped. It has not reached
+    /// the goal of the phase yet when this returns.
+    pub async fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) -> Result<(), UnitError> {
+        let change = {
+            let mut inner = self.lock()?;
+            let Some(unit) = inner.units.get_mut(&self.id) else {
+                return Err(UnitError::Gone(None));
+            };
+            if !matches!(unit.state, State::Running | State::Stopped) {
+                return Err(UnitError::WrongState {
+                    op: "change the migration phase of",
+                    state: format!("{:?}", unit.state),
+                });
+            }
+            let request = StateRequest::EnterMigrationPhase;
+            state_change(unit.name.clone(), unit, request, Some((phase, report)))
+        };
+        change
+            .await
+            .map_err(|err| UnitError::Gone(Some(err.source)))?;
         Ok(())
     }
 

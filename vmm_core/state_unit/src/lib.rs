@@ -73,6 +73,8 @@ use std::time::Instant;
 use thiserror::Error;
 use tracing::Instrument;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -106,6 +108,10 @@ pub enum StateRequest {
 
     /// Restore state of a stopped, newly constructed or reset unit.
     Restore(FailableRpc<SavedStateBlob, ()>),
+
+    /// Enter a phase of a live migration. The unit can run or be stopped, and keeps this
+    /// state.
+    EnterMigrationPhase(Rpc<(MigrationPhase, PhaseCompletionReport), ()>),
 
     /// Inspect state.
     Inspect(inspect::Deferred),
@@ -154,6 +160,21 @@ pub trait StateUnit: InspectMut {
     /// reset. Starting or restoring consumes this eligibility; another restore
     /// requires a reset even if the previous restore failed.
     async fn restore(&mut self, buffer: SavedStateBlob) -> Result<(), RestoreError>;
+
+    /// Enters a phase of a live migration.
+    ///
+    /// Returns at once, and never waits for I/O or for the guest, because the unit handles
+    /// only one request at a time. The unit reports when it has reached the goal of the
+    /// phase. A new phase replaces the old one, and drops its report.
+    ///
+    /// Only called for the phases in the [`MigrationContract`] of the unit.
+    async fn enter_migration_phase(
+        &mut self,
+        _phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) {
+        report.report_success();
+    }
 }
 
 /// Runs a simple unit that only needs to respond to state requests.
@@ -207,7 +228,8 @@ impl StateRequest {
             | StateRequest::ResumeInput(_)
             | StateRequest::Reset(_)
             | StateRequest::Save(_)
-            | StateRequest::Restore(_) => {
+            | StateRequest::Restore(_)
+            | StateRequest::EnterMigrationPhase(_) => {
                 // Handle for concurrent inspect requests.
                 enum Event {
                     OpDone,
@@ -245,6 +267,10 @@ impl StateRequest {
             StateRequest::Save(rpc) => rpc.handle_failable(async |()| unit.save().await).await,
             StateRequest::Restore(rpc) => {
                 rpc.handle_failable(async |buffer| unit.restore(buffer).await)
+                    .await
+            }
+            StateRequest::EnterMigrationPhase(rpc) => {
+                rpc.handle(async |(phase, report)| unit.enter_migration_phase(phase, report).await)
                     .await
             }
             StateRequest::Inspect(req) => req.inspect(unit),
