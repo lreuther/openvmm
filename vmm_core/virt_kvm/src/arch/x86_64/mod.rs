@@ -1430,6 +1430,20 @@ impl IoApicRouting for KvmPartitionInner {
             );
         }
     }
+
+    fn is_level_pending(&self, vector: u8) -> bool {
+        let (index, bit) = (vector as usize / 32, 1 << (vector % 32));
+        self.vps.iter().any(|vp| {
+            let mut state = [0; 1024];
+            let vp = self.kvm.vp(vp.vp_info.apic_id);
+            if vp.get_lapic(&mut state).is_err() {
+                return true;
+            }
+            let apic = virt::x86::vp::ApicRegisters::from_page(&state);
+            // An edge-triggered interrupt can have the same vector on another processor.
+            (apic.irr[index] | apic.isr[index]) & apic.tmr[index] & bit != 0
+        })
+    }
 }
 
 struct KvmDoorbellEntry {
