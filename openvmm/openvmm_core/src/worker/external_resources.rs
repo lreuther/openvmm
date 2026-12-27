@@ -30,6 +30,12 @@ use net_backend_resources::migration::MovableEndpointHandle;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
 use pal_async::task::Task;
+use serial_core::migration::MovableSerial;
+use serial_core::migration::OpenSerial;
+use serial_core::resources::MovableSerialHandle;
+use serial_core::resources::ResolveSerialBackendParams;
+use serial_core::resources::ResolvedSerialBackend;
+use serial_core::resources::SerialBackend;
 use std::sync::Arc;
 use std::time::Duration;
 use vm_resource::AsyncResolveResource;
@@ -37,8 +43,10 @@ use vm_resource::CanResolveTo;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
+use vm_resource::kind::SerialBackendHandle;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::ResourceRegistration;
+use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmgs::Vmgs;
 use vmgs_broker::VmgsClient;
@@ -303,6 +311,61 @@ impl AsyncResolveResource<NetEndpointHandleKind, MovableEndpointHandle>
             false => DisconnectableEndpoint::new_movable(migration, backend),
         };
         Ok(endpoint.into())
+    }
+}
+
+/// Creates the backends of serial ports that a migration can close.
+pub struct MovableSerialResolver {
+    pub resources: ExternalResources,
+    pub host_resources: HostResources,
+    pub driver_source: VmTaskDriverSource,
+}
+
+/// Opens the backend of a serial port with the help of the other process.
+struct SerialOpener {
+    name: String,
+    host_resources: HostResources,
+    resolver: ResourceResolver,
+    driver: VmTaskDriver,
+}
+
+#[async_trait]
+impl OpenSerial for SerialOpener {
+    async fn open(&self) -> anyhow::Result<Box<dyn SerialBackend>> {
+        let HostResource::Serial(serial) = self.host_resources.open(&self.name).await? else {
+            anyhow::bail!("{} is not a serial port", self.name);
+        };
+        let parameters = ResolveSerialBackendParams {
+            driver: Box::new(self.driver.clone()),
+            _async_trait_workaround: &(),
+        };
+        Ok(self.resolver.resolve(serial, parameters).await?.0)
+    }
+}
+
+#[async_trait]
+impl AsyncResolveResource<SerialBackendHandle, MovableSerialHandle> for MovableSerialResolver {
+    type Output = ResolvedSerialBackend;
+    type Error = anyhow::Error;
+
+    async fn resolve(
+        &self,
+        resolver: &ResourceResolver,
+        handle: MovableSerialHandle,
+        input: ResolveSerialBackendParams<'_>,
+    ) -> anyhow::Result<ResolvedSerialBackend> {
+        let MovableSerialHandle { name, backend } = handle;
+        let backend = match backend {
+            Some(backend) => Some(resolver.resolve(backend, input).await?.0),
+            None => None,
+        };
+        let opener = SerialOpener {
+            name: name.clone(),
+            host_resources: self.host_resources.clone(),
+            resolver: resolver.clone(),
+            driver: self.driver_source.simple(),
+        };
+        Ok(MovableSerial::new(name, backend, Box::new(opener), &self.resources).into())
     }
 }
 

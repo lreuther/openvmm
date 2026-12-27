@@ -40,6 +40,12 @@ pub trait ExternalResource: Send {
         Ok(())
     }
 
+    /// Whether [`Self::flush_cached_writes`] can need much time. The migration then calls it
+    /// before the VM stops, too.
+    fn caches_writes(&self) -> bool {
+        false
+    }
+
     /// Writes cached data to the storage. The VM can run.
     async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {
         Ok(())
@@ -278,6 +284,10 @@ impl ExternalResource for BorrowedResource {
 
     async fn set_io_tracking(&mut self, enabled: bool) -> anyhow::Result<()> {
         self.get_mut().set_io_tracking(enabled).await
+    }
+
+    fn caches_writes(&self) -> bool {
+        self.get().caches_writes()
     }
 
     async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {

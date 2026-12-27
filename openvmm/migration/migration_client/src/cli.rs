@@ -224,9 +224,13 @@ struct VmOptions {
     /// The number of virtual processors
     #[clap(long, value_name = "COUNT", default_value = "1")]
     processors: u32,
-    /// The Unix socket that OpenVMM creates for the serial console
+    /// The Unix socket of the serial console, which OpenVMM creates. A destination does this
+    /// only when the VM starts
     #[clap(long, value_name = "PATH")]
     serial: Option<PathBuf>,
+    /// Connect to an existing socket instead, so that the first output is not lost
+    #[clap(long, requires = "serial")]
+    serial_connect: bool,
 }
 
 impl VmOptions {
@@ -258,7 +262,7 @@ impl VmOptions {
                 ports: vec![vmservice::serial_config::Config {
                     port: 0,
                     socket_path,
-                    connect: false,
+                    connect: self.serial_connect,
                 }],
             }),
             ..Default::default()

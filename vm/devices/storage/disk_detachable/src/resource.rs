@@ -148,6 +148,10 @@ impl ExternalResource for DiskResource {
         }
     }
 
+    fn caches_writes(&self) -> bool {
+        !self.shared.properties.read_only
+    }
+
     async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {
         if self.shared.properties.read_only || self.shared.state.lock().disk.is_none() {
             return Ok(());

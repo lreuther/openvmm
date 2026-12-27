@@ -476,6 +476,7 @@ async fn migration_network_requirements(lab: Lab) -> anyhow::Result<()> {
     });
     let error = destination.create_destination(temporary.clone(), Vec::new());
     check_rejected(error.await, Reason::UnsupportedVm, &[NAME])?;
+    lab.open_console(&lab.destination)?;
     destination.create_vm(temporary).await?;
     let connections = lab.connect(false).await?;
     let start = lab.start(&lab.destination, connections.source, Timeouts::default());

@@ -1693,10 +1693,9 @@ impl VmService {
             let pc = ports
                 .get_mut(port.port as usize)
                 .context("invalid serial port")?;
-            let (serial_fn, action) = open_socket_backend(port.connect);
-            *pc = Some(serial_fn(port.socket_path.as_ref()).with_context(|| {
-                format!("failed to {} serial socket: {}", action, port.socket_path)
-            })?);
+            let name = host_resources::serial_name(port.port);
+            let open = || open_serial(port.socket_path.as_ref(), port.connect);
+            *pc = Some(new_resources.serial(name, open)?);
         }
         let any_serial_configured = ports.iter().any(|port| port.is_some());
         let com1_configured = ports[0].is_some();
@@ -4312,6 +4311,11 @@ fn build_tap_backend(
     Ok(net_backend_resources::tap::TapHandle { fd })
 }
 
+fn open_serial(path: &Path, connect: bool) -> anyhow::Result<Resource<SerialBackendHandle>> {
+    let (serial_fn, action) = open_socket_backend(connect);
+    serial_fn(path).with_context(|| format!("failed to {action} serial socket: {}", path.display()))
+}
+
 /// Builds a serial backend resource from the proto `SerialBackend`.
 fn build_serial_backend(
     backend: vmservice::SerialBackend,
@@ -4321,11 +4325,7 @@ fn build_serial_backend(
         vmservice::serial_backend::Kind::Relay(vmservice::SerialRelay {
             socket_path,
             connect,
-        }) => {
-            let (serial_fn, action) = open_socket_backend(connect);
-            serial_fn(socket_path.as_ref())
-                .with_context(|| format!("failed to {action} serial socket: {socket_path}"))
-        }
+        }) => open_serial(socket_path.as_ref(), connect),
         vmservice::serial_backend::Kind::File(vmservice::SerialFile { path, append }) => {
             anyhow::ensure!(!path.is_empty(), "serial file path must not be empty");
             file_serial(path.as_ref(), append)

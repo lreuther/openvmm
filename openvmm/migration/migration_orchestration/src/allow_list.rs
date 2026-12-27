@@ -124,6 +124,7 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("scsi_device", "emulated_dvd", Logged, CanWait),
     ("serial_handle", "disconnected", NoAccess, CanWait),
     ("serial_handle", "file", NoAccess, CanWait),
+    ("serial_handle", "movable", NoAccess, CanWait),
     ("serial_handle", "null", NoAccess, CanWait),
     ("serial_handle", "socket", NoAccess, CanWait),
     ("serial_handle", "windows_named_pipe", NoAccess, CanWait),

@@ -25,6 +25,7 @@ use openvmm_helpers::disk::open_disk_type;
 use openvmm_helpers::file_lock::FileLock;
 use openvmm_ttrpc_vmservice as vmservice;
 use parking_lot::Mutex;
+use serial_core::resources::MovableSerialHandle;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -33,6 +34,7 @@ use vm_resource::IntoResource;
 use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
+use vm_resource::kind::SerialBackendHandle;
 use vmservice::nic_backend::Kind as Nic;
 
 /// How to open the external resources of a VM, by their names. A name is equal on both
@@ -47,6 +49,8 @@ enum Settings {
         path: PathBuf,
         options: OpenDiskOptions,
     },
+    /// The socket or the named pipe of a serial port.
+    Serial { path: PathBuf, connect: bool },
     #[cfg(target_os = "linux")]
     Tap { name: String },
     #[cfg(windows)]
@@ -60,6 +64,9 @@ impl Settings {
             Self::Disk { path, options } => {
                 let disk = open_disk_type(&path, options);
                 Ok(HostResource::Disk(block_on(disk)?))
+            }
+            Self::Serial { path, connect } => {
+                Ok(HostResource::Serial(super::open_serial(&path, connect)?))
             }
             #[cfg(target_os = "linux")]
             Self::Tap { name } => {
@@ -93,6 +100,11 @@ pub fn net_name(nic_id: &str) -> String {
         // The VM cannot be created.
         Err(_) => format!("net/{nic_id}"),
     }
+}
+
+/// The name of the backend of a serial port.
+pub fn serial_name(port: u32) -> String {
+    format!("serial/{port}")
 }
 
 /// The name of the resource of a PCIe device.
@@ -166,6 +178,19 @@ impl NewResources {
             ),
         };
         Ok(MovableDiskHandle { name, state }.into_resource())
+    }
+
+    /// Creates the backend of a serial port. `open` runs only if this node uses the port already.
+    pub fn serial(
+        &mut self,
+        name: String,
+        open: impl FnOnce() -> anyhow::Result<Resource<SerialBackendHandle>>,
+    ) -> anyhow::Result<Resource<SerialBackendHandle>> {
+        let backend = match self.closed_disks {
+            None => Some(open()?),
+            Some(_) => None,
+        };
+        Ok(MovableSerialHandle { name, backend }.into_resource())
     }
 
     /// Creates the backend of a network adapter. A destination closes it again, after it has
@@ -353,6 +378,13 @@ impl HostResources {
         for (port, device) in pcie_devices(config) {
             let settings = device_settings(device);
             this.0.extend(settings.map(|s| (pcie_name(port), s)));
+        }
+        for port in config.serial_config.iter().flat_map(|config| &config.ports) {
+            let settings = Settings::Serial {
+                path: port.socket_path.clone().into(),
+                connect: port.connect,
+            };
+            this.0.insert(serial_name(port.port), settings);
         }
         for (name, backend) in network_adapters(config) {
             let settings = backend.as_ref().and_then(endpoint_settings);

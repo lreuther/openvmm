@@ -210,6 +210,10 @@ impl ExternalResource for MovableVmgs {
         Ok(ResourceProperties::default())
     }
 
+    fn caches_writes(&self) -> bool {
+        true
+    }
+
     async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {
         let flushed = self.control.call_failable(OwnershipRequest::Flush, ());
         self.revision = flushed.await.context("cannot write the VMGS file")?;

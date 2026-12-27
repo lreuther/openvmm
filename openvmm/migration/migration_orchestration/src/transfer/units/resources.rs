@@ -321,7 +321,7 @@ impl SourceTasks<'_> {
     async fn transfer_resource(&self, index: usize) -> Result<(), Ended> {
         let tasks = &self.tasks;
         let (name, resource) = tasks.resource(index);
-        if self.starts_preparation(index).await? {
+        if !self.prepared[index].is_open() && self.starts_preparation(index).await? {
             let flush = async { resource.get().await.flush_cached_writes().await };
             let limit = self.preparation_limit(FLUSH_LIMIT);
             let flush = tasks.until_aborted(limited(limit, flush));

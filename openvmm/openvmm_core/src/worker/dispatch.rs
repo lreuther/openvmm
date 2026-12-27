@@ -21,6 +21,7 @@ use self::device_removal::wait_for_vpci_eject;
 use super::external_resources::DetachableDiskResolver;
 use super::external_resources::HostResources;
 use super::external_resources::MovableEndpointResolver;
+use super::external_resources::MovableSerialResolver;
 use super::external_resources::VmgsBroker;
 use super::external_resources::start_vmgs_broker;
 use crate::emuplat;
@@ -1703,6 +1704,11 @@ impl InitializedVm {
             host_resources: host_resources.clone(),
         });
         resolver.add_async_resolver(MovableEndpointResolver {
+            resources: external_resources.clone(),
+            host_resources: host_resources.clone(),
+            driver_source: driver_source.clone(),
+        });
+        resolver.add_async_resolver(MovableSerialResolver {
             resources: external_resources.clone(),
             host_resources: host_resources.clone(),
             driver_source: driver_source.clone(),

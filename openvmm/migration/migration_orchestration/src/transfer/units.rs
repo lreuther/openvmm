@@ -501,11 +501,16 @@ impl<'a> SourceTasks<'a> {
         resources: Vec<Box<dyn ExternalResource>>,
         running: bool,
     ) -> Self {
+        let prepares = units
+            .iter()
+            .map(|unit| unit.contract.phase(PREPARE).is_some());
+        let prepares = prepares.chain(resources.iter().map(|resource| resource.caches_writes()));
+        let prepares = prepares.collect::<Vec<_>>();
         let tasks = Tasks::new(session, timeline, reports, units, resources, true);
         let prepared = gates(tasks.activities.len());
-        for (unit, prepared) in units.iter().zip(&prepared) {
-            if unit.contract.phase(PREPARE).is_none() {
-                prepared.open();
+        for (gate, prepares) in prepared.iter().zip(prepares) {
+            if !prepares {
+                gate.open();
             }
         }
         const CANNOT_CLOSE: &str = "an external resource of the VM cannot be closed";
