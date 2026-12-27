@@ -46,6 +46,7 @@ use virtio::regions::try_build_gpn_list;
 use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::blk::*;
 use virtio_resources::blk::VirtioBlkOptions;
+use vmcore::migration::MigrationContract;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
@@ -579,6 +580,11 @@ impl VirtioDevice for VirtioBlkDevice {
         // Remove the queue state (drops VirtioQueue).
         let state = worker.worker.remove().queue.queue_state();
         Some(state)
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        // Each queue completes its requests when it stops.
+        MigrationContract::saved()
     }
 
     fn supports_save_restore(&self) -> bool {

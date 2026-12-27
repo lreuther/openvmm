@@ -132,6 +132,8 @@ use vmbus_channel::gpadl_ring::gpadl_channel;
 use vmbus_core::protocol::UserDefinedData;
 use vmbus_ring as ring;
 use vmbus_ring::RingMem;
+use vmcore::migration::MigrationContract;
+use vmcore::migration::PendingIoAfterStop;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -647,6 +649,8 @@ impl WorkerInner {
 struct ScsiCommandQueue {
     controller: Arc<ScsiControllerState>,
     mem: GuestMemory,
+    /// For requests that can be in progress while the device is stopped.
+    repeatable_mem: GuestMemory,
     force_path_id: Option<u8>,
 }
 
@@ -678,9 +682,13 @@ impl ScsiCommandQueue {
     async fn execute_scsi(&self, full_request: &ScsiRequestAndRange) -> ScsiResult {
         let request = &full_request.request;
         let op = ScsiOp(request.payload[0]);
+        let mem = match is_repeatable(request) {
+            true => &self.repeatable_mem,
+            false => &self.mem,
+        };
         let external_data = full_request
             .external_data
-            .buffer(&full_request.external_data_buf, &self.mem);
+            .buffer(&full_request.external_data_buf, mem);
 
         tracing::trace!(
             path_id = request.path_id,
@@ -878,6 +886,7 @@ impl<T: RingMem + 'static> Worker<T> {
                 channel_index,
                 scsi_queue: Arc::new(ScsiCommandQueue {
                     controller,
+                    repeatable_mem: mem.for_repeatable_io(),
                     mem,
                     force_path_id,
                 }),
@@ -1981,6 +1990,13 @@ impl VmbusDevice for StorageDevice {
 
     fn supports_save_restore(&mut self) -> Option<&mut dyn SaveRestoreVmbusDevice> {
         Some(self)
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract {
+            pending_io: PendingIoAfterStop::RepeatedAfterRestore,
+            ..MigrationContract::saved()
+        }
     }
 }
 
