@@ -8,6 +8,7 @@
 
 use crate::clock::HostTime;
 use crate::gate::Gate;
+use crate::gate::all_open;
 use crate::gate::gates;
 use crate::protocol::MAX_STATE;
 use crate::protocol::MessageType;
@@ -74,6 +75,8 @@ pub enum Report {
     UnitFailed(MigrationError),
     /// An operation needs more time than its limit. It can still end.
     UnitTimeout(MigrationError),
+    /// All external resources are open again on the source.
+    ResourcesReopened,
 }
 
 /// The result of a task. It has reported its error, or the attempt ends for
@@ -115,9 +118,7 @@ impl Operation {
     }
 
     async fn all_ended(&self) {
-        for ended in &self.ended {
-            ended.wait().await;
-        }
+        all_open(&self.ended).await;
     }
 }
 
@@ -295,9 +296,7 @@ impl<'a> Tasks<'a> {
         self.transfer_ended[index].open();
         *self.activities[index].1.lock() = "waits for the end of the attempt";
         self.returning.wait().await;
-        for ended in &self.transfer_ended {
-            ended.wait().await;
-        }
+        all_open(&self.transfer_ended).await;
         *self.direction.get().expect("the gate is open")
     }
 
@@ -420,6 +419,16 @@ impl<'a> SourceTasks<'a> {
         self.tasks.inspect_units(resp);
     }
 
+    /// Ends the transfer. When no unit does anything for it any more, opens the external
+    /// resources again.
+    pub async fn reopen_resources(&self) {
+        // After a success, a unit can still wait for an acknowledgement.
+        self.abort();
+        all_open(&self.tasks.transfer_ended).await;
+        // PHASE 3: external resources. The report follows the ones of the transfer.
+        self.tasks.reports.send(Report::ResourcesReopened);
+    }
+
     /// Whether the VM can continue after all units have returned.
     pub fn usable(&self) -> bool {
         !self.tasks.lost.load(Ordering::Relaxed)
@@ -427,9 +436,7 @@ impl<'a> SourceTasks<'a> {
 
     /// Waits until the destination has received the state of all units.
     pub async fn all_sent(&self) {
-        for sent in &self.sent {
-            sent.wait().await;
-        }
+        all_open(&self.sent).await;
     }
 
     /// Moves a unit through the blackout. `channel` returns its channel, which is
@@ -593,6 +600,11 @@ impl<'a> DestinationTasks<'a> {
         self.tasks.end(Return::Stopped);
     }
 
+    /// Waits until all units have stopped, after [`Self::end`].
+    pub async fn all_returned(&self) {
+        all_open(&self.tasks.returned).await;
+    }
+
     /// When the virtual processors ran on this node.
     pub fn processors_started(&self) -> Option<HostTime> {
         self.tasks.processors_started.get().copied()
@@ -609,9 +621,7 @@ impl<'a> DestinationTasks<'a> {
 
     /// Waits until the memory and the state of all units have arrived.
     pub async fn all_received(&self) {
-        for received in &self.received {
-            received.wait().await;
-        }
+        all_open(&self.received).await;
         self.memory_complete.wait().await;
     }
 

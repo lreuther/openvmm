@@ -537,6 +537,31 @@ async fn vm_returns_after_a_success() {
     );
 }
 
+/// The client allows the destination to run the VM, and does not know yet that the attempt has
+/// failed. The worker must not blame the client.
+#[async_test]
+async fn resume_directly_after_a_failure() {
+    let mut delay = Duration::ZERO;
+    loop {
+        let mut nodes = Nodes::start(&VmBuilder::default());
+        std::thread::sleep(delay);
+        nodes.destination.cancel.cancel();
+        let resumed = nodes.destination.client.call(Call::Resume, ()).await;
+        let result = nodes.destination.transfer().await.pop().unwrap();
+        if let TransferEnded(TransferResult::Succeeded) = result {
+            resumed.unwrap().unwrap();
+            break;
+        }
+        // The controller answers when it knows the result of the transfer.
+        assert!(resumed.is_err(), "{resumed:?}");
+        let TransferEnded(TransferResult::Ended(error)) = result else {
+            panic!("unexpected result: {result:?}");
+        };
+        assert_eq!(error.reason, MigrationErrorReason::Cancelled);
+        delay += Duration::from_micros(200);
+    }
+}
+
 /// A client cannot continue the VM on the source while the source decides by
 /// itself.
 #[async_test]

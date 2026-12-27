@@ -73,6 +73,13 @@ pub fn gates(count: usize) -> Vec<Gate> {
     std::iter::repeat_with(Gate::default).take(count).collect()
 }
 
+/// Waits until all gates are open.
+pub async fn all_open(gates: &[Gate]) {
+    for gate in gates {
+        gate.wait().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

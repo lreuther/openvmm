@@ -4,6 +4,7 @@
 //! The decisions of the source.
 
 use super::Outcome;
+use super::Participants;
 use crate::transfer::units::UnitStep;
 
 /// A message of the destination. The driver keeps its content.
@@ -62,12 +63,19 @@ pub enum SourceEvent {
     },
     /// The VM must not wait longer for the blackout.
     LimitReached,
-    /// All units have done what is possible before the blackout.
+    /// All units and resources have done what is possible before the blackout.
     // PHASE 3: units that need a preparation.
     #[cfg_attr(not(test), expect(dead_code, reason = "no unit needs a preparation"))]
     Prepared,
-    /// The task of a unit did a step.
+    /// The task of a unit or a resource did a step.
     Unit(UnitStep),
+    /// No operation of the transfer is in progress any more, and all resources are open
+    /// on this node.
+    ResourcesReopened,
+    /// A resource cannot be opened again. All resources are closed.
+    // PHASE 3: external resources.
+    #[cfg_attr(not(test), expect(dead_code, reason = "there are no resources"))]
+    ReopenFailed,
     /// The guest did not change its power state before the VM stopped.
     NoGuestEvent,
     /// The list of the missing pages is sent, and all other memory. The missing pages
@@ -135,13 +143,18 @@ pub enum SourceAction {
     Abort,
     /// Report the result of the transfer.
     Finish(Outcome),
+    /// Wait until no operation of the transfer is in progress any more. Then open all
+    /// resources again that are closed. No unit starts before all of them are open.
+    ReopenResources,
     /// Return the units to the state from before the migration.
-    Undo,
+    StartUnits,
     /// Stop all units, because the VM ends.
     StopUnits,
     /// Return the control of the units to the owner.
     ReturnUnits,
     AnswerResume,
+    /// Tell the client that the VM cannot continue on this node now. It can try again.
+    RejectResume,
     /// End everything that the attempt started. The VM can already run.
     CleanUp,
     /// The attempt is over.
@@ -174,7 +187,8 @@ pub enum State {
     /// The destination may run the VM. This node never continues it without the
     /// client. The transfer can still be in progress.
     Ready,
-    /// The transfer has ended. Only the client decides.
+    /// The transfer has ended. Only the client decides. This also happens before the
+    /// ownership transfer, if this node cannot open its resources again.
     Waiting,
     /// The client continues the VM on this node.
     Returning,
@@ -203,8 +217,8 @@ pub struct Source {
     preparation: Preparation,
     /// Another pass must not only try to reach the target.
     limit: bool,
-    /// The number of all units, and of the ones that did each step.
-    units: usize,
+    /// The number of all tasks, and of the ones that did each step.
+    participants: Participants,
     stopped: usize,
     saved: usize,
     released: usize,
@@ -226,14 +240,14 @@ pub struct Source {
 impl Source {
     /// Returns the core of an attempt whose offer is sent as soon as the nodes
     /// are connected. Without `passes`, the VM stops before its memory is sent.
-    pub fn new(units: usize, passes: bool, preparation: Preparation) -> Self {
-        assert_ne!(units, 0, "each VM has units");
+    pub fn new(participants: Participants, passes: bool, preparation: Preparation) -> Self {
+        assert_ne!(participants.units, 0, "each VM has units");
         Self {
             state: State::Protocol,
             passes,
             preparation,
             limit: false,
-            units,
+            participants,
             stopped: 0,
             saved: 0,
             released: 0,
@@ -312,7 +326,10 @@ impl Source {
         use SourceAction as Action;
         use SourceEvent as Event;
         self.vm_is_gone |= event == Event::VmGone;
-        let recover = || (State::Recovering, vec![Action::Abort, Action::Undo]);
+        let recover = || {
+            let actions = vec![Action::Abort, Action::ReopenResources];
+            (State::Recovering, actions)
+        };
         let (state, actions) = match (self.state, event) {
             (State::Protocol, Event::Peer(FromDestination::Reply { complete: true })) => (
                 State::Compare,
@@ -398,11 +415,33 @@ impl Source {
             (State::Waiting, Event::Peer(FromDestination::BlackoutEnded)) => {
                 (State::Waiting, vec![Action::ReportPeerBlackoutEnded])
             }
-            (State::Waiting, Event::Resume) => (State::Returning, vec![Action::Undo]),
+            (State::Waiting, Event::Resume) => {
+                (State::Returning, vec![Action::ReopenResources])
+            }
+
+            (
+                State::Returning | State::Recovering,
+                Event::ResourcesReopened | Event::ReopenFailed,
+            ) if self.vm_is_gone => {
+                let mut actions = self.reject_resume();
+                actions.push(Action::StopUnits);
+                (State::Recovering, actions)
+            }
+            (State::Returning | State::Recovering, Event::ResourcesReopened) => {
+                (self.state, vec![Action::StartUnits])
+            }
+            // No node can run the VM. The client can repair the resource, and try again.
+            (State::Returning | State::Recovering, Event::ReopenFailed) => {
+                let mut actions = self.reject_resume();
+                if self.result.is_none() {
+                    actions.push(self.finish(Outcome::Failed));
+                }
+                (State::Waiting, actions)
+            }
 
             (State::Returning, Event::Unit(UnitStep::Returned)) => {
                 self.returned += 1;
-                if self.returned != self.units {
+                if self.returned != self.participants.units {
                     return Vec::new();
                 }
                 let actions = vec![
@@ -415,7 +454,7 @@ impl Source {
             }
             (State::Recovering, Event::Unit(UnitStep::Returned)) => {
                 self.returned += 1;
-                if self.returned != self.units {
+                if self.returned != self.participants.units {
                     return Vec::new();
                 }
                 let mut actions = vec![Action::ReturnUnits];
@@ -501,7 +540,7 @@ impl Source {
             actions.extend([
                 SourceAction::ReportNotConverged,
                 SourceAction::Abort,
-                SourceAction::Undo,
+                SourceAction::ReopenResources,
             ]);
             State::Recovering
         } else if self.preparation == Preparation::Done {
@@ -535,6 +574,14 @@ impl Source {
         SourceAction::Finish(outcome)
     }
 
+    /// Answers the client, if it waits for the VM on this node.
+    fn reject_resume(&self) -> Vec<SourceAction> {
+        match self.state {
+            State::Returning => vec![SourceAction::RejectResume],
+            _ => Vec::new(),
+        }
+    }
+
     /// The transfer failed after the ownership transfer.
     fn fail(&mut self) -> SourceAction {
         self.finish(match self.ran_on_destination {
@@ -546,7 +593,9 @@ impl Source {
     /// Whether the state of all units is saved, and the guest did not halt. The
     /// destination also knows which pages are missing.
     fn state_saved(&self) -> bool {
-        self.saved == self.units && self.no_guest_event && (self.map_sent || !self.post_copy)
+        self.saved == self.participants.units
+            && self.no_guest_event
+            && (self.map_sent || !self.post_copy)
     }
 
     fn blackout_event(&mut self, event: SourceEvent) -> (State, Vec<SourceAction>) {
@@ -555,7 +604,7 @@ impl Source {
         match event {
             SourceEvent::Unit(UnitStep::Stopped) => {
                 self.stopped += 1;
-                if self.stopped == self.units {
+                if self.stopped == self.participants.units {
                     actions.push(SourceAction::CheckGuest);
                 }
             }
@@ -575,7 +624,7 @@ impl Source {
         if self.state_saved() && !was_saved {
             actions.push(SourceAction::AllowRelease);
         }
-        if self.released == self.units {
+        if self.released == self.participants.count() {
             actions.push(SourceAction::ReportOwnershipTransferReady);
             actions.push(SourceAction::Send(ToDestination::OwnershipTransferReady));
             return (State::Ready, actions);

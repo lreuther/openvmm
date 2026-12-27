@@ -13,6 +13,7 @@ use super::link::link;
 use crate::clock::ClockComparison;
 use crate::clock::HostTime;
 use crate::decision::Outcome;
+use crate::decision::Participants;
 use crate::decision::destination::Destination;
 use crate::decision::destination::DestinationAction;
 use crate::decision::destination::DestinationEvent;
@@ -144,7 +145,11 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         blackout: Default::default(),
         error: Default::default(),
     };
-    let mut core = Destination::new(units.len());
+    // PHASE 3: external resources.
+    let mut core = Destination::new(Participants {
+        units: units.len(),
+        resources: 0,
+    });
     let (reports, mut unit_reports) = mesh::channel();
     let names = units.iter().map(|unit| unit.name.clone()).collect();
     let tasks = DestinationTasks::new(&destination.session, &destination.timeline, reports, names);
@@ -182,6 +187,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 Report::UnitTimeout(error) => {
                     destination.unit_failed(error, DestinationEvent::UnitTimeout)
                 }
+                Report::ResourcesReopened => unreachable!("only the source does this"),
             },
             // The last page can arrive directly before the connection is lost.
             event = page_reports.recv().fuse() => match event.expect("the sender exists") {
@@ -223,6 +229,12 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     continue;
                 }
                 Ok(OwnerEvent::Resume(rpc)) => {
+                    if core.is_closing() && resume.is_none() {
+                        // The client could not know the failure. It learns the reason as if the
+                        // request had arrived earlier.
+                        resume = Some(rpc);
+                        continue;
+                    }
                     if !core.accepts_resume() {
                         rpc.complete(Err(not_waiting(Role::Destination)));
                         continue;
@@ -332,6 +344,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::Abort => {
                     operations.clear();
+                    limits.setup_done();
                     outbox = None;
                     let error = destination.error.get();
                     // Whatever the reason is, the source must not continue the VM.
@@ -449,25 +462,36 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     session.close().await;
                     return;
                 }
-                DestinationAction::EndWorker => {
+                DestinationAction::Close => {
                     tasks.end();
-                    if let Some(gave_up) = gave_up.take() {
-                        // Until then, a unit can wait for a page.
-                        let ended = CancelContext::new()
-                            .with_timeout(GIVE_UP_TIMEOUT)
-                            .until_cancelled(gave_up)
-                            .await;
-                        if ended.is_err() {
-                            tracing::error!("accesses to lost guest memory do not end");
+                    let gave_up = gave_up.take();
+                    // Without this, their tasks did not start.
+                    let units_have_tasks = units.is_none();
+                    let tasks = &tasks;
+                    operations.start(async move {
+                        if let Some(gave_up) = gave_up {
+                            // Until then, a unit can wait for a page.
+                            let ended = CancelContext::new()
+                                .with_timeout(GIVE_UP_TIMEOUT)
+                                .until_cancelled(gave_up)
+                                .await;
+                            if ended.is_err() {
+                                tracing::error!("accesses to lost guest memory do not end");
+                            }
                         }
-                    }
-                    let ended = CancelContext::new()
-                        .with_timeout(UNITS_TIMEOUT)
-                        .until_cancelled(unit_tasks.ended())
-                        .await;
-                    if ended.is_err() {
-                        tracing::error!("a state unit does not answer any more");
-                    }
+                        if units_have_tasks {
+                            let ended = CancelContext::new()
+                                .with_timeout(UNITS_TIMEOUT)
+                                .until_cancelled(tasks.all_returned())
+                                .await;
+                            if ended.is_err() {
+                                tracing::error!("a state unit does not answer any more");
+                            }
+                        }
+                        Ok(Completed::Event(DestinationEvent::Closed))
+                    });
+                }
+                DestinationAction::EndWorker => {
                     session.attempt_ended(MigrationEventKind::WorkerEnds {
                         processors_ran: tasks.processors_ran(),
                     });

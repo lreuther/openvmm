@@ -12,6 +12,7 @@ use super::link::link;
 use crate::clock::CLOCK_REQUESTS;
 use crate::clock::HostTime;
 use crate::decision::Outcome;
+use crate::decision::Participants;
 use crate::decision::source::FromDestination;
 use crate::decision::source::Preparation;
 use crate::decision::source::Source;
@@ -130,8 +131,12 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         policy,
         request.memory_walkers,
     );
-    // PHASE 3: units can need a preparation.
-    let mut core = Source::new(units.len(), policy.max_passes != 0, Preparation::Done);
+    // PHASE 3: external resources, and units that need a preparation.
+    let participants = Participants {
+        units: units.len(),
+        resources: 0,
+    };
+    let mut core = Source::new(participants, policy.max_passes != 0, Preparation::Done);
     let (reports, mut unit_reports) = mesh::channel();
     let names = units.iter().map(|unit| unit.name.clone()).collect();
     let tasks = SourceTasks::new(&source.session, &source.timeline, reports, names, running);
@@ -165,6 +170,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 Report::TransferFailed(error)
                 | Report::UnitFailed(error)
                 | Report::UnitTimeout(error) => source.failed(error),
+                Report::ResourcesReopened => Completed::Event(SourceEvent::ResourcesReopened),
             },
             result = operations.next().fuse() => match result {
                 Ok(completed) => completed,
@@ -383,7 +389,11 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 SourceAction::Finish(outcome) => {
                     source.finish(outcome, core.is_post_copy() && handed_over);
                 }
-                SourceAction::Undo => {
+                SourceAction::ReopenResources => operations.start(async {
+                    tasks.reopen_resources().await;
+                    Ok(Completed::Nothing)
+                }),
+                SourceAction::StartUnits => {
                     memory.vm_returns();
                     tasks.end(Return::Original);
                 }
@@ -396,11 +406,12 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     let rpc = resume.take().expect("the client waits");
                     rpc.complete(match tasks.usable() {
                         true => Ok(()),
-                        false => Err(session.local(
-                            MigrationErrorReason::Internal,
-                            "the VM cannot continue on this node",
-                        )),
+                        false => Err(cannot_continue(session)),
                     });
+                }
+                SourceAction::RejectResume => {
+                    let rpc = resume.take().expect("the client waits");
+                    rpc.complete(Err(cannot_continue(session)));
                 }
                 SourceAction::CleanUp => {
                     end_of_passes = None;
@@ -430,6 +441,11 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             wait => wait.map(step_name),
         });
     }
+}
+
+fn cannot_continue(session: &Session) -> MigrationError {
+    let message = "the VM cannot continue on this node";
+    session.local(MigrationErrorReason::Internal, message)
 }
 
 /// Completes at a point in time, if there is one.

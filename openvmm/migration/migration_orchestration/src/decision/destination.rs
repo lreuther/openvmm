@@ -4,6 +4,7 @@
 //! The decisions of the destination.
 
 use super::Outcome;
+use super::Participants;
 use crate::transfer::units::UnitStep;
 
 /// A message of the source. The driver keeps its content.
@@ -50,7 +51,7 @@ pub enum DestinationEvent {
     MapComplete,
     /// The memory is complete.
     MemoryComplete,
-    /// The task of a unit did a step.
+    /// The task of a unit or a resource did a step.
     Unit(UnitStep),
     /// The controller knows that the processors can start.
     Acknowledged,
@@ -61,7 +62,7 @@ pub enum DestinationEvent {
     /// A step of the transfer failed, the other node aborted, or the connection
     /// is lost. This can be reported late.
     Failed,
-    /// A unit could not be restored, attached, or started.
+    /// A unit could not be restored or started, or a resource could not be opened.
     UnitFailed,
     /// An operation of a unit needs more time than its limit.
     UnitTimeout,
@@ -69,6 +70,8 @@ pub enum DestinationEvent {
     VmGone,
     /// The other node knows that the VM runs, or needs too much time.
     Completed,
+    /// All units have stopped, and all resources are closed.
+    Closed,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -104,8 +107,10 @@ pub enum DestinationAction {
     Complete,
     /// Give the units to the owner, answer the client, and end the attempt.
     End,
-    /// The VM cannot run here. Stop the units that were started, tell the
-    /// controller whether a processor ran, and end the worker.
+    /// The VM cannot run here. Stop the units that were started, and then close all
+    /// resources. The other node must not use them before that.
+    Close,
+    /// Tell the controller whether a processor ran, and end the worker.
     EndWorker,
 }
 
@@ -135,8 +140,9 @@ pub enum State {
     /// The units start. Only from here on, a processor can run. If pages are missing,
     /// the transfer ends in this state.
     Running,
-    /// The VM could run, but its memory will never be complete.
-    Lost,
+    /// The VM cannot run here. The units stop, and the resources are closed. Only then,
+    /// the client learns of the failure.
+    Closing,
     Ended,
 }
 
@@ -153,8 +159,8 @@ enum Memory {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Destination {
     state: State,
-    /// The number of all units, and of the ones that did each step.
-    units: usize,
+    /// The number of all tasks, and of the ones that did each step.
+    participants: Participants,
     restored: usize,
     attached: usize,
     started: usize,
@@ -173,11 +179,11 @@ pub struct Destination {
 }
 
 impl Destination {
-    pub fn new(units: usize) -> Self {
-        assert_ne!(units, 0, "each VM has units");
+    pub fn new(participants: Participants) -> Self {
+        assert_ne!(participants.units, 0, "each VM has units");
         Self {
             state: State::Protocol,
-            units,
+            participants,
             restored: 0,
             attached: 0,
             started: 0,
@@ -209,7 +215,7 @@ impl Destination {
             // A limit must not end the attempt when the VM can run here.
             State::Transfer if self.waits_for_pages() => None,
             State::Transfer if self.result.is_none() => Some(DestinationWait::Content),
-            State::Transfer | State::Running | State::Lost | State::Ended => None,
+            State::Transfer | State::Running | State::Closing | State::Ended => None,
         }
     }
 
@@ -236,7 +242,7 @@ impl Destination {
 
     /// Whether a cancellation can still end the attempt.
     pub fn accepts_cancellation(&self) -> bool {
-        self.result.is_none() && !self.processors_can_start
+        self.result.is_none() && !self.processors_can_start && self.state != State::Closing
     }
 
     /// Whether the source has given up the VM.
@@ -247,7 +253,12 @@ impl Destination {
     /// Whether the client may run the VM on this node. It does not have to wait
     /// for the end of the transfer.
     pub fn accepts_resume(&self) -> bool {
-        !self.resumed && !matches!(self.state, State::Running | State::Lost | State::Ended)
+        !self.resumed && !matches!(self.state, State::Running | State::Closing | State::Ended)
+    }
+
+    /// Whether the attempt has failed, but not ended.
+    pub fn is_closing(&self) -> bool {
+        self.state == State::Closing
     }
 
     /// Whether the source may send `message` now. Everything else is a violation
@@ -336,7 +347,9 @@ impl Destination {
             (State::Transfer, Event::Unit(UnitStep::Attached)) => {
                 self.attached += 1;
                 match self.source_ready {
-                    _ if self.attached != self.units => (State::Transfer, Vec::new()),
+                    _ if self.attached != self.participants.count() => {
+                        (State::Transfer, Vec::new())
+                    }
                     Some(true) => {
                         self.processors_can_start = true;
                         (State::Transfer, vec![Action::ReportProcessorsCanStart])
@@ -355,7 +368,7 @@ impl Destination {
             (State::Transfer, Event::Acknowledged) => (State::Running, vec![Action::AllowStart]),
             (State::Running, Event::Unit(UnitStep::Started)) => {
                 self.started += 1;
-                if self.started != self.units {
+                if self.started != self.participants.units {
                     return Vec::new();
                 }
                 let mut actions = vec![
@@ -382,17 +395,27 @@ impl Destination {
                 | Event::UnitFailed
                 | Event::UnitTimeout
                 | Event::VmGone,
-            ) if !succeeded => (State::Ended, self.fail()),
+            ) if !succeeded => (State::Closing, self.fail()),
             // The driver knows whether a processor ran. If not, the VM can continue on the
             // source.
             (State::Running, Event::Failed | Event::UnitFailed | Event::VmGone) if !succeeded => {
-                (State::Lost, self.fail())
+                (State::Closing, self.fail())
             }
             // The transfer stays a success, but the VM cannot run here.
             (State::Transfer, Event::UnitFailed | Event::UnitTimeout | Event::VmGone)
             | (State::Running, Event::UnitFailed | Event::VmGone) => {
-                (State::Ended, vec![Action::EndWorker])
+                (State::Closing, vec![Action::Close])
             }
+            (State::Closing, Event::Closed) => {
+                let mut actions = Vec::new();
+                if self.result.is_none() {
+                    actions.push(self.finish(Outcome::Failed));
+                }
+                actions.push(Action::EndWorker);
+                (State::Ended, actions)
+            }
+            // The attempt has already failed.
+            (State::Closing, _) => return Vec::new(),
             // The result is final, so these events are late or have no meaning.
             // Ending the worker would lose the VM.
             (
@@ -412,14 +435,14 @@ impl Destination {
         DestinationAction::Finish(outcome)
     }
 
-    /// Ends the transfer without a success, and then the worker.
+    /// Ends the transfer without a success.
     fn fail(&mut self) -> Vec<DestinationAction> {
         let mut actions = vec![DestinationAction::Abort];
         // Otherwise, a unit could wait forever.
         if self.memory == Memory::PagesMissing {
             actions.push(DestinationAction::GiveUp);
         }
-        actions.extend([self.finish(Outcome::Failed), DestinationAction::EndWorker]);
+        actions.push(DestinationAction::Close);
         actions
     }
 
@@ -427,7 +450,8 @@ impl Destination {
     /// restored, and the source is ready.
     fn check(&mut self) -> Vec<DestinationAction> {
         let mut actions = Vec::new();
-        let restored = self.memory != Memory::Incomplete && self.restored == self.units;
+        let restored =
+            self.memory != Memory::Incomplete && self.restored == self.participants.units;
         if !restored || !self.source_is_ready() {
             return actions;
         }
