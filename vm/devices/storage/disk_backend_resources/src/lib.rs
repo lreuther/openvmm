@@ -72,6 +72,57 @@ impl ResourceId<DiskHandleKind> for DelayDiskHandle {
     const ID: &'static str = "delay";
 }
 
+/// Handle for a disk that a live migration closes on one node, and opens on the other one.
+///
+/// Whoever resolves this opens the backend again with the settings of the VM.
+#[derive(MeshPayload)]
+pub struct MovableDiskHandle {
+    /// Identifies the disk on both nodes, for example `scsi0/0`.
+    pub name: String,
+    /// The current state of the disk.
+    pub state: MovableDiskState,
+}
+
+impl ResourceId<DiskHandleKind> for MovableDiskHandle {
+    const ID: &'static str = "movable";
+}
+
+/// The state of a [`MovableDiskHandle`].
+#[derive(MeshPayload)]
+pub enum MovableDiskState {
+    /// This node uses the disk.
+    Open {
+        /// The backend.
+        disk: Resource<DiskHandleKind>,
+        /// The ID of the disk if its backend has none. A device that invents an ID would
+        /// have another one after a migration.
+        fallback_id: Option<[u8; 16]>,
+    },
+    /// Another node uses the disk, and it moves here later.
+    Closed(DiskProperties),
+}
+
+/// What a guest can see of a disk.
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub struct DiskProperties {
+    /// The number of sectors that the guest knows.
+    pub sector_count: u64,
+    /// The size of a sector in bytes.
+    pub sector_size: u32,
+    /// The size of a physical sector in bytes.
+    pub physical_sector_size: u32,
+    /// The ID of the disk, if it has one.
+    pub disk_id: Option<[u8; 16]>,
+    /// The guest cannot write to the disk.
+    pub read_only: bool,
+    /// A write can bypass the cache of the disk.
+    pub force_unit_access: bool,
+    /// An unmap has an effect.
+    pub supports_unmap: bool,
+    /// The best granularity of an unmap, in sectors.
+    pub optimal_unmap_sectors: u32,
+}
+
 /// Disk handle for a fixed VHD1 disk.
 #[derive(MeshPayload)]
 pub struct FixedVhd1DiskHandle(pub std::fs::File);

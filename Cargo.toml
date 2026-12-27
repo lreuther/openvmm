@@ -45,6 +45,7 @@ members = [
   "vm/devices/pci/pcie/fuzz",
   "vm/devices/firmware/firmware_uefi/fuzz",
   "vm/devices/storage/disk_layered/fuzz",
+  "vm/devices/storage/disk_detachable",
   "vm/devices/storage/disk_nvme/nvme_driver/fuzz",
   "vm/devices/storage/ide/fuzz",
   "vm/devices/storage/scsi_buffers/fuzz",

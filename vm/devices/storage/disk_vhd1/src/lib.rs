@@ -235,6 +235,10 @@ impl DiskIo for Vhd1Disk {
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
         disk_backend::UnmapBehavior::Ignored
     }
+
+    async fn read_storage_size(&self) -> Result<Option<u64>, DiskError> {
+        self.file.read_storage_size().await
+    }
 }
 
 #[cfg(test)]
