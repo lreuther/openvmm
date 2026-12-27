@@ -5140,6 +5140,7 @@ dependencies = [
  "userfaultfd",
  "virt",
  "vm_resource",
+ "vmcore",
 ]
 
 [[package]]

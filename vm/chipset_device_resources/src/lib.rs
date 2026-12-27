@@ -15,6 +15,7 @@ use vm_resource::kind::ChipsetDeviceHandleKind;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::device_state::InputGateWait;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::AsyncProtobufSaveRestore;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vmtime::VmTimeSource;
@@ -92,6 +93,7 @@ pub trait ConfigureChipsetDevice: Send {
 
 #[async_trait]
 trait DynChipsetDevice: ChipsetDevice + AsyncProtobufSaveRestore + InspectMut {
+    fn migration_contract(&self) -> MigrationContract;
     fn start(&mut self);
     fn quiesce_input(&mut self) -> InputGateWait;
     fn resume_input(&mut self) -> InputGateWait;
@@ -104,6 +106,9 @@ trait DynChipsetDevice: ChipsetDevice + AsyncProtobufSaveRestore + InspectMut {
 impl<T: ChangeDeviceState + ChipsetDevice + AsyncProtobufSaveRestore + InspectMut> DynChipsetDevice
     for T
 {
+    fn migration_contract(&self) -> MigrationContract {
+        ChangeDeviceState::migration_contract(self)
+    }
     fn start(&mut self) {
         self.start()
     }
@@ -141,6 +146,10 @@ impl<T: ChangeDeviceState + ChipsetDevice + AsyncProtobufSaveRestore + InspectMu
 }
 
 impl ChangeDeviceState for ErasedChipsetDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        self.0.migration_contract()
+    }
+
     fn start(&mut self) {
         self.0.start()
     }

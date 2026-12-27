@@ -28,6 +28,7 @@ use std::task::Poll;
 use std::task::Waker;
 use std::task::ready;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 
 // the bound here is entirely arbitrary. we pick a relatively large number, just
 // in case some guest decides to try and dump a _lot_ of data over the debugcon
@@ -103,6 +104,10 @@ impl SerialDebugcon {
 }
 
 impl ChangeDeviceState for SerialDebugcon {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

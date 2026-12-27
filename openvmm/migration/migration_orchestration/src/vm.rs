@@ -16,6 +16,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
+use vmcore::migration::MigrationContract;
 
 /// A VM that takes part in a migration.
 pub struct Vm {
@@ -172,6 +173,8 @@ pub struct Unit {
     pub dependents: Vec<usize>,
     /// Whether this unit contains the virtual processors.
     pub processors: bool,
+    /// How the unit behaves.
+    pub contract: MigrationContract,
     /// The operations of the unit.
     pub control: Box<dyn UnitControl>,
 }

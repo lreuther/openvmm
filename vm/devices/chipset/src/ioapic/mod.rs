@@ -28,6 +28,7 @@ use inspect_counters::Counter;
 use std::fmt::Debug;
 use std::ops::RangeInclusive;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use x86defs::apic::DeliveryMode;
 use x86defs::msi::MsiAddress;
 use x86defs::msi::MsiData;
@@ -366,6 +367,10 @@ impl HandleEoi for IoApicDevice {
 }
 
 impl ChangeDeviceState for IoApicDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {
         // The state of the local APICs can miss something that this device knows: a hypervisor
         // can still have to report the end of an interrupt when the VM stops, which is not a

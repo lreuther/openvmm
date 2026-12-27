@@ -39,6 +39,7 @@ use vmbus_channel::gpadl_ring::GpadlRingMem;
 use vmbus_channel::simple::SimpleVmbusDevice;
 use vmbus_ring::RingMem;
 use vmbus_serial_protocol as protocol;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SavedStateNotSupported;
 use zerocopy::FromBytes;
 use zerocopy::FromZeros;
@@ -145,6 +146,10 @@ impl SimpleVmbusDevice for Serial {
             },
             ..Default::default()
         }
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::not_supported("the device cannot be saved")
     }
 
     fn inspect(&mut self, req: inspect::Request<'_>, mut channel: Option<&mut SerialChannel>) {

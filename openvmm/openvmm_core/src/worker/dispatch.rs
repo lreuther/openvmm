@@ -155,6 +155,8 @@ use vmbus_channel::channel::VmbusDevice;
 use vmbus_server::HvsockRelayChannel;
 use vmbus_server::VmbusServer;
 use vmbus_server::hvsock::HvsockRelay;
+use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SavedStateRoot;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vm_task::thread::ThreadDriverBackend;
@@ -329,6 +331,10 @@ static LOADED_VM: DebugPtr<LoadedVm> = DebugPtr::new();
 
 /// The state unit that contains the virtual processors.
 const PARTITION_UNIT: &str = "partition";
+
+/// The largest saved state of a virtual processor. Most of it are the extended registers,
+/// at most 11 KiB.
+const MAX_VP_STATE_SIZE: u64 = 64 * 1024;
 
 /// The state that the devices get after their construction.
 enum InitialState {
@@ -1874,6 +1880,7 @@ impl InitializedVm {
 
         let vmtime = state_units
             .add("vmtime")
+            .migration_contract(MigrationContract::saved_without_memory())
             .spawn(driver_source.simple(), {
                 |recv| {
                     let mut vmtime = vmtime_keeper;
@@ -1895,6 +1902,8 @@ impl InitializedVm {
 
         let input_distributor = state_units
             .add("input")
+            // Input that the guest has not received yet is lost.
+            .migration_contract(MigrationContract::stateless())
             .spawn(driver_source.simple(), async |mut recv| {
                 input_distributor.run(&mut recv).await;
                 input_distributor
@@ -2993,7 +3002,10 @@ impl InitializedVm {
                     )
             }
 
-            let vmbus = VmbusServerHandle::new(&vmbus_driver, state_units.add("vmbus"), vmbus)
+            let unit = state_units
+                .add("vmbus")
+                .migration_contract(MigrationContract::saved());
+            let vmbus = VmbusServerHandle::new(&vmbus_driver, unit, vmbus)
                 .context("failed to add vmbus state unit")?;
 
             let relay = HvsockRelay::new(
@@ -3278,6 +3290,11 @@ impl InitializedVm {
             driver_source.simple(),
             state_units
                 .add(PARTITION_UNIT)
+                .migration_contract(MigrationContract {
+                    max_state_size: DEFAULT_MAX_STATE_SIZE
+                        + u64::from(processor_topology.vp_count()) * MAX_VP_STATE_SIZE,
+                    ..MigrationContract::saved()
+                })
                 .depends_on(devices.chipset_unit())
                 .depends_on(vmtime.handle()),
             partition.clone().into_vm_partition(),

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use vmcore::line_interrupt::LineSet;
 use vmcore::line_interrupt::LineSetTarget;
+use vmcore::migration::MigrationContract;
 use vmcore::vm_task::VmTaskDriverSource;
 
 pub struct LineSets {
@@ -38,6 +39,8 @@ impl LineSets {
             let set = Arc::new(LineSet::new());
             let unit = units
                 .add(format!("lines/{}", id.name()))
+                // The devices set the levels of their lines again when they are restored.
+                .migration_contract(MigrationContract::stateless())
                 .spawn(driver.simple(), {
                     let set = set.clone();
                     async move |mut recv| {

@@ -16,6 +16,7 @@ pub mod irqfd;
 pub mod isa_dma_channel;
 pub mod line_interrupt;
 pub mod local_only;
+pub mod migration;
 pub mod monitor;
 pub mod msi;
 pub mod non_volatile_store;

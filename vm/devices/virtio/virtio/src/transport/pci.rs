@@ -65,6 +65,7 @@ use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 
@@ -962,6 +963,10 @@ impl VirtioPciDevice {
 }
 
 impl ChangeDeviceState for VirtioPciDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        self.core.migration_contract.clone()
+    }
+
     fn start(&mut self) {
         self.core.start(&mut self.pci);
     }

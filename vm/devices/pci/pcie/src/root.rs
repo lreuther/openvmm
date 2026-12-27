@@ -48,6 +48,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use thiserror::Error;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 
 /// Writable bits in the PCI Configuration Mechanism #1 CONFIG_ADDRESS register
 /// (I/O port 0xCF8): enable [31], bus [23:16], device [15:11], function [10:8],
@@ -610,6 +611,10 @@ fn ecam_size_from_bus_numbers(start_bus: u8, end_bus: u8) -> u64 {
 }
 
 impl ChangeDeviceState for GenericPcieRootComplex {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

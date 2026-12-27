@@ -17,6 +17,7 @@ use inspect::InspectMut;
 use inspect_counters::Counter;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 
 const PRIMARY_PIC_COMMAND_PORT: u16 = 0x20;
 const PRIMARY_PIC_DATA_PORT: u16 = 0x21;
@@ -135,6 +136,10 @@ impl LineInterruptTarget for DualPic {
 }
 
 impl ChangeDeviceState for DualPic {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

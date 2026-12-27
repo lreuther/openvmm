@@ -19,6 +19,7 @@ use std::time::Duration;
 use thiserror::Error;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::vmtime::VmTime;
 use vmcore::vmtime::VmTimeAccess;
 
@@ -599,6 +600,10 @@ impl PitDevice {
 }
 
 impl ChangeDeviceState for PitDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

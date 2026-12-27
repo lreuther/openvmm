@@ -36,6 +36,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use thiserror::Error;
+use vmcore::migration::MigrationContract;
+use vmcore::migration::SaveSupport;
 
 /// The name of the transfer in errors.
 const STEP: &str = "transfer of the state";
@@ -125,6 +128,41 @@ pub enum Return {
     Original,
     /// The VM does not exist any more.
     Stopped,
+}
+
+/// A unit does not keep its contract.
+#[derive(Debug, Error)]
+enum ContractViolation {
+    #[error("the unit has no saved state, although it must have one")]
+    MissingState,
+    #[error("the unit has a saved state, although it must have none")]
+    UnexpectedState,
+    #[error("the saved state has {size} bytes, more than the limit of {limit} bytes")]
+    StateTooLarge { size: u64, limit: u64 },
+}
+
+impl From<ContractViolation> for UnitError {
+    fn from(error: ContractViolation) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// Checks that a unit has a saved state only if its contract says so. Otherwise, the other
+/// node would silently ignore a missing state.
+fn check_state(
+    contract: &MigrationContract,
+    state: Option<&[u8]>,
+) -> Result<(), ContractViolation> {
+    let limit = contract.max_state_size;
+    match (&contract.save, state.map(|state| state.len() as u64)) {
+        (SaveSupport::Yes { .. }, None) => Err(ContractViolation::MissingState),
+        (SaveSupport::Yes { .. }, Some(size)) if size > limit => {
+            Err(ContractViolation::StateTooLarge { size, limit })
+        }
+        (SaveSupport::Yes { .. }, Some(_)) => Ok(()),
+        (_, None) => Ok(()),
+        (_, Some(_)) => Err(ContractViolation::UnexpectedState),
+    }
 }
 
 /// What the tasks of both nodes have in common.
@@ -436,9 +474,12 @@ impl<'a> SourceTasks<'a> {
         tasks
             .unless_aborted(index, "waits until all units stop", stopped)
             .await?;
-        let state = tasks
-            .run(&self.save, index, &unit.name, unit.control.save())
-            .await?;
+        let save = async {
+            let state = unit.control.save().await?;
+            check_state(&unit.contract, state.as_deref())?;
+            Ok(state)
+        };
+        let state = tasks.run(&self.save, index, &unit.name, save).await?;
         tasks.report(UnitStep::Saved);
         let send = async {
             let label = format!("send the state of {}", unit.name);
@@ -593,7 +634,9 @@ impl<'a> DestinationTasks<'a> {
         // The channel never waits for anything else, so that the nodes cannot
         // block each other.
         let label = format!("receive the state of {}", unit.name);
-        let state = tasks.timeline.time(&label, self.receive(position, channel));
+        let limit = unit.contract.max_state_size;
+        let state = self.receive(position, channel, limit);
+        let state = tasks.timeline.time(&label, state);
         let state = tasks.unless_aborted(index, "receives its state", state);
         let state = match state.await? {
             Ok(state) => state,
@@ -603,10 +646,12 @@ impl<'a> DestinationTasks<'a> {
             }
         };
         self.received[index].open();
-        let memory = self.memory_complete.wait();
-        tasks
-            .unless_aborted(index, "waits for the memory", memory)
-            .await?;
+        if unit.contract.restore_uses_memory {
+            let memory = self.memory_complete.wait();
+            tasks
+                .unless_aborted(index, "waits for the memory", memory)
+                .await?;
+        }
         for &dependency in &unit.dependencies {
             let restored = self.restore.ended[dependency].wait();
             tasks
@@ -614,6 +659,8 @@ impl<'a> DestinationTasks<'a> {
                 .await?;
         }
         let restore = async {
+            check_state(&unit.contract, state.as_deref())
+                .map_err(|error| UnitError::InvalidState(error.into()))?;
             match state {
                 Some(state) => unit.control.restore(state).await,
                 None => Ok(()),
@@ -661,6 +708,7 @@ impl<'a> DestinationTasks<'a> {
         &self,
         position: usize,
         channel: Channel,
+        limit: u64,
     ) -> Result<Option<Vec<u8>>, MigrationError> {
         let session = self.tasks.session;
         let key = unit_channel(position);
@@ -674,7 +722,12 @@ impl<'a> DestinationTasks<'a> {
                 let error = format!("more than {MAX_STATE} bytes of all units arrived");
                 return Err(violation(session, &key, error));
             }
-            state.get_or_insert_default().extend_from_slice(part);
+            let state = state.get_or_insert_default();
+            if state.len() as u64 + size > limit {
+                let error = format!("more than {limit} bytes of this unit arrived");
+                return Err(violation(session, &key, error));
+            }
+            state.extend_from_slice(part);
             message.ack();
             session.progress();
         }

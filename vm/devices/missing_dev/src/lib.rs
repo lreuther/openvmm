@@ -25,6 +25,7 @@ use inspect::InspectMut;
 use pci_core::spec::hwid::ProgrammingInterface;
 use std::ops::RangeInclusive;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
@@ -116,6 +117,10 @@ mod inspect_helpers {
 }
 
 impl ChangeDeviceState for MissingDev {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::stateless()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

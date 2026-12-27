@@ -44,6 +44,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::Weak;
 use vmcore::line_interrupt::LineSetTarget;
+use vmcore::migration::MigrationContract;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vmtime::VmTimeSource;
@@ -199,7 +200,11 @@ impl<'a> ChipsetBuilder<'a> {
         fallback_mmio_device: Option<Arc<CloseableMutex<dyn ChipsetDevice>>>,
     ) -> Self {
         let (send, chipset_recv) = mesh::channel();
-        let chipset_unit = units.add("chipset").build(send).unwrap();
+        let chipset_unit = units
+            .add("chipset")
+            .migration_contract(MigrationContract::stateless())
+            .build(send)
+            .unwrap();
 
         Self {
             inner: Mutex::new(ChipsetBuilderInner {

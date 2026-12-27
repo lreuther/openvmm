@@ -38,6 +38,7 @@ use thiserror::Error;
 use tracing::instrument;
 use vmbus_core::protocol::GpadlId;
 use vmbus_ring::gparange::MultiPagedRangeBuf;
+use vmcore::migration::MigrationContract;
 use vmcore::notify::Notify;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -56,6 +57,13 @@ pub trait VmbusDevice: Send + Any + InspectMut {
     /// The maximum number of subchannels supported by this device.
     fn max_subchannels(&self) -> u16 {
         0
+    }
+
+    /// Describes how the device behaves in a live migration.
+    ///
+    /// The result must not change. The default prevents the migration of the VM.
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::default()
     }
 
     /// Installs resources used by the device.

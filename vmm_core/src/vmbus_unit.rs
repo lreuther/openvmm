@@ -118,9 +118,11 @@ pub async fn offer_channel_unit<T: 'static + VmbusDevice>(
 ) -> anyhow::Result<SpawnedUnit<ChannelUnit<T>>> {
     let offer = channel.offer();
     let name = format!("{}:{}", offer.interface_name, offer.instance_id);
+    let contract = channel.migration_contract();
     let handle = offer_channel(driver, vmbus.control.as_ref(), channel).await?;
     let unit = state_units
         .add(name)
+        .migration_contract(contract)
         .depends_on(vmbus.unit.handle())
         .spawn(driver, |recv| run_async_unit(ChannelUnit(handle), recv))?;
     Ok(unit)
@@ -176,6 +178,7 @@ pub async fn offer_simple_device_unit<T: SimpleVmbusDevice>(
     );
     let offer = device.offer();
     let name = format!("{}:{}", offer.interface_name, offer.instance_id);
+    let contract = device.migration_contract();
     let handle = offer_simple_device(
         driver_source,
         vmbus.control.as_ref(),
@@ -185,6 +188,7 @@ pub async fn offer_simple_device_unit<T: SimpleVmbusDevice>(
     .await?;
     let unit = state_units
         .add(name)
+        .migration_contract(contract)
         .depends_on(vmbus.unit.handle())
         .spawn(driver_source.simple(), |recv| {
             run_async_unit(SimpleChannelUnit(handle), recv)
@@ -236,10 +240,12 @@ pub async fn offer_vmbus_device_handle_unit(
         .await?;
     let offer = channel.0.offer();
     let name = format!("{}:{}", offer.interface_name, offer.instance_id);
+    let contract = channel.0.migration_contract();
     let handle =
         offer_generic_channel(&driver_source.simple(), vmbus.control.as_ref(), channel.0).await?;
     let unit = state_units
         .add(name)
+        .migration_contract(contract)
         .depends_on(vmbus.unit.handle())
         .spawn(driver_source.simple(), |recv| {
             run_async_unit(ChannelUnit(handle), recv)

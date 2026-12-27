@@ -31,6 +31,7 @@ use pci_core::capabilities::msix::MsixInterrupt;
 use std::sync::Arc;
 use std::task::Poll;
 use vmcore::interrupt::Interrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 
@@ -98,6 +99,7 @@ pub(crate) struct VirtioTransportCore {
     #[inspect(skip)]
     pub doorbells: VirtioDoorbells,
     pub supports_save_restore: bool,
+    pub migration_contract: MigrationContract,
     #[inspect(skip)]
     pub guest_memory: GuestMemory,
     #[inspect(with = "Option::is_some")]
@@ -168,6 +170,10 @@ impl VirtioTransportCore {
             .with_version_1(true)
             .with_access_platform(true);
         let supports_save_restore = device.supports_save_restore();
+        let migration_contract = match supports_save_restore {
+            true => device.migration_contract(),
+            false => MigrationContract::not_supported("the device cannot be saved"),
+        };
         let initial_revision = device.config_revision();
         let config_cursor = Arc::new(parking_lot::Mutex::new(ConfigCursor {
             observed: Some(initial_revision),
@@ -195,6 +201,7 @@ impl VirtioTransportCore {
             poll_waker: None,
             doorbells: VirtioDoorbells::new(doorbell_registration),
             supports_save_restore,
+            migration_contract,
             guest_memory,
             pending_status_deferred: None,
             stalled_io: Vec::new(),
@@ -241,6 +248,7 @@ impl VirtioTransportCore {
             device_task: _,
             device_feature: _,
             supports_save_restore: _,
+            migration_contract: _,
             guest_memory: _,
 
             // Async state machine — not owned by reset_status.

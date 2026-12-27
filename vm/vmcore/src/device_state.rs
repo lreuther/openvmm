@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::migration::MigrationContract;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Context;
@@ -52,6 +53,13 @@ impl Future for InputGateWait {
 
 /// Trait for transitioning device state.
 pub trait ChangeDeviceState {
+    /// Describes how the device behaves in a live migration.
+    ///
+    /// The result must not change. The default prevents the migration of the VM.
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::default()
+    }
+
     /// Starts a device, allowing it to interact with the guest asynchronously.
     ///
     /// For example, a device might process work queues that reside in guest

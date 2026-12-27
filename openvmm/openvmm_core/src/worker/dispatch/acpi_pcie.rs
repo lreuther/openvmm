@@ -17,6 +17,7 @@ use std::sync::Arc;
 use vm_resource::ResourceId;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
@@ -538,6 +539,10 @@ impl MmioIntercept for AcpiPcieEventDevice {
 }
 
 impl ChangeDeviceState for AcpiPcieEventDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

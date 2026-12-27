@@ -8,17 +8,19 @@
 //! is rejected, because its access to the guest memory is not known.
 //!
 //! This is independent of the support for save and restore. Some devices support
-//! that, although others write the guest memory for them.
+//! that, although others write the guest memory for them. Each state unit describes in its
+//! contract whether it can be saved, and a VM needs both.
 //!
 //! To add a component, find out how it writes the guest memory, including each of
 //! its backends, and test each of these paths. Also find out whether each access can wait
-//! until the memory has arrived.
+//! until the memory has arrived. A device declares this in its contract.
 
 use migration_transport_defs::Role;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use vm_resource::ResourceName;
+use vmcore::migration::MigrationContract;
 
 /// How a component writes the guest memory.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -49,42 +51,48 @@ enum MissingPages {
 
 use MissingPages::*;
 
-/// The components that can migrate: the resource kind, the ID, the access to the guest
+/// The devices that can migrate: the resource kind, the ID, and the access to the guest
+/// memory. A device also needs a contract, see [`Inventory::units`].
+const DEVICES: &[(&str, &str, MemoryAccess)] = &[
+    ("chipset_device_handle", "acpi_power_button", NoAccess),
+    ("chipset_device_handle", "batteryX64", NoAccess),
+    ("chipset_device_handle", "debugcon", NoAccess),
+    ("chipset_device_handle", "generic-ioapic", NoAccess),
+    ("chipset_device_handle", "hyperv_firmware_uefi", Logged),
+    ("chipset_device_handle", "hyperv_guest_watchdog", NoAccess),
+    ("chipset_device_handle", "hyperv_power_management", NoAccess),
+    ("chipset_device_handle", "i8042", NoAccess),
+    ("chipset_device_handle", "missing-dev", NoAccess),
+    ("chipset_device_handle", "pic", NoAccess),
+    ("chipset_device_handle", "pit", NoAccess),
+    ("chipset_device_handle", "serial_16550", NoAccess),
+    ("chipset_device_handle", "tpm", Logged),
+    ("pci_device_handle", "gdma", Logged),
+    ("pci_device_handle", "nvme", Logged),
+    ("pci_device_handle", "virtio", Logged),
+    ("virtio", "virtio-9p", Logged),
+    ("virtio", "virtio-blk", Logged),
+    ("virtio", "virtio-console", Logged),
+    ("virtio", "virtio-net", Logged),
+    ("virtio", "virtio-rng", Logged),
+    ("virtio", "virtio-rtc", Logged),
+    ("virtio", "virtio-vsock", LockedForIo),
+    // The untracked access finds the option to map files into the guest.
+    ("virtio", "virtiofs", Logged),
+    ("vmbus_device_handle", "keyboard", LockedPermanently),
+    ("vmbus_device_handle", "kvp_ic", LockedPermanently),
+    ("vmbus_device_handle", "mouse", LockedPermanently),
+    ("vmbus_device_handle", "netvsp", LockedPermanently),
+    ("vmbus_device_handle", "scsi", LockedPermanently),
+    ("vmbus_device_handle", "shutdown_ic", LockedPermanently),
+    ("vmbus_device_handle", "timesync_ic", LockedPermanently),
+    ("vmbus_device_handle", "vmbfs-imc", LockedPermanently),
+    ("vmbus_device_handle", "vmbus_serial", LockedPermanently),
+];
+
+/// The other components that can migrate: the resource kind, the ID, the access to the guest
 /// memory, and whether this access can wait.
-const ALLOWED: &[(&str, &str, MemoryAccess, MissingPages)] = &[
-    (
-        "chipset_device_handle",
-        "acpi_power_button",
-        NoAccess,
-        CanWait,
-    ),
-    ("chipset_device_handle", "batteryX64", NoAccess, CanWait),
-    ("chipset_device_handle", "debugcon", NoAccess, CanWait),
-    ("chipset_device_handle", "generic-ioapic", NoAccess, CanWait),
-    (
-        "chipset_device_handle",
-        "hyperv_firmware_uefi",
-        Logged,
-        CanWait,
-    ),
-    (
-        "chipset_device_handle",
-        "hyperv_guest_watchdog",
-        NoAccess,
-        CanWait,
-    ),
-    (
-        "chipset_device_handle",
-        "hyperv_power_management",
-        NoAccess,
-        CanWait,
-    ),
-    ("chipset_device_handle", "i8042", NoAccess, CanWait),
-    ("chipset_device_handle", "missing-dev", NoAccess, CanWait),
-    ("chipset_device_handle", "pic", NoAccess, CanWait),
-    ("chipset_device_handle", "pit", NoAccess, CanWait),
-    ("chipset_device_handle", "serial_16550", NoAccess, CanWait),
-    ("chipset_device_handle", "tpm", Logged, CanWait),
+const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     (
         "cmos_rtc_time_source",
         "system_time_clock",
@@ -119,9 +127,6 @@ const ALLOWED: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("net_endpoint_handle", "tap", Logged, CanWait),
     ("nvstore", "ephemeral", NoAccess, CanWait),
     ("nvstore", "vmgs", NoAccess, CanWait),
-    ("pci_device_handle", "gdma", Logged, CannotWait(NOT_TESTED)),
-    ("pci_device_handle", "nvme", Logged, CannotWait(NOT_TESTED)),
-    ("pci_device_handle", "virtio", Logged, CanWait),
     ("pm_timer_assist", "platform", NoAccess, CanWait),
     ("power_request", "platform", NoAccess, CanWait),
     ("ref_time", "platform", NoAccess, CanWait),
@@ -134,49 +139,6 @@ const ALLOWED: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("serial_handle", "windows_named_pipe", NoAccess, CanWait),
     ("uefi_logger", "platform", NoAccess, CanWait),
     ("uefi_watchdog_platform", "platform", NoAccess, CanWait),
-    ("virtio", "virtio-9p", Logged, CanWait),
-    ("virtio", "virtio-blk", Logged, CanWait),
-    ("virtio", "virtio-console", Logged, CanWait),
-    ("virtio", "virtio-net", Logged, CanWait),
-    ("virtio", "virtio-rng", Logged, CanWait),
-    ("virtio", "virtio-rtc", Logged, CanWait),
-    ("virtio", "virtio-vsock", LockedForIo, CanWait),
-    // The untracked access finds the option to map files into the guest.
-    ("virtio", "virtiofs", Logged, CanWait),
-    (
-        "vmbus_device_handle",
-        "keyboard",
-        LockedPermanently,
-        CanWait,
-    ),
-    ("vmbus_device_handle", "kvp_ic", LockedPermanently, CanWait),
-    ("vmbus_device_handle", "mouse", LockedPermanently, CanWait),
-    ("vmbus_device_handle", "netvsp", LockedPermanently, CanWait),
-    ("vmbus_device_handle", "scsi", LockedPermanently, CanWait),
-    (
-        "vmbus_device_handle",
-        "shutdown_ic",
-        LockedPermanently,
-        CanWait,
-    ),
-    (
-        "vmbus_device_handle",
-        "timesync_ic",
-        LockedPermanently,
-        CanWait,
-    ),
-    (
-        "vmbus_device_handle",
-        "vmbfs-imc",
-        LockedPermanently,
-        CanWait,
-    ),
-    (
-        "vmbus_device_handle",
-        "vmbus_serial",
-        LockedPermanently,
-        CanWait,
-    ),
     ("vmgs_client", "platform", NoAccess, CanWait),
     ("watchdog_platform", "platform", NoAccess, CanWait),
 ];
@@ -239,18 +201,21 @@ const REJECTED: &[(&str, &str, &str)] = &[
     ("vmbus_device_handle", "video", NOT_RAM),
 ];
 
-/// Returns how a component that can migrate uses the guest memory.
-fn allowed(component: &ResourceName) -> Option<(MemoryAccess, MissingPages)> {
-    let name = (component.kind, &*component.id);
-    let entry = ALLOWED.iter().find(|entry| (entry.0, entry.1) == name);
-    entry.map(|&(_, _, access, missing_pages)| (access, missing_pages))
+/// Returns the names of all components that can migrate.
+fn allowed() -> impl Iterator<Item = (&'static str, &'static str)> {
+    let devices = DEVICES.iter().map(|&(kind, id, _)| (kind, id));
+    devices.chain(BACKENDS.iter().map(|&(kind, id, ..)| (kind, id)))
+}
+
+fn is_allowed(component: &ResourceName) -> bool {
+    allowed().any(|entry| entry == (component.kind, &*component.id))
 }
 
 /// Returns whether somebody has decided if a component can migrate.
 pub fn is_classified(component: &ResourceName) -> bool {
     let name = (component.kind, &*component.id);
     let rejected = REJECTED.iter().map(|&(kind, id, _)| (kind, id));
-    allowed(component).is_some() || rejected.into_iter().any(|entry| entry == name)
+    is_allowed(component) || rejected.into_iter().any(|entry| entry == name)
 }
 
 /// What a VM consists of. This does not depend on how it was created.
@@ -258,6 +223,8 @@ pub fn is_classified(component: &ResourceName) -> bool {
 pub struct Inventory {
     /// All devices and backends that were created from a resource.
     pub components: Vec<ResourceName>,
+    /// The names and the contracts of all state units.
+    pub units: Vec<(String, MigrationContract)>,
     /// The parts without a resource that cannot migrate.
     pub unsupported: Vec<MigrationErrorItem>,
     /// The users of the guest memory whose writes nobody sees.
@@ -269,17 +236,27 @@ impl Inventory {
     /// The parts that cannot migrate at all are not included.
     pub fn cannot_wait(&self) -> Vec<MigrationErrorItem> {
         let components = self.components.iter();
-        let reasons = components.filter_map(|component| match allowed(component)? {
-            (_, CanWait) => None,
-            (_, CannotWait(reason)) => Some(MigrationErrorItem::new(component.to_string(), reason)),
+        let components = components.filter_map(|component| {
+            let name = (component.kind, &*component.id);
+            let entry = BACKENDS.iter().find(|entry| (entry.0, entry.1) == name)?;
+            match entry.3 {
+                CanWait => None,
+                CannotWait(reason) => Some(MigrationErrorItem::new(component.to_string(), reason)),
+            }
         });
-        reasons.collect()
+        let units = self.units.iter().filter(|(_, contract)| {
+            contract.blocks_migration().is_none() && !contract.accepts_missing_pages
+        });
+        let units = units.map(|(name, _)| {
+            MigrationErrorItem::new(name, "cannot wait for missing content of the guest memory")
+        });
+        components.chain(units).collect()
     }
 
     /// Fails if a part of the VM is not on the list. The error names all of them.
     pub fn check(self, node: Role) -> Result<(), MigrationError> {
         let components = self.components.iter().filter_map(|component| {
-            if allowed(component).is_some() {
+            if is_allowed(component) {
                 return None;
             }
             let name = (component.kind, &*component.id);
@@ -290,7 +267,11 @@ impl Inventory {
         let untracked = self.untracked.iter().map(|user| {
             MigrationErrorItem::new(user, "writes the guest memory, and nobody sees when")
         });
-        let items = components.chain(untracked).collect::<Vec<_>>();
+        let units = self.units.iter().filter_map(|(name, contract)| {
+            let reason = contract.blocks_migration()?;
+            Some(MigrationErrorItem::new(name, reason))
+        });
+        let items = components.chain(units).chain(untracked).collect::<Vec<_>>();
         let mut error = MigrationError::new(
             MigrationErrorReason::UnsupportedVm,
             Some(node),
@@ -312,9 +293,8 @@ mod tests {
 
     #[test]
     fn each_component_is_on_one_list() {
-        let allowed = ALLOWED.iter().map(|entry| (entry.0, entry.1));
         let rejected = REJECTED.iter().map(|&(kind, id, _)| (kind, id));
-        let mut names = allowed.chain(rejected).collect::<Vec<_>>();
+        let mut names = allowed().chain(rejected).collect::<Vec<_>>();
         let count = names.len();
         names.sort_unstable();
         names.dedup();
@@ -347,6 +327,12 @@ mod tests {
         components.push(name("disk_handle", "virtio-blk"));
         let inventory = Inventory {
             components,
+            units: vec![
+                ("partition".into(), MigrationContract::saved()),
+                ("chipset".into(), MigrationContract::stateless()),
+                ("disk".into(), MigrationContract::not_supported("no state")),
+                ("other".into(), MigrationContract::default()),
+            ],
             unsupported: vec![MigrationErrorItem::new("RAM", "in a file")],
             untracked: vec!["driver".into()],
         };
@@ -359,27 +345,42 @@ mod tests {
                 MigrationErrorItem::new("RAM", "in a file"),
                 MigrationErrorItem::new("virtio:virtio-pmem", NOT_RAM),
                 MigrationErrorItem::new("disk_handle:virtio-blk", "not known to the migration"),
+                MigrationErrorItem::new("disk", "no state"),
+                MigrationErrorItem::new("other", "does not describe whether it can be saved"),
                 MigrationErrorItem::new("driver", "writes the guest memory, and nobody sees when"),
             ]
         );
     }
+
     #[test]
     fn some_parts_need_all_memory() {
         let components = vec![
             name("hypervisor", "kvm"),
             name("hypervisor", "mshv"),
             name("virtio", "virtio-blk"),
-            name("pci_device_handle", "nvme"),
             // This one cannot migrate at all.
             name("virtio", "virtio-pmem"),
         ];
+        let cannot_wait = MigrationContract {
+            accepts_missing_pages: false,
+            ..MigrationContract::saved()
+        };
+        let units = vec![
+            ("disk".into(), MigrationContract::saved()),
+            ("network".into(), cannot_wait),
+            ("other".into(), MigrationContract::default()),
+        ];
         let inventory = Inventory {
             components,
+            units,
             ..Default::default()
         };
         let expected = [
             MigrationErrorItem::new("hypervisor:mshv", PINNED),
-            MigrationErrorItem::new("pci_device_handle:nvme", NOT_TESTED),
+            MigrationErrorItem::new(
+                "network",
+                "cannot wait for missing content of the guest memory",
+            ),
         ];
         assert_eq!(inventory.cannot_wait(), expected);
     }

@@ -14,6 +14,7 @@ use inspect::InspectMut;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use vmcore::migration::MigrationContract;
 
 /// An equality token for a device's guest-visible configuration, not an ordered
 /// counter. The default token denotes fixed configuration.
@@ -182,6 +183,14 @@ pub trait VirtioDevice: InspectMut + Send {
         async {}
     }
 
+    /// Describes how the device behaves in a live migration, if it
+    /// [supports a saved state](Self::supports_save_restore).
+    ///
+    /// The result must not change. The default prevents the migration of the VM.
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::default()
+    }
+
     /// Whether the device supports save/restore.
     ///
     /// Devices that return `false` will cause the transport's `save()` to
@@ -257,6 +266,9 @@ pub trait DynVirtioDevice: InspectMut + Send {
 
     /// Reset device-internal state.
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+
+    /// Describes how the device behaves in a live migration.
+    fn migration_contract(&self) -> MigrationContract;
 
     /// Whether the device supports save/restore.
     fn supports_save_restore(&self) -> bool;
@@ -342,6 +354,10 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn reset(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(VirtioDevice::reset(self))
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        VirtioDevice::migration_contract(self)
     }
 
     fn supports_save_restore(&self) -> bool {

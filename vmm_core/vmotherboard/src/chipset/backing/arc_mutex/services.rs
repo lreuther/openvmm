@@ -84,7 +84,11 @@ impl<T: VmmChipsetDevice> ArcMutexChipsetServicesFinalize<T> for ArcMutexChipset
                 .supports_line_interrupt_target()
                 .map(|d| d.valid_lines().to_vec());
 
-            let mut builder = self.builder.units.add(dev_name.clone());
+            let mut builder = self
+                .builder
+                .units
+                .add(dev_name.clone())
+                .migration_contract(device.migration_contract());
             // Before stopping the device, the chipset interface must stop
             // running so that it stops issuing MMIO/PIO requests.
             if device.supports_mmio().is_some()

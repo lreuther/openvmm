@@ -46,6 +46,7 @@ use inspect::InspectMut;
 use open_enum::open_enum;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 use vmcore::vmtime::VmTimeAccess;
 
 open_enum! {
@@ -589,6 +590,10 @@ impl PowerManagementDevice {
 }
 
 impl ChangeDeviceState for PowerManagementDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}
