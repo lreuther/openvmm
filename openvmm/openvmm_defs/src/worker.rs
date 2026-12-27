@@ -8,8 +8,10 @@ use crate::rpc::VmRpc;
 use hypervisor_resources::HypervisorKind;
 use mesh::MeshPayload;
 use mesh::payload::message::ProtobufMessage;
+use mesh::rpc::FailableRpc;
 use mesh_worker::WorkerId;
 use vm_resource::Resource;
+use vm_resource::kind::DiskHandleKind;
 use vmm_core_defs::HaltReason;
 
 /// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
@@ -62,6 +64,28 @@ pub enum VmStartMode {
     MigrationDestination,
 }
 
+/// A request of the VM worker to the process that created it.
+///
+/// During a live migration, the worker closes the external resources of the VM on
+/// one node, and opens them on the other one. The worker cannot open a file itself,
+/// because its sandbox denies this.
+#[derive(MeshPayload)]
+pub enum HostResourceRequest {
+    /// Open the external resource with this name, with the settings of the VM.
+    ///
+    /// The resource must exist. The request never creates, empties, or formats a file.
+    /// The other process does not keep a copy of the handle, because a file lock would
+    /// not end otherwise.
+    OpenResource(FailableRpc<String, HostResource>),
+}
+
+/// An external resource that was opened for the VM worker.
+#[derive(MeshPayload)]
+pub enum HostResource {
+    /// The backend of a disk.
+    Disk(Resource<DiskHandleKind>),
+}
+
 /// Launch parameters for the VM worker.
 #[derive(MeshPayload)]
 pub struct VmWorkerParameters {
@@ -78,4 +102,6 @@ pub struct VmWorkerParameters {
     pub rpc: mesh::Receiver<VmRpc>,
     /// The notification channel.
     pub notify: mesh::Sender<HaltReason>,
+    /// Opens the external resources of the VM again. `None` if the VM cannot migrate.
+    pub host_resources: Option<mesh::Sender<HostResourceRequest>>,
 }

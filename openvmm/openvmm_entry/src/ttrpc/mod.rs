@@ -15,6 +15,7 @@
 mod fd_passing;
 #[cfg(windows)]
 mod handle_passing;
+mod host_resources;
 mod migration;
 mod resource_passing;
 
@@ -54,6 +55,7 @@ use chipset_resources::acpi_power_button::PowerButtonRpc;
 use futures::FutureExt;
 use futures::StreamExt;
 use guid::Guid;
+use host_resources::HostResources;
 use hyperv_ic_resources::shutdown::ShutdownIcHandle;
 use hyperv_ic_resources::shutdown::ShutdownParams;
 use hyperv_ic_resources::shutdown::ShutdownResult;
@@ -1664,6 +1666,7 @@ impl VmService {
             );
         }
 
+        let host_resources = HostResources::new(&req_config);
         let vmgs = build_vmgs(req_config.vmgs.take()).await?;
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
 
@@ -2142,6 +2145,12 @@ impl VmService {
                 (guest_ram, None, memory_backing_file, None)
             };
 
+        // The task ends with the worker.
+        let (host_resources_send, requests) = mesh::channel();
+        self.driver
+            .spawn("host-resources", host_resources.serve(requests))
+            .detach();
+
         let worker = vm_host
             .launch_worker(
                 VM_WORKER,
@@ -2156,6 +2165,7 @@ impl VmService {
                     guest_ram,
                     rpc: recv,
                     notify: notify_send,
+                    host_resources: Some(host_resources_send),
                 },
             )
             .await?;

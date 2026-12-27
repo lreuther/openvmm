@@ -41,6 +41,7 @@ impl Worker {
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
+            host_resources: None,
         };
         let vm_worker = host.launch_worker(VM_WORKER, params).await?;
 
