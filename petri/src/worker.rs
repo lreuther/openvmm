@@ -3,6 +3,8 @@
 
 use crate::OpenHclServicingFlags;
 use anyhow::Context;
+use disk_backend_resources::MovableDiskHandle;
+use disk_backend_resources::MovableDiskState;
 use get_resources::ged::GuestServicingFlags;
 use mesh::rpc::RpcError;
 use mesh::rpc::RpcSend;
@@ -13,11 +15,60 @@ use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::PulseSaveRestoreError;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
+use openvmm_defs::worker::HostResource;
+use openvmm_defs::worker::HostResourceRequest;
 use openvmm_defs::worker::RestoreParameters;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmStartMode;
 use openvmm_defs::worker::VmWorkerParameters;
+use openvmm_helpers::disk::OpenDiskOptions;
+use openvmm_helpers::disk::open_disk_type;
+use std::path::Path;
+use std::path::PathBuf;
+use vm_resource::IntoResource;
+use vm_resource::Resource;
+use vm_resource::kind::DiskHandleKind;
 use vmm_core_defs::HaltReason;
+
+const FILE: &str = "file:";
+
+/// Returns a disk that [`VmRpc::PulseSaveRestore`] closes and opens again, as a live migration
+/// does.
+pub(crate) fn detachable_file(
+    path: &Path,
+    disk: Resource<DiskHandleKind>,
+) -> anyhow::Result<Resource<DiskHandleKind>> {
+    let path = path.to_str().context("the path is not valid Unicode")?;
+    Ok(MovableDiskHandle {
+        name: format!("{FILE}{path}"),
+        state: MovableDiskState::Open {
+            disk,
+            fallback_id: None,
+        },
+    }
+    .into_resource())
+}
+
+/// Opens the VMGS file and the files of [`detachable_file`] again until the worker ends.
+fn serve_files(vmgs_path: Option<PathBuf>) -> mesh::Sender<HostResourceRequest> {
+    let (send, mut recv) = mesh::channel();
+    let serve = async move {
+        while let Ok(HostResourceRequest::OpenResource(rpc)) = recv.recv().await {
+            rpc.handle_failable(async |name| {
+                let path = match name.strip_prefix(FILE) {
+                    Some(path) => Some(path.into()),
+                    None => vmgs_path.clone().filter(|_| name == "vmgs"),
+                };
+                let path = path.with_context(|| format!("{name} is not a file"))?;
+                let disk = open_disk_type(&path, OpenDiskOptions::default());
+                anyhow::Ok(HostResource::Disk(disk.await?))
+            })
+            .await;
+        }
+    };
+    std::thread::spawn(|| pal_async::local::block_on(serve));
+    send
+}
 
 pub(crate) struct Worker {
     handle: WorkerHandle,
@@ -30,6 +81,7 @@ impl Worker {
         cfg: Config,
         shared_memory: Option<openvmm_defs::worker::SharedMemoryFd>,
         restore: Option<RestoreParameters>,
+        vmgs_path: Option<PathBuf>,
     ) -> anyhow::Result<(Self, mesh::Receiver<HaltReason>)> {
         let (vm_rpc, rpc_recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -41,7 +93,7 @@ impl Worker {
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
-            host_resources: None,
+            host_resources: Some(serve_files(vmgs_path)),
         };
         let vm_worker = host.launch_worker(VM_WORKER, params).await?;
 
@@ -85,11 +137,11 @@ impl Worker {
         Ok(self.rpc.call_failable(VmRpc::QueryMemory, ()).await?)
     }
 
-    pub(crate) async fn dump_state(&self, path: &std::path::Path) -> anyhow::Result<()> {
+    pub(crate) async fn dump_state(&self, path: &Path) -> anyhow::Result<()> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
         let tmp_file = tempfile::NamedTempFile::new_in(parent)
             .context("failed to create temp file for dump")?;
         self.rpc
@@ -145,7 +197,7 @@ impl Worker {
     pub(crate) async fn add_pcie_device(
         &self,
         port_name: String,
-        resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>,
+        resource: Resource<vm_resource::kind::PciDeviceHandleKind>,
     ) -> anyhow::Result<()> {
         self.rpc
             .call_failable(VmRpc::AddPcieDevice, (port_name, resource))
@@ -192,7 +244,7 @@ impl Worker {
     pub(crate) async fn add_vpci_device(
         &self,
         instance_id: guid::Guid,
-        resource: vm_resource::Resource<vm_resource::kind::PciDeviceHandleKind>,
+        resource: Resource<vm_resource::kind::PciDeviceHandleKind>,
     ) -> anyhow::Result<()> {
         self.rpc
             .call_failable(VmRpc::AddVpciDevice, (instance_id, resource))

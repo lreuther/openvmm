@@ -163,6 +163,7 @@ use vmbus_server::HvsockRelayChannel;
 use vmbus_server::VmbusServer;
 use vmbus_server::hvsock::HvsockRelay;
 use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
+use vmcore::migration::ExpectedContent;
 use vmcore::migration::ExternalResource as _;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::MigrationContract;
@@ -4315,8 +4316,7 @@ impl LoadedVm {
                                 return Err(PulseSaveRestoreError::ResetNotSupported);
                             }
                             self.ensure_acpi_pcie_slots_idle_for_save()?;
-                            let paused = self.pause().await;
-                            self.save_reset_restore().await?;
+                            let paused = self.save_reset_restore().await?;
 
                             if paused {
                                 self.resume().await;
@@ -4798,11 +4798,45 @@ impl LoadedVm {
         Ok(())
     }
 
-    /// Do a save, reset, restore.
-    async fn save_reset_restore(&mut self) -> anyhow::Result<()> {
+    /// Saves and restores the VM as a migration does, but on the same node. The external
+    /// resources are closed in between. Returns whether the VM ran before. It is paused
+    /// afterwards.
+    async fn save_reset_restore(&mut self) -> anyhow::Result<bool> {
+        const IO_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let result = async {
+            // The VM continues as before if this fails.
+            self.track_io(IO_LIMIT).await?;
+            let paused = self.pause().await;
+            self.move_to_same_node().await?;
+            anyhow::Ok(paused)
+        }
+        .await;
+        self.stop_tracking_io().await;
+        result
+    }
+
+    async fn move_to_same_node(&mut self) -> anyhow::Result<()> {
+        let mut resources = self.inner.external_resources.borrow_all();
+        for resource in &mut resources {
+            resource.read_properties().await?;
+            resource.complete_pending_io().await;
+        }
         let state = self.save().await?;
+        let mut contents = Vec::new();
+        for resource in &mut resources {
+            resource.flush_cached_writes().await?;
+            contents.push(resource.release_ownership().await);
+        }
         self.reset(false).await?;
         self.restore(state).await?;
+        for (resource, content) in resources.iter_mut().zip(contents) {
+            let expected = ExpectedContent::Exactly(content);
+            let opened = resource.acquire_ownership(&expected).await;
+            opened.with_context(|| format!("cannot open {} again", resource.resource_name()))?;
+            let (report, _) = PhaseCompletionReport::new();
+            let phase = MigrationPhase::MigrationEnded;
+            resource.enter_migration_phase(phase, report).await;
+        }
         Ok(())
     }
 
