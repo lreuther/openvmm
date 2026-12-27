@@ -275,6 +275,8 @@ struct WorkerInner {
     scsi_queue: Arc<ScsiCommandQueue>,
     scsi_requests: FuturesUnordered<ScsiRequest>,
     scsi_requests_states: Slab<ScsiRequestState>,
+    /// The requests that ended while the worker was stopped.
+    unreported_results: Vec<usize>,
     full_request_pool: Vec<Arc<ScsiRequestAndRange>>,
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
@@ -648,6 +650,30 @@ struct ScsiCommandQueue {
     force_path_id: Option<u8>,
 }
 
+/// Returns whether a request that was in progress when the device stopped can be executed
+/// again. All others end before the device stops.
+///
+/// The guest gets no completion before the last execution, so it does not change the data in
+/// between, and does not expect an order of the requests that are in progress.
+fn is_repeatable(request: &storvsp_protocol::ScsiRequest) -> bool {
+    matches!(
+        ScsiOp(request.payload[0]),
+        ScsiOp::READ
+            | ScsiOp::READ6
+            | ScsiOp::READ12
+            | ScsiOp::READ16
+            | ScsiOp::WRITE
+            | ScsiOp::WRITE6
+            | ScsiOp::WRITE12
+            | ScsiOp::WRITE16
+            | ScsiOp::WRITE_SAME
+            | ScsiOp::WRITE_SAME16
+            | ScsiOp::UNMAP
+            | ScsiOp::SYNCHRONIZE_CACHE
+            | ScsiOp::SYNCHRONIZE_CACHE16
+    )
+}
+
 impl ScsiCommandQueue {
     async fn execute_scsi(&self, full_request: &ScsiRequestAndRange) -> ScsiResult {
         let request = &full_request.request;
@@ -856,6 +882,7 @@ impl<T: RingMem + 'static> Worker<T> {
                     force_path_id,
                 }),
                 scsi_requests: FuturesUnordered::new(),
+                unreported_results: Vec::new(),
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
                 channel_control,
                 max_io_queue_depth,
@@ -875,6 +902,22 @@ impl<T: RingMem + 'static> Worker<T> {
         );
         while let Some((id, _, _)) = self.inner.scsi_requests.next().await {
             self.inner.scsi_requests_states.remove(id);
+        }
+    }
+
+    /// Waits for the requests of a stopped worker that must not be executed twice.
+    async fn complete_unrepeatable_requests(&mut self) {
+        let inner = &mut self.inner;
+        while inner
+            .scsi_requests_states
+            .iter()
+            .any(|(_, state)| state.result.is_none() && !is_repeatable(&state.request.request))
+        {
+            let (id, result, future) = (inner.scsi_requests.next().await)
+                .expect("each request without a result is in progress");
+            inner.future_pool.push(future);
+            // The ring can be full, and the guest might not run.
+            inner.keep_result(id, result);
         }
     }
 }
@@ -1287,7 +1330,12 @@ impl WorkerInner {
                             // This batch is full but there may still be more completions.
                             break;
                         }
-                        if let Poll::Ready(Some((request_id, result, future))) =
+                        if let Some(request_id) = self.unreported_results.pop() {
+                            let result = self.scsi_requests_states[request_id].result.take();
+                            let result = result.expect("the request is complete");
+                            self.handle_completion(&mut batch, request_id, result)?;
+                            total_completions += 1;
+                        } else if let Poll::Ready(Some((request_id, result, future))) =
                             self.scsi_requests.poll_next_unpin(cx)
                         {
                             self.future_pool.push(future);
@@ -1501,11 +1549,7 @@ impl WorkerInner {
 
     fn push_scsi_request(&mut self, transaction_id: u64, full_request: Arc<ScsiRequestAndRange>) {
         let scsi_queue = self.scsi_queue.clone();
-        let scsi_request_state = ScsiRequestState {
-            transaction_id,
-            request: full_request.clone(),
-        };
-        let request_id = self.scsi_requests_states.insert(scsi_request_state);
+        let request_id = self.insert_scsi_request(transaction_id, full_request.clone());
         let future = self
             .future_pool
             .pop()
@@ -1515,6 +1559,24 @@ impl WorkerInner {
         });
         let request = ScsiRequest::new(request_id, oversized_box::coerce!(future));
         self.scsi_requests.push(request);
+    }
+
+    fn insert_scsi_request(
+        &mut self,
+        transaction_id: u64,
+        request: Arc<ScsiRequestAndRange>,
+    ) -> usize {
+        self.scsi_requests_states.insert(ScsiRequestState {
+            transaction_id,
+            request,
+            result: None,
+        })
+    }
+
+    /// Reports a result to the guest when the worker runs again.
+    fn keep_result(&mut self, request_id: usize, result: ScsiResult) {
+        self.scsi_requests_states[request_id].result = Some(result);
+        self.unreported_results.push(request_id);
     }
 }
 
@@ -1534,10 +1596,11 @@ pub struct ScsiPathInUse(pub ScsiPath);
 #[error("SCSI path {}:{}:{} is not in use", self.0.path, self.0.target, self.0.lun)]
 pub struct ScsiPathNotInUse(ScsiPath);
 
-#[derive(Clone)]
 struct ScsiRequestState {
     transaction_id: u64,
     request: Arc<ScsiRequestAndRange>,
+    /// Only if the request ended while the worker was stopped.
+    result: Option<ScsiResult>,
 }
 
 #[derive(Debug)]
@@ -1910,6 +1973,9 @@ impl VmbusDevice for StorageDevice {
             .filter(|task| task.worker.has_state() && task.worker.is_running())
         {
             task.worker.stop().await;
+            if let Some(worker) = task.worker.state_mut() {
+                worker.complete_unrepeatable_requests().await;
+            }
         }
     }
 

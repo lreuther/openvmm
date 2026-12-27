@@ -58,6 +58,7 @@ zerocopy.workspace = true
 criterion = { workspace = true, features = ["async"] }
 disklayer_ram.workspace = true
 test_with_tracing.workspace = true
+stackfuture.workspace = true
 
 [[bench]]
 name = "ioperf"
