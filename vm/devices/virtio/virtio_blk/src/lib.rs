@@ -47,6 +47,10 @@ use virtio::spec::VirtioDeviceFeatures;
 use virtio::spec::blk::*;
 use virtio_resources::blk::VirtioBlkOptions;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
+use vmcore::migration::QueueRequestLimit;
+use vmcore::migration::RequestLimit;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromZeros;
@@ -69,6 +73,7 @@ pub struct VirtioBlkDevice {
     supports_discard: bool,
     config: Arc<Mutex<VirtioBlkConfig>>,
     resize: TaskControl<ResizeWatcher, ()>,
+    request_limit: RequestLimit,
 }
 
 impl InspectMut for VirtioBlkDevice {
@@ -77,6 +82,7 @@ impl InspectMut for VirtioBlkDevice {
             .field("read_only", self.read_only)
             .field("supports_discard", self.supports_discard)
             .field("config", &self.config)
+            .field("request_limit", &self.request_limit)
             .fields_mut("workers", self.workers.iter_mut().enumerate());
     }
 }
@@ -105,6 +111,8 @@ struct BlkWorker {
     stats: WorkerStats,
     #[inspect(with = "FuturesUnordered::len")]
     ios: FuturesUnordered<Pin<Box<dyn Future<Output = IoCompletion> + Send>>>,
+    #[inspect(skip)]
+    limit: QueueRequestLimit,
 }
 
 /// Transient queue state, created in `enable()` and removed in `poll_disable()`.
@@ -183,7 +191,10 @@ impl BlkWorker {
         loop {
             match self.ios.poll_next_unpin(cx) {
                 Poll::Ready(Some(completion)) => self.finish_io(queue, completion),
-                Poll::Ready(None) => return Poll::Ready(()),
+                Poll::Ready(None) => {
+                    self.limit.set_in_progress(0);
+                    return Poll::Ready(());
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -217,7 +228,8 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
                         return Poll::Ready(Event::Completed(completion));
                     }
                     // Accept new work if under the depth limit.
-                    if !queue_done && self.ios.len() < usize::from(self.io_depth) {
+                    let depth = self.limit.requests(self.io_depth.into());
+                    if !queue_done && self.ios.len() < depth {
                         if let Poll::Ready(item) = state.queue.poll_next_unpin(cx) {
                             let item = item.expect("virtio queue stream never ends");
                             return Poll::Ready(Event::NewWork(item));
@@ -259,6 +271,7 @@ impl AsyncRun<BlkQueueState> for BlkWorker {
                         self.finish_io(&mut state.queue, completion);
                     }
                 }
+                self.limit.set_in_progress(self.ios.len());
             }
             Ok(())
         })
@@ -418,6 +431,7 @@ impl VirtioBlkDevice {
         resize.insert(driver_source.simple(), "virtio-blk-resize", ());
         let supports_discard = disk.unmap_behavior() != disk_backend::UnmapBehavior::Ignored;
 
+        let request_limit = RequestLimit::new(options.queue_count.into());
         let workers = (0..options.queue_count)
             .map(|index| QueueWorker {
                 worker: TaskControl::new(BlkWorker {
@@ -427,6 +441,7 @@ impl VirtioBlkDevice {
                     serial,
                     stats: WorkerStats::default(),
                     ios: FuturesUnordered::new(),
+                    limit: request_limit.queue(index.into()),
                 }),
                 driver: driver_source
                     .builder()
@@ -442,6 +457,7 @@ impl VirtioBlkDevice {
             supports_discard,
             config,
             resize,
+            request_limit,
         })
     }
 }
@@ -584,7 +600,14 @@ impl VirtioDevice for VirtioBlkDevice {
 
     fn migration_contract(&self) -> MigrationContract {
         // Each queue completes its requests when it stops.
-        MigrationContract::saved()
+        MigrationContract {
+            phases: RequestLimit::phases(),
+            ..MigrationContract::saved()
+        }
+    }
+
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        self.request_limit.enter_migration_phase(phase, report);
     }
 
     fn supports_save_restore(&self) -> bool {

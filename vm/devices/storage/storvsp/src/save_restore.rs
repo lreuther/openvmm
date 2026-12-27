@@ -607,6 +607,7 @@ mod tests {
     use inspect::Inspect;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
+    use pal_async::timer::PolledTimer;
     use parking_lot::Mutex;
     use scsi_buffers::RequestBuffers;
     use scsi_core::ASYNC_SCSI_DISK_STACK_SIZE;
@@ -614,12 +615,16 @@ mod tests {
     use scsi_core::Request;
     use scsi_core::ScsiSaveRestore;
     use stackfuture::StackFuture;
+    use std::time::Duration;
     use task_control::TaskControl;
     use test_with_tracing::test;
     use vmbus_async::queue::IncomingPacket;
     use vmbus_async::queue::Queue;
     use vmbus_channel::connected_async_channels;
     use vmbus_ring::FlatRingMem;
+    use vmcore::migration::MigrationPhase;
+    use vmcore::migration::PhaseCompletionReport;
+    use vmcore::migration::RequestLimit;
 
     /// Executes a command when the test allows it.
     #[derive(Default, Inspect)]
@@ -694,6 +699,7 @@ mod tests {
 
     struct Node {
         disk: Arc<TestDisk>,
+        limit: RequestLimit,
         worker: TaskControl<WorkerState, Worker<FlatRingMem>>,
         guest: TestGuest,
     }
@@ -717,6 +723,7 @@ mod tests {
             });
             let memory = GuestMemory::allocate(8192);
             let control = Default::default();
+            let limit = RequestLimit::new(1);
             let worker = Worker::new(
                 controller.state.clone(),
                 host,
@@ -726,11 +733,13 @@ mod tests {
                 16,
                 protocol,
                 None,
+                limit.queue(0),
             );
             let mut task = TaskControl::new(WorkerState);
             task.insert(driver, "worker", worker.unwrap());
             Self {
                 disk,
+                limit,
                 worker: task,
                 guest: TestGuest {
                     queue: Queue::new(guest).unwrap(),
@@ -756,14 +765,17 @@ mod tests {
             guest.send_gpa_direct_packet_sync(&payload, 0, 512).await;
         }
 
-        /// Waits until the guest gets a result, and checks it.
         async fn expect(&mut self, transaction_id: u64, op: ScsiOp) {
+            assert_eq!(self.receive(op).await, transaction_id);
+        }
+
+        /// Waits until the guest gets a result, and checks it. Returns the ID of the request.
+        async fn receive(&mut self, op: ScsiOp) -> u64 {
             let (mut reader, _) = self.guest.queue.split();
             let packet = reader.read().await.unwrap();
             let IncomingPacket::Completion(packet) = &*packet else {
                 panic!("not a completion");
             };
-            assert_eq!(packet.transaction_id(), transaction_id);
             let mut reader = packet.reader();
             let _: storvsp_protocol::Packet = reader.read_plain().unwrap();
             let result: storvsp_protocol::ScsiRequest = reader.read_plain().unwrap();
@@ -773,6 +785,7 @@ mod tests {
             assert_eq!(result.data_transfer_length, expected.tx as u32);
             let sense_data = expected.sense_data.unwrap();
             assert!(result.payload.starts_with(sense_data.as_bytes()));
+            packet.transaction_id()
         }
     }
 
@@ -839,5 +852,42 @@ mod tests {
         source.disk.allow(READ);
         source.expect(1, READ).await;
         assert_eq!(source.disk.executed.lock().len(), 2);
+    }
+
+    /// The device stops faster if fewer requests are in progress.
+    #[async_test]
+    async fn preparation_limits_the_requests(driver: DefaultDriver) {
+        const READ: ScsiOp = ScsiOp::READ;
+        let mut node = Node::new(&driver);
+        node.worker.start();
+        for _ in 0..10 {
+            node.send(READ).await;
+        }
+        node.disk.wait_for_executed(10).await;
+        let (report, completion) = PhaseCompletionReport::new();
+        let phase = MigrationPhase::PrepareForBlackout;
+        node.limit.enter_migration_phase(phase, report);
+        let mut prepared = Box::pin(completion.wait());
+        // The guest can still send requests.
+        for _ in 0..10 {
+            node.send(READ).await;
+        }
+        // The worker finds them soon.
+        PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(10))
+            .await;
+        assert!((&mut prepared).now_or_never().is_none());
+        assert_eq!(node.disk.executed.lock().len(), 10);
+
+        // Now, all of them end at once.
+        node.disk.allow(READ);
+        prepared.await.unwrap();
+        let mut completed = Vec::new();
+        for _ in 0..20 {
+            completed.push(node.receive(READ).await);
+        }
+        completed.sort_unstable();
+        assert!(completed.into_iter().eq(1..=20));
+        assert_eq!(node.disk.executed.lock().len(), 20);
     }
 }

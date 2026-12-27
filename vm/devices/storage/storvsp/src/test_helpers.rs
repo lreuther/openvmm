@@ -34,6 +34,7 @@ use vmbus_ring as ring;
 use vmbus_ring::FlatRingMem;
 use vmbus_ring::OutgoingPacketType;
 use vmbus_ring::PAGE_SIZE;
+use vmcore::migration::RequestLimit;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
@@ -87,6 +88,7 @@ impl TestWorker {
                     ready: Default::default(),
                 }),
                 None,
+                RequestLimit::new(1).queue(0),
             )
             .unwrap();
             task_control::StopTask::run_unstoppable(async |stop| {

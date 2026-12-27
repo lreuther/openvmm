@@ -42,6 +42,7 @@ use crate::vm::PassEstimate;
 use crate::vm::TrackingError;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
+use mesh::CancelContext;
 use migration_transport::Channel;
 use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
@@ -60,10 +61,17 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::FinalQuery;
 use vmcore::migration::PendingIoAfterStop;
+
+/// How often the source looks whether a pass is useful, as long as the units are not prepared.
+const PACE: Duration = Duration::from_millis(100);
+/// The longest pause between two passes. Without it, a late change of a limit could leave too
+/// much for the last pass.
+const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// The memory of the source, and everything that sends it.
 ///
@@ -87,6 +95,8 @@ pub struct MemorySource<'a> {
     missing: OnceLock<Missing>,
     switches: TestSwitches,
     started: Gate,
+    /// The next pass must not wait any more.
+    hurry: Gate,
     is_sent: AtomicBool,
     /// The VM can change its memory again.
     vm_returns: AtomicBool,
@@ -162,6 +172,7 @@ impl<'a> MemorySource<'a> {
             missing: OnceLock::new(),
             switches: TestSwitches::from_environment(),
             started: Default::default(),
+            hurry: Default::default(),
             is_sent: AtomicBool::new(false),
             vm_returns: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -238,7 +249,10 @@ impl<'a> MemorySource<'a> {
     /// Sends the memory that has changed. Completes when the destination has written
     /// it, and says how much is left.
     pub async fn pass(&self, paced: bool) -> Result<SourceEvent, MigrationError> {
-        // PHASE 3: a paced pass waits until there are enough changes.
+        if paced {
+            let wait = self.wait_for_changes();
+            self.timeline.time("wait for changes", wait).await?;
+        }
         let start = Instant::now();
         let pass = self.new_pass(PassKind::Changes);
         let (number, expected) = {
@@ -301,8 +315,36 @@ impl<'a> MemorySource<'a> {
         })
     }
 
+    /// Waits until a pass is useful, or until nothing prevents the end of the last one.
+    ///
+    /// The units are not prepared yet. Until then, passes without a pause would only use the
+    /// network and the processors.
+    async fn wait_for_changes(&self) -> Result<(), MigrationError> {
+        self.state.lock().phase = Phase::Starting { ends: false };
+        let start = Instant::now();
+        loop {
+            let mut limit = CancelContext::new().with_timeout(PACE);
+            let hurry = limit.until_cancelled(self.hurry.wait()).await.is_ok();
+            let expected = self.refresh().await?;
+            let mut state = self.state.lock();
+            state.expected = expected;
+            if hurry
+                || start.elapsed() >= MAX_PAUSE
+                || state.readiness.is_paced_pass_useful(&expected)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// All units are prepared, so the next pass can be the last one.
+    pub fn units_prepared(&self) {
+        self.hurry.open();
+    }
+
     /// Ends the running pass. The pages that are not sent belong to the next one.
     pub fn end_pass(&self) {
+        self.hurry.open();
         let mut state = self.state.lock();
         state.readiness.time_expired();
         match &mut state.phase {

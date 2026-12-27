@@ -436,6 +436,15 @@ fn with_preparation(vm: VmBuilder, on_failure: OnPhaseFailure, behavior: Behavio
     vm
 }
 
+fn without_limit(mut vm: VmBuilder) -> VmBuilder {
+    for (_, contract) in &mut vm.contracts {
+        for phase in &mut contract.phases {
+            phase.limit = Duration::from_secs(1000);
+        }
+    }
+    vm
+}
+
 fn phases(node: &Node, unit: usize) -> Vec<MigrationPhase> {
     let state = node.units.lock();
     let phases = state.phases.iter();
@@ -470,6 +479,27 @@ async fn units_prepare_the_blackout() {
     }
 }
 
+/// As long as a unit is not prepared, the source does not send the same few pages all the time.
+/// It stops the VM as soon as the unit is prepared.
+#[async_test]
+async fn passes_wait_for_the_preparation() {
+    const PREPARATION: Duration = Duration::from_millis(550);
+    let vm = with_preparation(
+        vm_with(0),
+        OnPhaseFailure::Abort,
+        Behavior::Delay(PREPARATION),
+    );
+    let vm = without_limit(vm);
+    let mut nodes = Nodes::start_with(&vm, &vm, |source, _| source.readiness.max_passes = 10);
+    let start = Instant::now();
+    nodes.destination.resume().await.unwrap();
+    assert!(start.elapsed() >= PREPARATION);
+    let timeline = nodes.source.inspect().await;
+    // The second one starts when the unit is prepared.
+    assert_eq!(timeline.matches("memory pass").count(), 2, "{timeline}");
+    nodes.source.transfer().await;
+}
+
 /// The unit decides whether the VM can stop without its preparation.
 #[async_test]
 async fn preparation_that_fails() {
@@ -502,12 +532,7 @@ async fn preparation_that_fails() {
 async fn cancellation_during_the_preparation() {
     let never = Behavior::Block(Arc::new(Gate::default()));
     let vm = with_preparation(vm_with(1), OnPhaseFailure::Continue, never);
-    let mut vm = vm;
-    for (_, contract) in &mut vm.contracts {
-        for phase in &mut contract.phases {
-            phase.limit = Duration::from_secs(1000);
-        }
-    }
+    let vm = without_limit(vm);
     let mut nodes = Nodes::start(&vm);
     while phases(&nodes.source, 1).is_empty() {
         std::thread::yield_now();

@@ -29,6 +29,8 @@ use vmbus_channel::simple::SimpleVmbusDevice;
 use vmbus_channel::simple::offer_simple_device;
 use vmbus_server::VmbusServer;
 use vmbus_server::VmbusServerControl;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -156,6 +158,14 @@ impl<T: 'static + VmbusDevice + ?Sized> StateUnit for &'_ ChannelUnit<T> {
 
     async fn restore(&mut self, state: SavedStateBlob) -> Result<(), RestoreError> {
         self.0.restore(state).await.map_err(RestoreError::Other)
+    }
+
+    async fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) {
+        self.0.enter_migration_phase(phase, report);
     }
 }
 

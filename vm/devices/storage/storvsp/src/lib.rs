@@ -133,7 +133,11 @@ use vmbus_core::protocol::UserDefinedData;
 use vmbus_ring as ring;
 use vmbus_ring::RingMem;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
 use vmcore::migration::PendingIoAfterStop;
+use vmcore::migration::PhaseCompletionReport;
+use vmcore::migration::QueueRequestLimit;
+use vmcore::migration::RequestLimit;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -161,6 +165,7 @@ pub struct StorageDevice {
     max_sub_channel_count: u16,
     protocol: Arc<Protocol>,
     io_queue_depth: u32,
+    request_limit: RequestLimit,
 }
 
 #[derive(Inspect)]
@@ -283,6 +288,7 @@ struct WorkerInner {
     future_pool: Vec<OversizedBox<(), ScsiOpStorage>>,
     channel_control: ChannelControl,
     max_io_queue_depth: usize,
+    limit: QueueRequestLimit,
     stats: WorkerStats,
 }
 
@@ -872,6 +878,7 @@ impl<T: RingMem + 'static> Worker<T> {
         io_queue_depth: u32,
         protocol: Arc<Protocol>,
         force_path_id: Option<u8>,
+        limit: QueueRequestLimit,
     ) -> anyhow::Result<Self> {
         let queue = Queue::new(channel)?;
         let rescan_notification = Arc::new(RescanNotification::default());
@@ -895,6 +902,7 @@ impl<T: RingMem + 'static> Worker<T> {
                 scsi_requests_states: Slab::with_capacity(max_io_queue_depth),
                 channel_control,
                 max_io_queue_depth,
+                limit,
                 future_pool: Vec::new(),
                 full_request_pool: Vec::new(),
                 stats: Default::default(),
@@ -1319,6 +1327,7 @@ impl WorkerInner {
         let mut total_completions = 0;
         let mut total_submissions = 0;
         let poll_mode_queue_depth = self.controller.poll_mode_queue_depth.load(Relaxed) as usize;
+        let max_io_queue_depth = self.limit.requests(self.max_io_queue_depth);
 
         let cancelled = 'processing: loop {
             if let Err(cancelled) = check.check() {
@@ -1370,7 +1379,7 @@ impl WorkerInner {
                 if let Err(cancelled) = check.check() {
                     break 'processing Some(cancelled);
                 }
-                if self.scsi_requests_states.len() >= self.max_io_queue_depth {
+                if self.scsi_requests_states.len() >= max_io_queue_depth {
                     break;
                 }
                 let mut batch = if self.scsi_requests_states.len() < poll_mode_queue_depth {
@@ -1396,7 +1405,7 @@ impl WorkerInner {
 
                 let mut packets = batch.packets();
                 loop {
-                    if self.scsi_requests_states.len() >= self.max_io_queue_depth {
+                    if self.scsi_requests_states.len() >= max_io_queue_depth {
                         break 'outer;
                     }
                     // Wait for enough space for any completion packets that
@@ -1425,6 +1434,8 @@ impl WorkerInner {
                 break None;
             }
         };
+
+        self.limit.set_in_progress(self.scsi_requests_states.len());
 
         // Account for completed batches before propagating cancellation.
         if total_submissions != 0 || total_completions != 0 {
@@ -1723,6 +1734,7 @@ impl StorageDevice {
                 ready: Default::default(),
             }),
             io_queue_depth,
+            request_limit: RequestLimit::new(usize::from(max_sub_channel_count) + 1),
         }
     }
 
@@ -1771,6 +1783,7 @@ impl StorageDevice {
             self.io_queue_depth,
             self.protocol.clone(),
             force_path_id,
+            self.request_limit.queue(channel_index.into()),
         )
         .map_err(RestoreError::Other)?;
 
@@ -1995,8 +2008,13 @@ impl VmbusDevice for StorageDevice {
     fn migration_contract(&self) -> MigrationContract {
         MigrationContract {
             pending_io: PendingIoAfterStop::RepeatedAfterRestore,
+            phases: RequestLimit::phases(),
             ..MigrationContract::saved()
         }
+    }
+
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        self.request_limit.enter_migration_phase(phase, report);
     }
 }
 

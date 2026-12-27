@@ -66,6 +66,8 @@ use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::line_interrupt::LineInterrupt;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 
@@ -965,6 +967,10 @@ impl VirtioPciDevice {
 impl ChangeDeviceState for VirtioPciDevice {
     fn migration_contract(&self) -> MigrationContract {
         self.core.migration_contract.clone()
+    }
+
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        self.core.enter_migration_phase(phase, report);
     }
 
     fn start(&mut self) {

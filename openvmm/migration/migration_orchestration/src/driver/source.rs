@@ -393,6 +393,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.prepare_allowed.open();
                     operations.start(async {
                         tasks.all_prepared().await;
+                        memory.units_prepared();
                         Ok(Completed::Event(SourceEvent::Prepared))
                     });
                 }

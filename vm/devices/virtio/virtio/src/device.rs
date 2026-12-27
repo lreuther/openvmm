@@ -15,6 +15,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 
 /// An equality token for a device's guest-visible configuration, not an ordered
 /// counter. The default token denotes fixed configuration.
@@ -191,6 +193,15 @@ pub trait VirtioDevice: InspectMut + Send {
         MigrationContract::default()
     }
 
+    /// Enters a phase of a live migration that the contract of the device names.
+    ///
+    /// The guest can run, and use the queues. This must not wait. The device reports later
+    /// that it has reached the goal of the phase.
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        let _ = phase;
+        report.report_success();
+    }
+
     /// Whether the device supports save/restore.
     ///
     /// Devices that return `false` will cause the transport's `save()` to
@@ -269,6 +280,9 @@ pub trait DynVirtioDevice: InspectMut + Send {
 
     /// Describes how the device behaves in a live migration.
     fn migration_contract(&self) -> MigrationContract;
+
+    /// Enters a phase of a live migration.
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport);
 
     /// Whether the device supports save/restore.
     fn supports_save_restore(&self) -> bool;
@@ -358,6 +372,10 @@ impl<T: VirtioDevice> DynVirtioDevice for T {
 
     fn migration_contract(&self) -> MigrationContract {
         VirtioDevice::migration_contract(self)
+    }
+
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        VirtioDevice::enter_migration_phase(self, phase, report)
     }
 
     fn supports_save_restore(&self) -> bool {

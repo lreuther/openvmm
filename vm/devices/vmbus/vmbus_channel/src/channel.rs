@@ -39,6 +39,8 @@ use tracing::instrument;
 use vmbus_core::protocol::GpadlId;
 use vmbus_ring::gparange::MultiPagedRangeBuf;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::notify::Notify;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
@@ -64,6 +66,15 @@ pub trait VmbusDevice: Send + Any + InspectMut {
     /// The result must not change. The default prevents the migration of the VM.
     fn migration_contract(&self) -> MigrationContract {
         MigrationContract::default()
+    }
+
+    /// Enters a phase of a live migration that the contract of the device names.
+    ///
+    /// The guest can run, and use the channels. This must not wait. The device reports later
+    /// that it has reached the goal of the phase.
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        let _ = phase;
+        report.report_success();
     }
 
     /// Installs resources used by the device.
@@ -201,6 +212,9 @@ enum StateRequest {
     /// Must be stopped.
     Restore(FailableRpc<SavedStateBlob, ()>),
 
+    /// Enter a phase of a live migration.
+    EnterMigrationPhase(MigrationPhase, PhaseCompletionReport),
+
     /// Inspect state.
     Inspect(inspect::Deferred),
 }
@@ -281,6 +295,12 @@ impl ChannelHandle<dyn VmbusDevice> {
 }
 
 impl<T: 'static + VmbusDevice + ?Sized> ChannelHandle<T> {
+    /// Lets the device enter a phase of a live migration. Does not wait for it.
+    pub fn enter_migration_phase(&self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        let request = StateRequest::EnterMigrationPhase(phase, report);
+        self.0.state_req.send(request);
+    }
+
     /// Starts the device.
     pub fn start(&self) {
         self.0.start()
@@ -757,6 +777,9 @@ impl Device {
                     anyhow::Ok(())
                 })
                 .await;
+            }
+            StateRequest::EnterMigrationPhase(phase, report) => {
+                channel.enter_migration_phase(phase, report);
             }
             StateRequest::Inspect(deferred) => {
                 deferred.inspect(&mut *channel);

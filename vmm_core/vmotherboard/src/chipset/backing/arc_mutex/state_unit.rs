@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Waker;
 use vmcore::device_state::InputGateWait;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -101,6 +103,7 @@ trait DynDevice: InspectMut + Send {
     async fn stop(&mut self);
     fn quiesce_input(&mut self) -> InputGateWait;
     fn resume_input(&mut self) -> InputGateWait;
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport);
     async fn reset(&mut self);
     fn poll_device(&mut self, cx: &mut Context<'_>);
     async fn save(&mut self) -> Result<SavedStateBlob, SaveError>;
@@ -121,6 +124,9 @@ impl<T: VmmChipsetDevice> DynDevice for T {
     }
     fn resume_input(&mut self) -> InputGateWait {
         vmcore::device_state::ChangeDeviceState::resume_input(self)
+    }
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        vmcore::device_state::ChangeDeviceState::enter_migration_phase(self, phase, report)
     }
 
     async fn reset(&mut self) {
@@ -274,6 +280,15 @@ impl StateUnit for ArcMutexChipsetDeviceUnit {
     async fn resume_input(&mut self) -> anyhow::Result<()> {
         let wait = self.device.lock().resume_input();
         self.wait_for_input_gate(wait).await
+    }
+
+    // The vCPUs can run here, too, so the device stays open.
+    async fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) {
+        self.device.lock().enter_migration_phase(phase, report);
     }
 
     async fn reset(&mut self) -> anyhow::Result<()> {
