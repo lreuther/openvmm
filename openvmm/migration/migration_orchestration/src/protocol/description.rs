@@ -337,11 +337,12 @@ impl VmDescription {
         comparison
     }
 
-    fn differences(
-        &self,
-        destination: &Self,
+    fn differences<'a>(
+        &'a self,
+        destination: &'a Self,
         post_copy: &PostCopySupport,
     ) -> Vec<MigrationErrorItem> {
+        const MISSING: &str = "missing";
         let mut items = Vec::new();
         let mut compare = |name: &str, source: String, destination: String| {
             if source != destination {
@@ -376,6 +377,18 @@ impl VmDescription {
         compare("guest memory", ram(self), ram(destination));
         let ports = |vm: &Self| format!("{:?}", vm.settings.serial_ports);
         compare("serial ports", ports(self), ports(destination));
+        let hardware = |vm: &'a Self| {
+            let items = vm.settings.hardware.iter();
+            items.map(|(name, value)| (name.as_str(), value.as_str()))
+        };
+        let mut other = hardware(destination).collect::<BTreeMap<_, _>>();
+        for (name, value) in hardware(self) {
+            let destination = other.remove(name).unwrap_or(MISSING);
+            compare(name, value.into(), destination.into());
+        }
+        for (name, value) in other {
+            compare(name, MISSING.into(), value.into());
+        }
         let mut missing = destination.unit_positions();
         for unit in &self.units {
             match missing.remove(unit.name.as_str()) {
@@ -432,6 +445,7 @@ mod tests {
             hyperv_enlightenments: true,
             vmbus: true,
             serial_ports: vec![0],
+            hardware: vec![("boot".into(), "UEFI".into())],
         };
         VmDescription {
             architecture: "x86_64".into(),

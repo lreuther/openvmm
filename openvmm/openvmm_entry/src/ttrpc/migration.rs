@@ -6,6 +6,7 @@
 use super::Code;
 use super::ResourceRegistry;
 use super::Status;
+use super::guest_hardware;
 use super::host_resources;
 use crate::vm_controller::migration::MigrationUpdate;
 use anyhow::Context as _;
@@ -228,8 +229,10 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         windows_options: _,
         hvsocket_config,
         numa_config,
-        pcie,
+        // `unsupported_pcie` checks it.
+        pcie: _,
         guest_power_actions: _,
+        // `guest_hardware` compares it.
         smbios_config: _,
         crash_dump_path: _,
         iommufds,
@@ -238,37 +241,40 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         isolation_config,
         nested_virt,
         vmgs,
-        guest_watchdog,
+        guest_watchdog: _,
     } = config;
     let vmservice::DevicesConfig {
-        scsi_disks,
+        scsi_disks: _,
         vpmem_disks,
-        nic_config,
+        // `unsupported_adapters` checks them.
+        nic_config: _,
         windows_device,
         virtiofs_config,
         virtio_consoles,
     } = &devices_config.clone().unwrap_or_default();
-    // PHASE 3: accept these VMs always.
-    let accepts_devices = std::env::var("OPENVMM_MIGRATION_TEST")
-        .is_ok_and(|switches| switches.split(',').any(|switch| switch == "devices"));
     let isolated = isolation_config.as_ref().is_some_and(|config| {
         !matches!(
             config.isolation_type,
             Some(vmservice::isolation_config::IsolationType::None(_))
         )
     });
-    let supported_boot = match boot_config {
-        Some(vmservice::vm_config::BootConfig::DirectBoot(_)) => true,
-        Some(vmservice::vm_config::BootConfig::Uefi(_)) => accepts_devices,
-        _ => false,
-    };
+    use vmservice::vm_config::BootConfig;
+    let supported_boot = matches!(
+        boot_config,
+        Some(BootConfig::DirectBoot(_) | BootConfig::Uefi(_))
+    );
     let backing_file = memory_config
         .as_ref()
         .and_then(|config| config.backing_file_path.as_deref())
         .is_some_and(|path| !path.is_empty());
+    // A destination does not use this, but its client learns now that the value is wrong.
+    let unknown_provision_condition = vmgs.as_ref().is_some_and(|vmgs| {
+        let condition = vmgs.provision_condition;
+        vmservice::vmgs_config::ProvisionCondition::from_i32(condition).is_none()
+    });
     let mut error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
     for (used, field, name) in [
-        (!supported_boot, "boot_config", "only direct boot"),
+        (!supported_boot, "boot_config", "only direct boot and UEFI"),
         (memory_config.is_none(), "memory_config", "a missing value"),
         (
             backing_file,
@@ -277,19 +283,9 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         ),
         (numa_config.is_some(), "numa_config", "NUMA"),
         (
-            !scsi_disks.is_empty() && !accepts_devices,
-            "devices_config.scsi_disks",
-            "disks",
-        ),
-        (
             !vpmem_disks.is_empty(),
             "devices_config.vpmem_disks",
-            "disks",
-        ),
-        (
-            !nic_config.is_empty() && !accepts_devices,
-            "devices_config.nic_config",
-            "network adapters",
+            "persistent memory",
         ),
         (
             !windows_device.is_empty(),
@@ -307,20 +303,18 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             "virtio consoles",
         ),
         (hvsocket_config.is_some(), "hvsocket_config", "hvsocket"),
-        (pcie.is_some() && !accepts_devices, "pcie", "PCIe"),
         (!iommufds.is_empty(), "iommufds", "iommufd contexts"),
         (isolated, "isolation_config", "isolation"),
         (*nested_virt, "nested_virt", "nested virtualization"),
-        (vmgs.is_some() && !accepts_devices, "vmgs", "a VMGS file"),
         (
-            vmgs.is_some() && accepts_devices && host_resources::vmgs_file(config).is_none(),
+            vmgs.is_some() && host_resources::vmgs_file(config).is_none(),
             "vmgs.backend",
-            "a VMGS file in memory",
+            "a VMGS file without a path",
         ),
         (
-            *guest_watchdog && !accepts_devices,
-            "guest_watchdog",
-            "a guest watchdog",
+            unknown_provision_condition,
+            "vmgs.provision_condition",
+            "an unknown value",
         ),
     ] {
         if used {
@@ -331,10 +325,8 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             error = error.with(Item::new(field, text));
         }
     }
-    if accepts_devices {
-        error.items.extend(unsupported_pcie(config));
-        error.items.extend(unsupported_adapters(config));
-    }
+    error.items.extend(unsupported_pcie(config));
+    error.items.extend(unsupported_adapters(config));
     if !error.items.is_empty() {
         return Err(error);
     }
@@ -353,6 +345,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         hyperv_enlightenments: !disable_hv,
         vmbus: !disable_vmbus,
         serial_ports,
+        hardware: guest_hardware::describe(config),
     })
 }
 
@@ -1338,6 +1331,7 @@ mod tests {
     use pal_async::async_test;
     use pal_async::task::Spawn;
     use pal_async::task::Task;
+    use std::collections::BTreeSet;
     use test_with_tracing::test;
 
     #[test]
@@ -1381,6 +1375,18 @@ mod tests {
         fn devices(config: &mut vmservice::VmConfig) -> &mut vmservice::DevicesConfig {
             config.devices_config.get_or_insert_default()
         }
+        fn vmgs(source: vmservice::file_disk::Source) -> vmservice::VmgsConfig {
+            let file = vmservice::FileDisk {
+                source: Some(source),
+                ..Default::default()
+            };
+            vmservice::VmgsConfig {
+                backend: Some(vmservice::DiskBackend {
+                    kind: Some(vmservice::disk_backend::Kind::File(file)),
+                }),
+                ..Default::default()
+            }
+        }
         let changes: &[(&str, Change)] = &[
             ("boot_config", |c| c.boot_config = None),
             ("memory_config", |c| c.memory_config = None),
@@ -1389,14 +1395,15 @@ mod tests {
                 memory.backing_file_path = Some("file".into());
             }),
             ("numa_config", |c| c.numa_config = Some(Default::default())),
-            ("devices_config.scsi_disks", |c| {
-                devices(c).scsi_disks.push(Default::default());
-            }),
             ("devices_config.vpmem_disks", |c| {
                 devices(c).vpmem_disks.push(Default::default());
             }),
-            ("devices_config.nic_config", |c| {
-                devices(c).nic_config.push(Default::default());
+            ("net/user-mode", |c| {
+                devices(c).nic_config.push(vmservice::NicConfig {
+                    nic_id: "user-mode".into(),
+                    backend: Some(vmservice::nic_config::Backend::Consomme(Default::default())),
+                    ..Default::default()
+                });
             }),
             ("devices_config.windows_device", |c| {
                 devices(c).windows_device.push(Default::default());
@@ -1410,7 +1417,10 @@ mod tests {
             ("hvsocket_config", |c| {
                 c.hvsocket_config = Some(Default::default());
             }),
-            ("pcie", |c| c.pcie = Some(Default::default())),
+            ("pcie.generic_initiators", |c| {
+                let pcie = c.pcie.get_or_insert_default();
+                pcie.generic_initiators.push(Default::default());
+            }),
             ("iommufds", |c| c.iommufds.push(Default::default())),
             ("isolation_config", |c| {
                 use vmservice::isolation_config::IsolationType;
@@ -1419,8 +1429,18 @@ mod tests {
                 });
             }),
             ("nested_virt", |c| c.nested_virt = true),
-            ("vmgs", |c| c.vmgs = Some(Default::default())),
-            ("guest_watchdog", |c| c.guest_watchdog = true),
+            ("vmgs.backend", |c| c.vmgs = Some(Default::default())),
+            ("vmgs.backend", |c| {
+                let source = vmservice::file_disk::Source::ResourceName("name".into());
+                c.vmgs = Some(vmgs(source));
+            }),
+            ("vmgs.provision_condition", |c| {
+                let source = vmservice::file_disk::Source::Path("file".into());
+                c.vmgs = Some(vmservice::VmgsConfig {
+                    provision_condition: 100,
+                    ..vmgs(source)
+                });
+            }),
         ];
         if check_supported().is_err() {
             return;
@@ -1434,11 +1454,19 @@ mod tests {
         }
         // All of them are reported together.
         let mut config = supported_config();
-        for (_, change) in changes.iter().filter(|(name, _)| *name != "memory_config") {
+        let changes = changes.iter().filter(|(name, _)| *name != "memory_config");
+        let mut names = BTreeSet::new();
+        for (name, change) in changes {
             change(&mut config);
+            names.insert(*name);
         }
+        // The last VMGS file has a path.
+        names.remove("vmgs.backend");
         let error = vm_settings(&config).unwrap_err();
-        assert_eq!(error.items.len(), changes.len() - 1);
+        assert_eq!(
+            item_names(&error).into_iter().collect::<BTreeSet<_>>(),
+            names
+        );
 
         // Needs a hypervisor, which the test computer may not have.
         match vm_settings(&supported_config()) {
@@ -2258,6 +2286,7 @@ mod tests {
                 hyperv_enlightenments: true,
                 vmbus: true,
                 serial_ports: Vec::new(),
+                hardware: Vec::new(),
             });
             let registry = service.registry.clone();
             let task = driver.spawn("service", async move {

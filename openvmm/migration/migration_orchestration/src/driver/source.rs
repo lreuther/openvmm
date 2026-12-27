@@ -647,10 +647,10 @@ impl SourceIo {
         fingerprints: impl FnOnce() -> Vec<Vec<u8>>,
     ) -> ControlMessage {
         match message {
-            ToDestination::Description => ControlMessage::Description(VmDescription {
+            ToDestination::Description => ControlMessage::Description(Box::new(VmDescription {
                 resources: self.resources.lock().clone(),
                 ..self.description.clone()
-            }),
+            })),
             ToDestination::Selection => ControlMessage::Selection(Selection {
                 features: self.description.required_features.clone(),
                 channels: data_channels(

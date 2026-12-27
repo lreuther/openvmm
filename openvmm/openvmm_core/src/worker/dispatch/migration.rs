@@ -372,6 +372,31 @@ fn hand_over(
     (session, migrated)
 }
 
+/// Returns the names and the values of what the client only knows in parts: where the guest finds
+/// its devices. The state units do not contain this.
+fn address_map(
+    chipset: &ChipsetMmioRanges,
+    virtio: &[VirtioMmioResource],
+    bridges: &[PcieHostBridge],
+) -> Vec<(String, String)> {
+    let mut items = vec![(
+        "chipset MMIO".into(),
+        format!("{}, {}", chipset.low, chipset.high),
+    )];
+    items.extend(virtio.iter().enumerate().map(|(index, device)| {
+        let value = format!("{:#x}, interrupt {}", device.base, device.gsi);
+        (format!("virtio device {index}"), value)
+    }));
+    items.extend(bridges.iter().map(|bridge| {
+        let value = format!(
+            "configuration space {}, low MMIO {}, high MMIO {}",
+            bridge.ecam_range, bridge.low_mmio, bridge.high_mmio
+        );
+        (format!("PCIe host bridge {}", bridge.index), value)
+    }));
+    items
+}
+
 fn ram(vm: &LoadedVm) -> Vec<MemoryRange> {
     let ram = vm.inner.mem_layout.ram().iter().map(|ram| ram.range);
     ram.collect()
@@ -585,6 +610,11 @@ impl Migration {
             )
             .with(item.values("0", passes)));
         }
+        params.request.settings.hardware.extend(address_map(
+            &vm.inner.chipset_mmio,
+            &vm.inner.virtio_mmio_devices,
+            &vm.inner.pcie_host_bridges,
+        ));
         let id = params.request.migration_id.clone();
         let (request_send, requests) = mesh::channel();
         let (events, event_recv) = mesh::channel();

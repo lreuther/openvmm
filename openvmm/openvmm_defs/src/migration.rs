@@ -129,6 +129,10 @@ pub struct VmSettings {
     /// The COM ports that are connected.
     #[mesh(4)]
     pub serial_ports: Vec<u32>,
+    /// The names and the values of what else the guest sees of its hardware, for example
+    /// where a device is. The worker adds the addresses.
+    #[mesh(5)]
+    pub hardware: Vec<(String, String)>,
 }
 
 /// Starts an attempt. The box keeps other messages to the worker small.

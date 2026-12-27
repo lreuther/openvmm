@@ -13,6 +13,7 @@
 // `resource_transport`.
 #[cfg(unix)]
 mod fd_passing;
+mod guest_hardware;
 #[cfg(windows)]
 mod handle_passing;
 mod host_resources;
@@ -3945,6 +3946,10 @@ async fn build_virtio_blk(
     let backend = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?;
     // Nobody can open a registered disk again.
     let new_resource = new_resource.filter(|_| matches!(backend, DeviceDiskBackend::Open { .. }));
+    // A destination opens the disk later, and would only fail then.
+    if let DeviceDiskBackend::Open { exclusive_lock, .. } = backend {
+        file_lock(exclusive_lock, read_only)?;
+    }
     let open = backend.into_resource(read_only, registry);
     let disk = match new_resource {
         Some((name, resources)) => resources.disk(name, None, open).await?,
@@ -6746,6 +6751,33 @@ mod tests {
             }),
             read_only: true,
             serial: Some("snp-block".into()),
+        }
+    }
+
+    /// A destination does not open its disks, but it must not accept what it cannot open later.
+    #[pal_async::async_test]
+    async fn destination_checks_the_lock_of_a_disk() {
+        for (read_only, valid) in [(false, true), (true, false)] {
+            let mut disk = file_blk("missing.raw", false);
+            disk.read_only = read_only;
+            match disk.backend.as_mut().unwrap().kind.as_mut().unwrap() {
+                vmservice::disk_backend::Kind::File(file) => file.exclusive_lock = true,
+                _ => unreachable!(),
+            }
+            let destination = vmservice::MigrationDestinationConfig {
+                disks: vec![vmservice::DiskProperties {
+                    disk_name: "pcie/disk".into(),
+                    ..Default::default()
+                }],
+            };
+            let Ok(mut resources) = NewResources::destination(destination, &Default::default())
+            else {
+                panic!("the description of the disk is valid");
+            };
+            let registry = ResourceRegistry::default();
+            let new_resource = Some(("pcie/disk".into(), &mut resources));
+            let result = build_virtio_blk(disk, &registry, new_resource).await;
+            assert_eq!(result.is_ok(), valid, "{:?}", result.err());
         }
     }
 

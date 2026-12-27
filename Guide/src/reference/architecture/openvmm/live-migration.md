@@ -21,15 +21,25 @@ These components take part on each node:
 
 | Setting | Supported |
 | --- | --- |
-| Boot | Linux direct boot |
+| Boot | Linux direct boot, or UEFI. The variables of UEFI can be in a VMGS file |
 | Memory | Fixed size, without a backing file or a NUMA configuration |
-| Devices | The built-in devices, and COM ports on a local socket |
+| Disks | SCSI disks, and `virtio-blk` with a PCIe port: raw files, VHD1 files with a fixed size, block devices, and physical disks. A disk must not support persistent reservations |
+| Network adapters | VMBus adapters, and `virtio-net` with a PCIe port. On Linux also `virtio-net` without a PCIe port. The backend is a persistent TAP device or a port of a Hyper-V switch |
+| Serial ports | COM ports on a local socket or a named pipe |
+| Other devices | The built-in devices, the guest watchdog, and PCIe ports and switches without an IOMMU |
 | Hosts | x86-64, Windows or Linux. Both nodes need the same hypervisor and the same build of OpenVMM |
 
 OpenVMM rejects everything else with the reason `UNSUPPORTED_VM`, and names each
-unsupported setting. This includes disks, network adapters, PCIe and isolation.
-A VM whose devices or memory size changed after its creation cannot migrate
+unsupported setting. This includes isolation, NVMe, a TPM, file shares, and the user-mode
+network. A VM whose devices or memory size changed after its creation cannot migrate
 either.
+
+OpenVMM must be able to open each file and each network device by its name. A disk or a TAP
+device that the client has opened and passed to OpenVMM cannot move.
+
+Both nodes compare the hardware of the VM while it still runs: its state units, disks,
+network adapters, PCIe topology, MMIO addresses, SMBIOS strings, and type of boot. An attempt
+with a difference ends with `INCOMPATIBLE`, and names it.
 
 Each node also checks the VM that exists, and not only its configuration. All
 components must be on a list, because the migration has to know who writes the
@@ -68,7 +78,7 @@ sequenceDiagram
         S-->>C: OWNERSHIP_TRANSFER_READY
         S->>D: Ready
         D-->>C: OWNERSHIP_TRANSFER_READY
-        Note over C: Transfers the ownership<br/>of shared resources
+        Note over C: Can change what belongs to<br/>a node, such as network routes
         C->>D: FinalizeMigration(RESUME)
     end
     Note over D: Restores and runs the VM
@@ -82,12 +92,11 @@ The source sends the memory [while the VM runs](#memory-passes), and stops the V
 only for the rest. The clock of the guest stands still while the VM does not run,
 so the guest should use NTP.
 
-The source gives up the VM as soon as its state is saved and its devices do not
-use any external resource. The transfer of the memory can still be in progress
-then. The client can therefore transfer the ownership of shared resources, such
-as storage, while the memory moves. It can also send `RESUME` earlier. The
-destination runs the VM when it has received everything, and the source has given
-up the VM.
+The source gives up the VM as soon as its state is saved and it has closed all
+[external resources](#external-resources). The transfer of the memory can still be in
+progress then. The client can therefore reconfigure what belongs to a node, such as network
+routes, while the memory moves. It can also send `RESUME` earlier. The destination runs the
+VM when it has received everything, and the source has given up the VM.
 
 The nodes do not need the client during the transfer. A client that lost its
 connection connects again, and continues with the migration ID.
@@ -103,6 +112,76 @@ therefore delays only the units that depend on it.
 
 If the migration fails before the source has given up the VM, each unit undoes
 its own steps, and the VM continues on the source.
+
+### External resources
+
+Only one node can use a disk, a VMGS file, a network device, or a serial port at a time.
+OpenVMM moves them with the VM. The devices do not notice this.
+
+```mermaid
+sequenceDiagram
+    participant S as Source
+    participant R as Disk
+    participant D as Destination
+    Note over S: Stops the VM, and waits<br/>for its last requests
+    S->>R: Writes cached data, and closes the disk
+    S->>D: Ready, with what the source has left
+    Note over D: The client sends RESUME
+    D->>R: Opens the disk, and compares it
+    Note over D: Runs the VM
+```
+
+**What you must prepare:**
+
+| Resource | Preparation |
+| --- | --- |
+| Disk | Put it on storage that both hosts can access. The path can be different on each node. Read the properties of all disks from the source with `PropertiesVM`, and pass them to `CreateVM` of the destination. The destination needs them to describe the disks before it can open them |
+| VMGS file | The same, but without properties |
+| TAP device | Create a persistent one on each host, and connect it to the network. A device that is not persistent would disappear when OpenVMM closes it |
+| Switch port | Create one on each host. OpenVMM uses the one of the destination only after `RESUME`, so an error in its ID appears late |
+| Serial port | Nothing. The client of the console must connect again on the destination. To lose no output, set `connect`, and wait for the connection of OpenVMM |
+
+**The adapters keep their MAC addresses.** The client passes the same address to `CreateVM` on
+both nodes. Both nodes compare it, and the attempt ends with `INCOMPATIBLE` if it differs.
+
+**A destination opens nothing before `RESUME`,** except for its own TAP devices. It reads
+their properties when the VM is created, and closes them again. It never formats or empties a
+file, so `create_size_bytes` is not allowed.
+
+**The storage must show a change of one host immediately on the other one.** OpenVMM writes all
+cached data before it closes a disk. The operating system of the destination must not have
+older data in its cache. OpenVMM opens a file only after the source has closed it, which is
+sufficient for NFS with its default settings. SMB and cluster file systems are not tested yet.
+
+```admonish warning
+Only use `exclusive_lock` if the storage supports file locks, and always use it if it does.
+Without a lock, nothing prevents that two VMs use the same disk, which destroys its content.
+OpenVMM always locks a VMGS file if the file system supports this. It only writes a warning
+otherwise.
+```
+
+**Each resource is checked** when a node opens it: the size of a disk, the content of a VMGS
+file, and the properties of a network device. If a check fails, `RESUME` fails with
+`RESOURCE_UNAVAILABLE`, and names the resource.
+
+**If the VM returns to the source,** the source opens all resources again before the VM
+continues. If this fails, the VM stays stopped, and the source waits for `FinalizeMigration`
+with the reason `RESOURCE_UNAVAILABLE`. Repair the resource, and send `RESUME` again.
+
+**The network learns the new location of the VM** after the VM runs. OpenVMM sends five RARP
+requests with the address of each adapter in the first 350 ms. Without them, the switches would
+continue to send packets to the source until the guest sends something.
+
+**A serial port never stops a migration.** If it cannot be opened, the VM continues without it,
+and the log contains a warning.
+
+**An attempt starts when the current requests to the disks have ended.** From then on, OpenVMM
+tracks each request, so that it can close the disks later. If a request needs longer than the
+step timeout, the attempt ends with `RESOURCE_UNAVAILABLE` while the VM runs.
+
+**Before the VM stops,** the devices finish their requests to the disks: a disk controller or a
+`virtio-blk` queue only starts 4 requests at the same time. The guest can be slower for this
+time, which is a few hundred milliseconds in most cases, and 10 seconds at most.
 
 ### Memory passes
 
@@ -341,7 +420,8 @@ on the other one. OpenVMM reports reliable facts, and the client decides.
 
 ```admonish danger
 OpenVMM cannot enforce the last two rules. A client that resumes both nodes runs
-the VM twice, which corrupts everything that the VM shares, such as its storage.
+the VM twice, which corrupts everything that the VM shares, such as its storage. A disk with
+`exclusive_lock` is protected: the second VM cannot open it.
 ```
 
 After the transfer, the client acts like this:

@@ -13,9 +13,9 @@ use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::create_disk_type;
 
 const DISK_SIZE: u64 = 8 << 20;
-const SWITCHES: &str = "devices,slow_disks";
+const SWITCHES: &str = "slow_disks";
 /// The disk that some tests change.
-const RAW: &str = "scsi.img";
+pub(super) const RAW: &str = "scsi.img";
 
 fn scsi_disk(lun: u32, path: &Path, read_only: bool) -> vmservice::ScsiDisk {
     vmservice::ScsiDisk {
@@ -45,7 +45,7 @@ fn virtio_disk(path: &Path, read_only: bool) -> vmservice::virtio_device::Kind {
 }
 
 /// A disk of each type.
-fn disks(folder: &Path) -> anyhow::Result<Devices> {
+pub(super) fn disks(folder: &Path) -> anyhow::Result<Devices> {
     let create = |name: &str| {
         let path = folder.join(name);
         create_disk_type(&path, DISK_SIZE, OpenDiskOptions::default())?;
@@ -91,13 +91,13 @@ impl Lab {
     }
 
     /// Starts to write to all disks.
-    async fn start_disk_load(&self) -> anyhow::Result<()> {
+    pub(super) async fn start_disk_load(&self) -> anyhow::Result<()> {
         self.source.console.command("disk-load")?;
         self.check_disk_load(&self.source).await
     }
 
     /// Waits until the guest has checked each part of each disk again.
-    async fn check_disk_load(&self, node: &Node) -> anyhow::Result<()> {
+    pub(super) async fn check_disk_load(&self, node: &Node) -> anyhow::Result<()> {
         // There are 12 parts, and one can be faster than another one.
         const CHECKS: usize = 50;
         let count = |text: &str| text.matches("disk done").count();
@@ -148,13 +148,7 @@ impl Lab {
     }
 }
 
-lab_test!(
-    migration_disks,
-    Protocol::Grpc,
-    MULTI_PROCESS,
-    "devices",
-    disks
-);
+lab_test!(migration_disks, Protocol::Grpc, MULTI_PROCESS, "", disks);
 async fn migration_disks(lab: Lab) -> anyhow::Result<()> {
     lab.move_with_disks().await
 }
@@ -254,7 +248,7 @@ lab_test!(
     migration_disk_changes_size,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     disks
 );
 /// Something else changes the size of a disk. The guest never notices this.
@@ -302,11 +296,42 @@ async fn migration_disk_changes_size(lab: Lab) -> anyhow::Result<()> {
     lab.quit().await
 }
 
+fn client_disk(folder: &Path) -> anyhow::Result<Devices> {
+    let path = folder.join(RAW);
+    create_disk_type(&path, DISK_SIZE, OpenDiskOptions::default())?;
+    Ok(Devices {
+        client_disks: vec![path],
+        ..Default::default()
+    })
+}
+
+lab_test!(
+    migration_client_moves_disk,
+    Protocol::Grpc,
+    MULTI_PROCESS,
+    SWITCHES,
+    client_disk
+);
+/// The sample client of the source describes the disk to the other one.
+async fn migration_client_moves_disk(mut lab: Lab) -> anyhow::Result<()> {
+    lab.start_disk_load().await?;
+    for _ in 0..2 {
+        let verdicts = lab.run_clients(async |relay| {
+            relay.proceed();
+            Ok(())
+        });
+        assert_eq!(verdicts.await?, [Verdict::Done; 2]);
+        lab.check_disk_load(&lab.destination).await?;
+        lab.swap();
+    }
+    lab.quit().await
+}
+
 lab_test!(
     migration_disk_requirements,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     disks
 );
 /// The destination cannot find out by itself what the guest sees.

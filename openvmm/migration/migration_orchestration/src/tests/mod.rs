@@ -147,6 +147,7 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
                 hyperv_enlightenments: true,
                 vmbus: true,
                 serial_ports: vec![0],
+                hardware: Vec::new(),
             },
             verify_memory_checksums: false,
             verify_received_pages: true,
@@ -402,7 +403,12 @@ async fn set_up_as_source(
     let features = description.required_features.clone();
     send(session, channels, ControlMessage::Offer(PROTOCOL.offer())).await?;
     receive(session, channels, MessageType::PROTOCOL_REPLY).await?;
-    send(session, channels, ControlMessage::Description(description)).await?;
+    send(
+        session,
+        channels,
+        ControlMessage::Description(Box::new(description)),
+    )
+    .await?;
     receive(session, channels, MessageType::VM_AND_FEATURE_COMPARISON).await?;
     let selection = Selection {
         features: features.clone(),

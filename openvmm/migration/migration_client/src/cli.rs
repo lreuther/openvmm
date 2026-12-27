@@ -63,7 +63,7 @@ enum Command {
         #[clap(long, value_name = "ADDRESS:PORT")]
         listen: SocketAddr,
         // The options must be equal to the ones of the source VM, except for the
-        // path of the serial socket.
+        // paths of the files and of the serial socket.
         #[clap(flatten)]
         vm: VmOptions,
         #[clap(flatten)]
@@ -231,6 +231,9 @@ struct VmOptions {
     /// Connect to an existing socket instead, so that the first output is not lost
     #[clap(long, requires = "serial")]
     serial_connect: bool,
+    /// The file of a SCSI disk, which both nodes must be able to open. Can be used several times
+    #[clap(long, value_name = "FILE")]
+    disk: Vec<PathBuf>,
 }
 
 impl VmOptions {
@@ -242,6 +245,15 @@ impl VmOptions {
             anyhow::Ok(text.to_owned())
         };
         let serial = self.serial.as_deref().map(absolute).transpose()?;
+        let disks = (0..).zip(&self.disk).map(|(lun, path)| {
+            anyhow::Ok(vmservice::ScsiDisk {
+                lun,
+                host_path: absolute(path)?,
+                exclusive_lock: true,
+                ..Default::default()
+            })
+        });
+        let scsi_disks = disks.collect::<anyhow::Result<_>>()?;
         Ok(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: self.memory,
@@ -264,6 +276,10 @@ impl VmOptions {
                     socket_path,
                     connect: self.serial_connect,
                 }],
+            }),
+            devices_config: Some(vmservice::DevicesConfig {
+                scsi_disks,
+                ..Default::default()
             }),
             ..Default::default()
         })

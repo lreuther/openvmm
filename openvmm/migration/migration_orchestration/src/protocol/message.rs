@@ -47,7 +47,7 @@ pub enum ControlMessage {
     Offer(ProtocolOffer),
     /// The first message of the destination.
     Reply(ProtocolReply),
-    Description(VmDescription),
+    Description(Box<VmDescription>),
     Comparison(Comparison),
     Selection(Selection),
     /// The destination asks for the time of the source.
@@ -153,7 +153,7 @@ impl ControlMessage {
         data.extend(match self {
             Self::Offer(content) => mesh::payload::encode(content),
             Self::Reply(content) => mesh::payload::encode(content),
-            Self::Description(content) => mesh::payload::encode(content),
+            Self::Description(content) => mesh::payload::encode(*content),
             Self::Comparison(content) => mesh::payload::encode(content),
             Self::Selection(content) => mesh::payload::encode(content),
             Self::ClockRequest(content) => mesh::payload::encode(content),
@@ -176,7 +176,9 @@ impl ControlMessage {
         Ok(match kind {
             MessageType::PROTOCOL_OFFER => Self::Offer(content(kind, data)?),
             MessageType::PROTOCOL_REPLY => Self::Reply(content(kind, data)?),
-            MessageType::VM_AND_FEATURE_DESCRIPTION => Self::Description(content(kind, data)?),
+            MessageType::VM_AND_FEATURE_DESCRIPTION => {
+                Self::Description(Box::new(content(kind, data)?))
+            }
             MessageType::VM_AND_FEATURE_COMPARISON => Self::Comparison(content(kind, data)?),
             MessageType::FEATURE_AND_CHANNEL_SELECTION => Self::Selection(content(kind, data)?),
             MessageType::CLOCK_COMPARISON_REQUEST => Self::ClockRequest(content(kind, data)?),

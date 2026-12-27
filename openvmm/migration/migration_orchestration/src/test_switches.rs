@@ -37,8 +37,6 @@ impl TestSwitches {
                 "no_restore_pages" => switches.no_restore_pages = true,
                 "repeated_pages" => switches.repeated_pages = true,
                 "slow_disks" => switches.slow_disks = true,
-                // PHASE 3: remove this together with the switch of the VM service.
-                "devices" => {}
                 _ => tracing::warn!(name, "unknown test switch in {VARIABLE}"),
             }
         }

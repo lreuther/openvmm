@@ -66,7 +66,7 @@ lab_test!(
     migration_serial_port,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     second_port
 );
 /// The client connects to each node on which the VM runs.
@@ -102,7 +102,7 @@ lab_test!(
     migration_serial_port_returns,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     second_port
 );
 /// The source creates its socket again.

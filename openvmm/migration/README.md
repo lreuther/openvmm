@@ -128,7 +128,7 @@ These tests need more than one computer, so no automated test covers them:
 `migration_client` moves a VM between two OpenVMM processes. One instance runs on
 each node. It shows what a management service has to do:
 
-1. The two instances connect to each other.
+1. The two instances connect to each other. The source describes the disks of its VM.
 2. The destination creates its VM. Both instances establish the connections for
    the migration with `migration_transport_tcp::establish`, and pass them to
    their OpenVMM process.
@@ -158,6 +158,10 @@ migration_client destination --rpc /tmp/b.sock --listen 127.0.0.1:47000 \
     $VM --serial /tmp/b-com1.sock &
 migration_client source --rpc /tmp/a.sock --connect 127.0.0.1:47000
 ```
+
+Add `--disk path/to/disk.img` to `VM` for a VM with a SCSI disk. Both nodes must be able to
+open the file. The client of the source reads the properties of the disks, and passes them to
+the other client.
 
 Both clients print how long the VM did not run. With the option
 `--verify-checksums` of the command `source`, the nodes compare the complete guest

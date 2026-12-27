@@ -358,18 +358,12 @@ impl HostResources {
             };
             this.0.insert(scsi_name(disk.lun), settings);
         }
-        if let Some(vmservice::FileDisk {
-            source: Some(vmservice::file_disk::Source::Path(path)),
-            direct,
-            create_size_bytes: _,
-            exclusive_lock: _,
-        }) = vmgs_file(config)
-        {
+        if let Some((path, file)) = vmgs_file(config) {
             let settings = Settings::Disk {
                 path: path.into(),
                 options: OpenDiskOptions {
                     read_only: false,
-                    direct: *direct,
+                    direct: file.direct,
                     lock: FileLock::IfSupported,
                 },
             };
@@ -399,7 +393,7 @@ impl HostResources {
         let disks = pcie_devices(config).into_iter();
         let disks =
             disks.filter_map(|(port, device)| Some((pcie_name(port), file_disk(device)?.1)));
-        let vmgs = vmgs_file(config).map(|file| (VMGS_NAME.into(), file));
+        let vmgs = vmgs_file(config).map(|(_, file)| (VMGS_NAME.into(), file));
         disks
             .chain(vmgs)
             .filter(|(_, file)| file.create_size_bytes.is_some())
@@ -516,12 +510,16 @@ pub fn switch_port(
     })
 }
 
-/// Returns the VMGS file, unless it is in memory.
-pub fn vmgs_file(config: &vmservice::VmConfig) -> Option<&vmservice::FileDisk> {
+/// Returns the path and the settings of the VMGS file, unless only the client can open it, or it
+/// is in memory.
+pub fn vmgs_file(config: &vmservice::VmConfig) -> Option<(&str, &vmservice::FileDisk)> {
     let backend = config.vmgs.as_ref()?.backend.as_ref()?;
-    match backend.kind.as_ref()? {
-        vmservice::disk_backend::Kind::File(file) => Some(file),
-        _ => None,
+    let vmservice::disk_backend::Kind::File(file) = backend.kind.as_ref()? else {
+        return None;
+    };
+    match file.source.as_ref()? {
+        vmservice::file_disk::Source::Path(path) => Some((path, file)),
+        vmservice::file_disk::Source::ResourceName(_) => None,
     }
 }
 

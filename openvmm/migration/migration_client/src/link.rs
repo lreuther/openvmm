@@ -22,7 +22,7 @@ use serde::Serialize;
 use std::net::SocketAddr;
 
 /// The version of the messages. There is no compatibility between versions.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Distinguishes the link from the connections of a migration, which have a
 /// random token.
@@ -41,6 +41,8 @@ pub enum Message {
         /// The token of the connections for the migration.
         token: [u8; 16],
         connections: u32,
+        /// The disks of the VM. Each one is an encoded `DiskProperties` of the API.
+        disks: Vec<Vec<u8>>,
     },
     /// Destination: the VM exists, and the source can connect.
     Ready,
@@ -147,6 +149,7 @@ mod tests {
                 migration_id: "a \"b\"\n".into(),
                 token: [7; 16],
                 connections: 2,
+                disks: vec![vec![0, 255], Vec::new()],
             },
             Message::Ready,
             Message::Started,
