@@ -6466,6 +6466,10 @@ dependencies = [
  "cxl_spec",
  "debug_ptr",
  "disk_backend",
+ "disk_backend_resources",
+ "disk_detachable",
+ "disk_prwrap",
+ "disklayer_ram",
  "fdt",
  "firmware_pcat",
  "firmware_uefi_resources",
@@ -6554,6 +6558,7 @@ name = "openvmm_defs"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "disk_backend_resources",
  "floppy_resources",
  "framebuffer",
  "get_resources",
@@ -6752,6 +6757,7 @@ dependencies = [
  "hypervisor_resources",
  "libc",
  "mesh",
+ "nix 0.30.1",
  "openvmm_defs",
  "pal_async",
  "sparse_mmap",

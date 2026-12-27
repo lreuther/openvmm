@@ -18,6 +18,8 @@ use self::device_removal::VPCI_EJECT_GRACE_PERIOD;
 use self::device_removal::VpciEjectResult;
 use self::device_removal::can_run_during_device_removal;
 use self::device_removal::wait_for_vpci_eject;
+use super::external_resources::DetachableDiskResolver;
+use super::external_resources::HostResources;
 use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
@@ -46,6 +48,7 @@ use cxl_spec::CXL_COMPONENT_REGISTERS_SIZE_BYTES;
 use debug_ptr::DebugPtr;
 use disk_backend::Disk;
 use disk_backend::resolve::ResolveDiskParameters;
+use disk_detachable::DetachableDisks;
 use floppy_resources::FloppyDiskConfig;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -156,6 +159,7 @@ use vmbus_server::HvsockRelayChannel;
 use vmbus_server::VmbusServer;
 use vmbus_server::hvsock::HvsockRelay;
 use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
+use vmcore::migration::ExternalResource as _;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SavedStateRoot;
@@ -388,7 +392,10 @@ impl Worker for VmWorker {
             VmStartMode::MigrationDestination => (InitialState::Migration, Role::Destination),
         };
 
-        let vm = block_with_io(|_| vm.load(initial_state, parameters.notify))?;
+        let vm = block_with_io(|_| {
+            let host_resources = HostResources(parameters.host_resources);
+            vm.load(initial_state, parameters.notify, host_resources)
+        })?;
 
         Ok(Self {
             vm,
@@ -421,7 +428,13 @@ impl Worker for VmWorker {
             shared_memory.map(|smb| GuestRamSource::MapShared(smb.into_mappable().into())),
         ))?;
         pal_async::local::block_on(async {
-            let mut vm = vm.load(InitialState::Restore(saved_state), notify).await?;
+            // A restarted worker does not support migrations.
+            let load = vm.load(
+                InitialState::Restore(saved_state),
+                notify,
+                HostResources(None),
+            );
+            let mut vm = load.await?;
 
             if running {
                 vm.resume().await;
@@ -941,6 +954,7 @@ struct LoadedVmInner {
     driver_source: VmTaskDriverSource,
     resolver: ResourceResolver,
     external_resources: ExternalResources,
+    detachable_disks: DetachableDisks,
     partition_unit: PartitionUnit,
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
@@ -1637,6 +1651,7 @@ impl InitializedVm {
         self,
         initial_state: InitialState,
         client_notify_send: mesh::Sender<HaltReason>,
+        host_resources: HostResources,
     ) -> Result<LoadedVm, anyhow::Error> {
         use vmotherboard::options::dev;
 
@@ -1669,6 +1684,14 @@ impl InitializedVm {
         if let Some(memory) = &ram_control {
             resolver.add_async_resolver(memory.clone());
         }
+
+        let external_resources = ExternalResources::default();
+        let detachable_disks = DetachableDisks::default();
+        resolver.add_async_resolver(DetachableDiskResolver {
+            resources: external_resources.clone(),
+            disks: detachable_disks.clone(),
+            host_resources,
+        });
 
         // Expose the partition reference time source, if available.
         if cfg.hypervisor.with_hv {
@@ -3354,7 +3377,8 @@ impl InitializedVm {
             inner: LoadedVmInner {
                 driver_source,
                 resolver,
-                external_resources: ExternalResources::default(),
+                external_resources,
+                detachable_disks,
                 partition_unit,
                 partition,
                 chipset_devices: devices,
@@ -3897,6 +3921,50 @@ impl LoadedVm {
         true
     }
 
+    /// Pauses the VM like [`Self::pause`], but so that it can migrate afterwards.
+    async fn pause_before_migration(&mut self) -> bool {
+        if !self.running {
+            return false;
+        }
+        // The VM pauses even if its storage does not respond.
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+        // Without this, a stopped device can leave I/O that a migration does not know.
+        if let Err(error) = self.track_io(LIMIT).await {
+            tracing::warn!(
+                error = error.as_ref() as &dyn std::error::Error,
+                "the paused VM cannot migrate"
+            );
+        }
+        self.pause().await;
+        self.stop_tracking_io().await;
+        true
+    }
+
+    /// Lets the external resources track the I/O of the VM, and waits for the end of the other
+    /// I/O. [`Self::stop_tracking_io`] must follow, also after an error.
+    async fn track_io(&mut self, limit: std::time::Duration) -> anyhow::Result<()> {
+        let mut resources = self.inner.external_resources.borrow_all();
+        let tracked = resources.iter_mut().map(async |resource| {
+            let name = resource.resource_name().to_owned();
+            let mut context = mesh::CancelContext::new().with_timeout(limit);
+            let result = context
+                .until_cancelled(resource.set_io_tracking(true))
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("I/O is in progress for {limit:?}")));
+            result.context(name)
+        });
+        let tracked = tracked.collect::<Vec<_>>();
+        try_join_all(tracked).await?;
+        Ok(())
+    }
+
+    async fn stop_tracking_io(&mut self) {
+        for mut resource in self.inner.external_resources.borrow_all() {
+            // This cannot fail.
+            let _ = resource.set_io_tracking(false).await;
+        }
+    }
+
     /// Assign PCI bus numbers and BAR addresses for all boot modes.
     ///
     /// This pre-programs PCI config space (bus numbers, bridge windows,
@@ -4133,13 +4201,18 @@ impl LoadedVm {
                             }
                         }).await;
                     }
+                    VmRpc::QueryDisks(rpc) => {
+                        rpc.handle_sync(|()| self.inner.detachable_disks.properties());
+                    }
                     VmRpc::ClearHalt(rpc) => {
                         migration.guest_restarted();
                         rpc.handle(async |()| self.inner.partition_unit.clear_halt().await)
                             .await
                     }
                     VmRpc::Resume(rpc) => rpc.handle(async |()| self.resume().await).await,
-                    VmRpc::Pause(rpc) => rpc.handle(async |()| self.pause().await).await,
+                    VmRpc::Pause(rpc) => {
+                        rpc.handle(async |()| self.pause_before_migration().await).await
+                    }
                     VmRpc::Save(rpc) => {
                         rpc.handle_failable(async |()| self.save().await.map(ProtobufMessage::new))
                             .await

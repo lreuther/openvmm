@@ -512,6 +512,7 @@ async fn local_base_layers(path: &Path) -> anyhow::Result<Vec<DiskLayerDescripti
         OpenDiskOptions {
             read_only: true,
             direct: false,
+            ..Default::default()
         },
     )
     .await
@@ -607,6 +608,7 @@ async fn petri_disk_to_openvmm(disk: &Disk) -> anyhow::Result<Resource<DiskHandl
                 OpenDiskOptions {
                     read_only: false,
                     direct: false,
+                    ..Default::default()
                 },
             )
             .await?
@@ -617,6 +619,7 @@ async fn petri_disk_to_openvmm(disk: &Disk) -> anyhow::Result<Resource<DiskHandl
                 OpenDiskOptions {
                     read_only: false,
                     direct: false,
+                    ..Default::default()
                 },
             )
             .await?

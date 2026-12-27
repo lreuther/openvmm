@@ -3,6 +3,8 @@
 
 //! Guest disk helpers.
 
+use crate::file_lock::FileLock;
+use crate::file_lock::open_locked;
 use anyhow::Context;
 use std::path::Path;
 use vm_resource::Resource;
@@ -23,12 +25,14 @@ fn disk_open_error(path: &Path, verb: &str) -> String {
 }
 
 /// Options for opening a disk file.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct OpenDiskOptions {
     /// Open the disk as read-only.
     pub read_only: bool,
     /// Bypass the OS page cache for direct disk I/O.
     pub direct: bool,
+    /// Whether another VM can use the disk at the same time.
+    pub lock: FileLock,
 }
 
 /// Opens the resources needed for using a disk from a file at `path`.
@@ -56,19 +60,28 @@ pub async fn open_disk_type(
         };
         Ok(())
     };
+    let ensure_no_lock = |ext| {
+        anyhow::ensure!(
+            options.lock != FileLock::Required,
+            "locks are not supported for {ext} files"
+        );
+        Ok(())
+    };
+    let open = || {
+        let mut file = std::fs::OpenOptions::new();
+        file.read(true).write(!read_only);
+        open_locked(&mut file, path, None, options.lock)
+            .with_context(|| disk_open_error(path, "failed to open"))
+    };
     Ok(match path.extension().and_then(|s| s.to_str()) {
         Some("vmdk") => {
             ensure_no_direct(".vmdk")?;
+            ensure_no_lock(".vmdk")?;
             disk_vmdk::open_vmdk(path, read_only)
                 .with_context(|| disk_open_error(path, "failed to open"))?
         }
         Some("vhd") => {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(!read_only)
-                .open(path)
-                .with_context(|| disk_open_error(path, "failed to open"))?;
-
+            let file = open()?;
             match disk_vhd1::Vhd1Disk::open_fixed(file, read_only) {
                 Ok(vhd) => {
                     ensure_no_direct("fixed .vhd")?;
@@ -77,6 +90,7 @@ pub async fn open_disk_type(
                     ))
                 }
                 Err(disk_vhd1::OpenError::NotFixed) => {
+                    ensure_no_lock("dynamic .vhd")?;
                     #[cfg(windows)]
                     {
                         Resource::new(disk_vhdmp::OpenVhdmpDiskConfig(
@@ -93,19 +107,22 @@ pub async fn open_disk_type(
                 Err(err) => return Err(err.into()),
             }
         }
-        Some("vhdx") => cfg_select! {
-            windows => Resource::new(disk_vhdmp::OpenVhdmpDiskConfig(
-                disk_vhdmp::VhdmpDisk::options()
-                    .read_only(read_only)
-                    .cached_io(!options.direct)
-                    .open(path)
-                    .with_context(|| disk_open_error(path, "failed to open"))?,
-            )),
-            _ => {{
-                ensure_no_direct(".vhdx")?;
-                disklayer_vhdx::chain::open_vhdx_chain(path, read_only).await?
-            }}
-        },
+        Some("vhdx") => {
+            ensure_no_lock(".vhdx")?;
+            cfg_select! {
+                windows => Resource::new(disk_vhdmp::OpenVhdmpDiskConfig(
+                    disk_vhdmp::VhdmpDisk::options()
+                        .read_only(read_only)
+                        .cached_io(!options.direct)
+                        .open(path)
+                        .with_context(|| disk_open_error(path, "failed to open"))?,
+                )),
+                _ => {{
+                    ensure_no_direct(".vhdx")?;
+                    disklayer_vhdx::chain::open_vhdx_chain(path, read_only).await?
+                }}
+            }
+        }
         Some("iso") if !read_only => {
             anyhow::bail!("iso file cannot be opened as read/write")
         }
@@ -113,13 +130,7 @@ pub async fn open_disk_type(
             ensure_no_direct(".vmgs")?;
             // VMGS files are fixed VHD1s. Don't bother to validate the footer
             // here; let the resource resolver do that later.
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(!read_only)
-                .open(path)
-                .with_context(|| disk_open_error(path, "failed to open"))?;
-
-            Resource::new(disk_backend_resources::FixedVhd1DiskHandle(file))
+            Resource::new(disk_backend_resources::FixedVhd1DiskHandle(open()?))
         }
         _ => open_raw_disk(path, options, None)?,
     })
@@ -136,15 +147,10 @@ pub fn create_disk_type(
             if options.direct {
                 anyhow::bail!("direct I/O is not supported for VHD files");
             }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(path)
+            let mut file = std::fs::OpenOptions::new();
+            file.read(true).write(true);
+            let file = open_locked(&mut file, path, Some(size), options.lock)
                 .with_context(|| disk_open_error(path, "failed to create"))?;
-
-            file.set_len(size)?;
             disk_vhd1::Vhd1Disk::make_fixed(&file)?;
             Resource::new(disk_backend_resources::FixedVhd1DiskHandle(file))
         }
@@ -175,9 +181,6 @@ fn open_raw_disk(
     let create = size.is_some();
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(!options.read_only);
-    if create {
-        opts.create(true).truncate(true);
-    }
 
     #[cfg(target_os = "linux")]
     if options.direct {
@@ -190,13 +193,8 @@ fn open_raw_disk(
     } else {
         "failed to open"
     };
-    let file = opts
-        .open(path)
+    let file = open_locked(&mut opts, path, size, options.lock)
         .with_context(|| disk_open_error(path, verb))?;
-
-    if let Some(size) = size {
-        file.set_len(size)?;
-    }
 
     Ok(cfg_select! {
         target_os = "linux" => {
@@ -244,6 +242,7 @@ mod tests {
             OpenDiskOptions {
                 read_only: true,
                 direct: false,
+                ..Default::default()
             },
         )
         .await
@@ -260,6 +259,7 @@ mod tests {
                 OpenDiskOptions {
                     read_only: false,
                     direct: false,
+                    ..Default::default()
                 },
             )
             .await
@@ -272,6 +272,7 @@ mod tests {
                 OpenDiskOptions {
                     read_only: true,
                     direct: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -285,6 +286,7 @@ mod tests {
                 OpenDiskOptions {
                     read_only: false,
                     direct: false,
+                    ..Default::default()
                 },
             )
             .is_err()
@@ -306,6 +308,7 @@ mod tests {
             OpenDiskOptions {
                 read_only: true,
                 direct: false,
+                ..Default::default()
             },
         )
         .await

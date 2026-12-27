@@ -1036,6 +1036,7 @@ pub(crate) async fn run_repl(
                                 openvmm_helpers::disk::OpenDiskOptions {
                                     read_only,
                                     direct: false,
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1231,6 +1232,7 @@ pub(crate) async fn run_repl(
                             openvmm_helpers::disk::OpenDiskOptions {
                                 read_only,
                                 direct: false,
+                                ..Default::default()
                             },
                         )
                         .await

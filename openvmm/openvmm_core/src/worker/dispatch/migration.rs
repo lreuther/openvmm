@@ -327,12 +327,13 @@ fn inventory(vm: &LoadedVm, hypervisor: ResourceName) -> Inventory {
         (with_generic_psp, "security processor", "not tested"),
     ];
     let unsupported = unsupported.into_iter().filter(|&(used, ..)| used);
+    let unsupported = unsupported.map(|(_, name, reason)| MigrationErrorItem::new(name, reason));
+    let rejected = inner.external_resources.rejected().into_iter();
+    let rejected = rejected.map(|(name, reason)| MigrationErrorItem::new(name, reason));
     Inventory {
         components,
         units: vm.state_units.migration_contracts(),
-        unsupported: unsupported
-            .map(|(_, name, reason)| MigrationErrorItem::new(name, reason))
-            .collect(),
+        unsupported: unsupported.chain(rejected).collect(),
         untracked: inner.memory_manager.untracked_access().users(),
     }
 }
@@ -496,7 +497,10 @@ impl Migration {
         self.is_active()
             && !matches!(
                 rpc,
-                VmRpc::QueryMemory(_) | VmRpc::StartMigration(_) | VmRpc::ResumeMigratedVm(_)
+                VmRpc::QueryMemory(_)
+                    | VmRpc::QueryDisks(_)
+                    | VmRpc::StartMigration(_)
+                    | VmRpc::ResumeMigratedVm(_)
             )
     }
 

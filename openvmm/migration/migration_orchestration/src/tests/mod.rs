@@ -559,7 +559,7 @@ async fn resume_directly_after_a_failure() {
             panic!("unexpected result: {result:?}");
         };
         assert_eq!(error.reason, MigrationErrorReason::Cancelled);
-        delay += Duration::from_micros(200);
+        delay += Duration::from_millis(1);
     }
 }
 

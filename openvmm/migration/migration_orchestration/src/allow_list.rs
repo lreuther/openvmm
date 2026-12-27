@@ -99,22 +99,11 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
         NoAccess,
         CanWait,
     ),
-    ("disk_handle", "blob", Logged, CanWait),
     ("disk_handle", "block", LockedForIo, CanWait),
-    ("disk_handle", "crypt", Logged, CanWait),
-    ("disk_handle", "delay", Logged, CanWait),
     ("disk_handle", "file", Logged, CanWait),
     ("disk_handle", "fixed_vhd1", Logged, CanWait),
-    ("disk_handle", "layered", Logged, CanWait),
+    ("disk_handle", "movable", LockedForIo, CanWait),
     ("disk_handle", "physical_disk", Logged, CanWait),
-    ("disk_handle", "prwrap", Logged, CanWait),
-    ("disk_handle", "vhdmp", Logged, CanWait),
-    ("disk_handle", "vmdk_flat", LockedForIo, CanWait),
-    ("disk_layer_handle", "disk", Logged, CanWait),
-    ("disk_layer_handle", "ram", Logged, CanWait),
-    ("disk_layer_handle", "sqlite", Logged, CanWait),
-    ("disk_layer_handle", "sqlite-autocache", Logged, CanWait),
-    ("disk_layer_handle", "vhdx", Logged, CanWait),
     ("hypervisor", "kvm", LockedPermanently, CanWait),
     ("hypervisor", "mshv", LockedPermanently, CannotWait(PINNED)),
     ("hypervisor", "whp", LockedPermanently, CanWait),
@@ -148,6 +137,7 @@ const GENERATION_1: &str = "a part of a VM of generation 1, whose video memory w
 const OTHER_PROCESS: &str = "another process writes the guest memory";
 const ASSIGNED: &str = "an assigned device writes the guest memory";
 const NOT_RAM: &str = "the guest writes memory of the device, which is not transferred";
+const NOT_OPENED_AGAIN: &str = "a migration cannot open a disk of this type again";
 const RAM_CHANGES: &str = "the RAM of the VM can change its size";
 const VTL2: &str = "a part of a VM with VTL2, which has its own page table";
 const NOT_TESTED: &str = "not tested";
@@ -174,6 +164,18 @@ const REJECTED: &[(&str, &str, &str)] = &[
         GENERATION_1,
     ),
     ("chipset_device_handle", "serial_pl011", NOT_TESTED),
+    ("disk_handle", "blob", NOT_OPENED_AGAIN),
+    ("disk_handle", "crypt", NOT_OPENED_AGAIN),
+    ("disk_handle", "delay", NOT_OPENED_AGAIN),
+    ("disk_handle", "layered", NOT_OPENED_AGAIN),
+    ("disk_handle", "prwrap", NOT_OPENED_AGAIN),
+    ("disk_handle", "vhdmp", NOT_OPENED_AGAIN),
+    ("disk_handle", "vmdk_flat", NOT_OPENED_AGAIN),
+    ("disk_layer_handle", "disk", NOT_OPENED_AGAIN),
+    ("disk_layer_handle", "ram", NOT_OPENED_AGAIN),
+    ("disk_layer_handle", "sqlite", NOT_OPENED_AGAIN),
+    ("disk_layer_handle", "sqlite-autocache", NOT_OPENED_AGAIN),
+    ("disk_layer_handle", "vhdx", NOT_OPENED_AGAIN),
     ("framebuffer", "platform", NOT_RAM),
     ("framebuffer", "shared", NOT_RAM),
     ("hypervisor", "hvf", "it cannot report changed memory"),

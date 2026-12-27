@@ -56,6 +56,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use guid::Guid;
 use host_resources::HostResources;
+use host_resources::NewResources;
 use hyperv_ic_resources::shutdown::ShutdownIcHandle;
 use hyperv_ic_resources::shutdown::ShutdownParams;
 use hyperv_ic_resources::shutdown::ShutdownResult;
@@ -120,6 +121,7 @@ use openvmm_defs::worker::VmWorkerParameters;
 use openvmm_helpers::config::supports_acpi_power_button;
 use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::open_disk_type;
+use openvmm_helpers::file_lock::FileLock;
 use openvmm_ttrpc_vmservice as vmservice;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
@@ -1010,7 +1012,7 @@ struct VmService {
 enum VmStart {
     Boot,
     Restore(Box<RestoreParameters>),
-    MigrationDestination,
+    MigrationDestination(vmservice::MigrationDestinationConfig),
 }
 
 fn grpc_error(err: anyhow::Error) -> Status {
@@ -1291,8 +1293,8 @@ impl VmService {
 
     async fn create_vm(&mut self, request: vmservice::CreateVmRequest) -> anyhow::Result<()> {
         let req_config = request.config.context("missing configuration")?;
-        let start = if request.migration_destination.is_some() {
-            VmStart::MigrationDestination
+        let start = if let Some(migration_destination) = request.migration_destination {
+            VmStart::MigrationDestination(migration_destination)
         } else {
             VmStart::Boot
         };
@@ -1643,13 +1645,18 @@ impl VmService {
             attempt.lock().check_stopped()?;
         }
         let migration_settings = migration::vm_settings(&req_config);
-        let is_destination = matches!(start, VmStart::MigrationDestination);
+        let is_destination = matches!(start, VmStart::MigrationDestination(_));
         if let (true, Err(error)) = (is_destination, &migration_settings) {
             return Err(migration::CallError::from(error.clone()).into());
         }
+        let mut new_resources = NewResources::default();
         let restore = match start {
             VmStart::Restore(restore) => Some(*restore),
-            VmStart::Boot | VmStart::MigrationDestination => None,
+            VmStart::Boot => None,
+            VmStart::MigrationDestination(config) => {
+                new_resources = NewResources::destination(config, &req_config)?;
+                None
+            }
         };
 
         validate_platform_config(&req_config)?;
@@ -1851,6 +1858,7 @@ impl VmService {
                 &registry,
                 &iommufds,
                 arch == vm_manifest_builder::MachineArch::X86_64,
+                &mut new_resources,
             )
             .await?
         } else {
@@ -1994,7 +2002,7 @@ impl VmService {
             if !devices_config.scsi_disks.is_empty() {
                 let mut devices = Vec::new();
                 for disk in devices_config.scsi_disks {
-                    devices.push(make_disk_config(disk).await?);
+                    devices.push(make_disk_config(disk, Some(&mut new_resources)).await?);
                 }
                 let (send, recv) = mesh::channel();
                 config.vmbus_devices.push((
@@ -2108,6 +2116,8 @@ impl VmService {
             vmbus.vsock_listener = Some(listener);
             vmbus.vsock_path = Some(hvsocket_config.path);
         }
+
+        new_resources.ensure_complete()?;
 
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -2249,6 +2259,15 @@ impl VmService {
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<vmservice::PropertiesVmResponse>> + use<>>
     {
         let mut properties = self.build_properties();
+        let disks = if request
+            .types
+            .contains(&(vmservice::properties_vm_request::PropertiesType::Disk as i32))
+        {
+            let vm = self.vm.as_ref().context("VM not created yet")?;
+            Some(vm.worker_rpc.call(VmRpc::QueryDisks, ()))
+        } else {
+            None
+        };
         let memory = if request
             .types
             .contains(&(vmservice::properties_vm_request::PropertiesType::Memory as i32))
@@ -2278,6 +2297,10 @@ impl VmService {
                     .collect();
                 properties.memory = nodes;
             }
+            if let Some(disks) = disks {
+                let disks = disks.await?.into_iter();
+                properties.disks = disks.map(host_resources::disk_properties).collect();
+            }
             Ok(properties)
         })
     }
@@ -2293,6 +2316,7 @@ impl VmService {
             state: vmservice::VmState::from(&self.lifecycle) as i32,
             halt_reason,
             memory: vec![],
+            disks: vec![],
             migration: self.attempt.as_ref().map(|attempt| attempt.lock().status()),
         }
     }
@@ -2759,7 +2783,7 @@ impl VmService {
                     }
                     let scsi_rpc = vm.scsi_rpc.as_ref().context("no scsi controller")?.clone();
                     Ok(async move {
-                        let config = make_disk_config(disk).await?;
+                        let config = make_disk_config(disk, None).await?;
                         scsi_rpc
                             .call_failable(ScsiControllerRequest::AddDevice, config)
                             .await
@@ -3212,7 +3236,31 @@ fn parse_nic_config(
     })
 }
 
-async fn make_disk_config(disk: vmservice::ScsiDisk) -> anyhow::Result<ScsiDeviceAndPath> {
+/// Opens a disk for the SCSI controller. The VM cannot migrate after the change of a device,
+/// so only a new VM has `new_resources`.
+async fn make_disk_config(
+    disk: vmservice::ScsiDisk,
+    new_resources: Option<&mut NewResources>,
+) -> anyhow::Result<ScsiDeviceAndPath> {
+    let options = OpenDiskOptions {
+        read_only: disk.read_only,
+        direct: false,
+        lock: file_lock(disk.exclusive_lock, disk.read_only)?,
+    };
+    let open = async {
+        open_disk_type(disk.host_path.as_ref(), options)
+            .await
+            .with_context(|| format!("failed to open {}", disk.host_path))
+    };
+    let resource = match new_resources {
+        Some(resources) => {
+            // The disk would have another random ID after a migration.
+            let fallback_id = Guid::new_random().into();
+            let name = host_resources::scsi_name(disk.lun);
+            resources.disk(name, Some(fallback_id), open).await?
+        }
+        None => open.await?,
+    };
     Ok(ScsiDeviceAndPath {
         path: storvsp_resources::ScsiPath {
             path: 0,
@@ -3220,19 +3268,22 @@ async fn make_disk_config(disk: vmservice::ScsiDisk) -> anyhow::Result<ScsiDevic
             lun: disk.lun.try_into().ok().context("lun value out of range")?,
         },
         device: SimpleScsiDiskHandle {
-            disk: open_disk_type(
-                disk.host_path.as_ref(),
-                OpenDiskOptions {
-                    read_only: disk.read_only,
-                    direct: false,
-                },
-            )
-            .await
-            .with_context(|| format!("failed to open {}", disk.host_path))?,
+            disk: resource,
             read_only: disk.read_only,
             parameters: Default::default(),
         }
         .into_resource(),
+    })
+}
+
+fn file_lock(exclusive: bool, read_only: bool) -> anyhow::Result<FileLock> {
+    if exclusive && read_only {
+        return Err(anyhow!(Code::InvalidArgument)
+            .context("exclusive_lock is not allowed for a read-only disk"));
+    }
+    Ok(match exclusive {
+        true => FileLock::Required,
+        false => FileLock::None,
     })
 }
 
@@ -3417,6 +3468,7 @@ async fn build_pcie_topology(
     registry: &ResourceRegistry,
     iommufds: &IommufdContexts,
     enable_legacy_pci_config_io: bool,
+    new_resources: &mut NewResources,
 ) -> anyhow::Result<BuiltPcieTopology> {
     let vmservice::PcieTopologyConfig {
         root_complexes: proto_root_complexes,
@@ -3511,7 +3563,18 @@ async fn build_pcie_topology(
 
     let mut devices = Vec::new();
     for (port_name, device) in pending_devices {
-        let resource = build_pci_device(device, registry, iommufds).await?;
+        use vmservice::pcie_device_kind::Kind;
+        use vmservice::virtio_device::Kind as Virtio;
+        let resource = match device.kind {
+            Some(Kind::Virtio(vmservice::VirtioDevice {
+                kind: Some(Virtio::Blk(disk)),
+            })) => {
+                let name = host_resources::pcie_name(&port_name);
+                let device = build_virtio_blk(disk, registry, Some((name, new_resources)));
+                VirtioPciDeviceHandle(device.await?).into_resource()
+            }
+            _ => build_pci_device(device, registry, iommufds).await?,
+        };
         devices.push(PcieDeviceConfig {
             port_name,
             resource,
@@ -3806,22 +3869,7 @@ async fn build_virtio_device(
     use vmservice::virtio_device::Kind;
     let vmservice::VirtioDevice { kind } = device;
     Ok(match kind.context("missing virtio device kind")? {
-        Kind::Blk(vmservice::VirtioBlk {
-            backend,
-            read_only,
-            serial,
-        }) => {
-            let disk = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?
-                .into_resource(read_only, registry)
-                .await?;
-            virtio_resources::blk::VirtioBlkHandle {
-                disk,
-                read_only,
-                serial,
-                options: Default::default(),
-            }
-            .into_resource()
-        }
+        Kind::Blk(disk) => build_virtio_blk(disk, registry, None).await?,
         Kind::Net(vmservice::VirtioNet {
             max_queues,
             backend,
@@ -3872,6 +3920,34 @@ async fn build_virtio_device(
         Kind::Fs(config) => build_virtio_fs(config, registry)?.into_resource(),
         Kind::Pmem(config) => build_virtio_pmem(config, registry)?.into_resource(),
     })
+}
+
+/// `new_resource` contains the name of the disk if a migration can move it.
+async fn build_virtio_blk(
+    disk: vmservice::VirtioBlk,
+    registry: &ResourceRegistry,
+    new_resource: Option<(String, &mut NewResources)>,
+) -> anyhow::Result<Resource<VirtioDeviceHandle>> {
+    let vmservice::VirtioBlk {
+        backend,
+        read_only,
+        serial,
+    } = disk;
+    let backend = DeviceDiskBackend::try_from(backend.context("missing blk backend")?)?;
+    // Nobody can open a registered disk again.
+    let new_resource = new_resource.filter(|_| matches!(backend, DeviceDiskBackend::Open { .. }));
+    let open = backend.into_resource(read_only, registry);
+    let disk = match new_resource {
+        Some((name, resources)) => resources.disk(name, None, open).await?,
+        None => open.await?,
+    };
+    Ok(virtio_resources::blk::VirtioBlkHandle {
+        disk,
+        read_only,
+        serial,
+        options: Default::default(),
+    }
+    .into_resource())
 }
 
 fn build_virtio_pmem(
@@ -3966,7 +4042,11 @@ fn build_virtio_fs_windows_options(
 enum DeviceDiskBackend {
     /// A disk that OpenVMM opens itself, as for the equivalent `--disk`
     /// argument.
-    Open(DiskCliKind),
+    Open {
+        kind: DiskCliKind,
+        /// Nobody else can use the file.
+        exclusive_lock: bool,
+    },
     /// The name of a disk resource registered with the resource-passing
     /// protocol.
     Registered(String),
@@ -3980,18 +4060,23 @@ impl TryFrom<vmservice::FileDisk> for DeviceDiskBackend {
             source,
             direct,
             create_size_bytes,
+            exclusive_lock,
         } = disk;
         Ok(match source.context("missing file disk source")? {
-            vmservice::file_disk::Source::Path(path) => Self::Open(DiskCliKind::File {
-                path: path.into(),
-                create_with_len: create_size_bytes,
-                direct,
-            }),
+            vmservice::file_disk::Source::Path(path) => Self::Open {
+                kind: DiskCliKind::File {
+                    path: path.into(),
+                    create_with_len: create_size_bytes,
+                    direct,
+                },
+                exclusive_lock,
+            },
             vmservice::file_disk::Source::ResourceName(name) => {
                 anyhow::ensure!(
                     !direct && create_size_bytes.is_none(),
                     "direct and create_size_bytes require a file disk path"
                 );
+                anyhow::ensure!(!exclusive_lock, "exclusive_lock requires a file disk path");
                 Self::Registered(name)
             }
         })
@@ -4004,7 +4089,10 @@ impl TryFrom<vmservice::DiskBackend> for DeviceDiskBackend {
     fn try_from(backend: vmservice::DiskBackend) -> anyhow::Result<Self> {
         match backend.kind {
             Some(vmservice::disk_backend::Kind::File(disk)) => disk.try_into(),
-            kind => Ok(Self::Open(vmservice::DiskBackend { kind }.try_into()?)),
+            kind => Ok(Self::Open {
+                kind: vmservice::DiskBackend { kind }.try_into()?,
+                exclusive_lock: false,
+            }),
         }
     }
 }
@@ -4018,15 +4106,21 @@ impl TryFrom<vmservice::DiskBackend> for DiskCliKind {
         use vmservice::disk_backend::Kind;
         Ok(match backend.kind.context("missing disk backend kind")? {
             Kind::File(disk) => match DeviceDiskBackend::try_from(disk)? {
-                DeviceDiskBackend::Open(kind) => kind,
+                // The file of a VMGS disk always has a lock.
+                DeviceDiskBackend::Open { kind, .. } => kind,
                 DeviceDiskBackend::Registered(_) => {
                     anyhow::bail!("disk resources must be a storage device's own backend")
                 }
             },
             Kind::Memory(vmservice::MemoryDisk { size_bytes }) => DiskCliKind::Memory(size_bytes),
-            Kind::MemoryDiff(overlay) => DiskCliKind::MemoryDiff(Box::new(
-                (*overlay.lower.context("missing memory diff lower disk")?).try_into()?,
-            )),
+            Kind::MemoryDiff(overlay) => {
+                let lower = *overlay.lower.context("missing memory diff lower disk")?;
+                if let Some(Kind::File(file)) = &lower.kind {
+                    // The overlay only reads it.
+                    file_lock(file.exclusive_lock, true)?;
+                }
+                DiskCliKind::MemoryDiff(Box::new(lower.try_into()?))
+            }
         })
     }
 }
@@ -4040,7 +4134,13 @@ impl DeviceDiskBackend {
         registry: &ResourceRegistry,
     ) -> anyhow::Result<Resource<DiskHandleKind>> {
         match self {
-            Self::Open(kind) => crate::disk_open(&kind, read_only).await,
+            Self::Open {
+                kind,
+                exclusive_lock,
+            } => {
+                let lock = file_lock(exclusive_lock, read_only)?;
+                crate::disk_open_locked(&kind, read_only, lock).await
+            }
             Self::Registered(name) => {
                 let file: File = registry
                     .resolve(&name)
@@ -4965,6 +5065,7 @@ mod tests {
                 &ResourceRegistry::default(),
                 &IommufdContexts::default(),
                 false,
+                &mut NewResources::default(),
             )
             .await
             .unwrap();
@@ -5008,9 +5109,15 @@ mod tests {
             let registry = ResourceRegistry::default();
             let iommufds = IommufdContexts::default();
             for _ in 0..2 {
-                let topology = build_pcie_topology(config.clone(), &registry, &iommufds, false)
-                    .await
-                    .unwrap();
+                let topology = build_pcie_topology(
+                    config.clone(),
+                    &registry,
+                    &iommufds,
+                    false,
+                    &mut NewResources::default(),
+                )
+                .await
+                .unwrap();
                 assert!(
                     build_virtio_device(device.clone(), &registry)
                         .await
@@ -6617,6 +6724,7 @@ mod tests {
                     source: Some(vmservice::file_disk::Source::Path(path.into())),
                     direct,
                     create_size_bytes: None,
+                    exclusive_lock: false,
                 })),
             }),
             read_only: true,
@@ -6661,6 +6769,7 @@ mod tests {
                         &registry,
                         &iommufds,
                         true,
+                        &mut NewResources::default(),
                     ))
                     .unwrap();
                     assert_eq!(topology.devices.len(), 1);
@@ -7032,6 +7141,7 @@ mod tests {
                 &ResourceRegistry::default(),
                 &IommufdContexts::default(),
                 false,
+                &mut NewResources::default(),
             ));
             if has_iommu && !cfg!(guest_arch = "aarch64") {
                 assert!(result.is_err());
@@ -7079,6 +7189,7 @@ mod tests {
             &ResourceRegistry::default(),
             &IommufdContexts::default(),
             true,
+            &mut NewResources::default(),
         ))
         .unwrap();
 
@@ -7107,6 +7218,7 @@ mod tests {
                 &ResourceRegistry::default(),
                 &IommufdContexts::default(),
                 false,
+                &mut NewResources::default(),
             ))
         };
         let topology = build(acpi_port.clone()).unwrap();
@@ -7178,6 +7290,7 @@ mod tests {
                         &ResourceRegistry::default(),
                         &IommufdContexts::default(),
                         false,
+                        &mut NewResources::default(),
                     ))
                     .unwrap();
                     let expected = pasid.unwrap_or(false);

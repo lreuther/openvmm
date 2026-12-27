@@ -198,9 +198,27 @@ impl Vmm {
         self.create(config, None).await
     }
 
-    /// Creates a VM that waits for a migration.
-    pub async fn create_destination(&self, config: vmservice::VmConfig) -> Result<(), CallError> {
-        self.create(config, Some(Default::default())).await
+    /// Returns what the guest sees of each disk. The destination needs this.
+    pub async fn disks(&self) -> Result<Vec<vmservice::DiskProperties>, CallError> {
+        let disks = vmservice::properties_vm_request::PropertiesType::Disk;
+        let request = vmservice::PropertiesVmRequest {
+            types: vec![disks as i32],
+        };
+        let call = self.client.call();
+        Ok(call
+            .start(vmservice::Vm::PropertiesVm, request)
+            .await?
+            .disks)
+    }
+
+    /// Creates a VM that waits for a migration. `disks` comes from the source.
+    pub async fn create_destination(
+        &self,
+        config: vmservice::VmConfig,
+        disks: Vec<vmservice::DiskProperties>,
+    ) -> Result<(), CallError> {
+        let destination = vmservice::MigrationDestinationConfig { disks };
+        self.create(config, Some(destination)).await
     }
 
     async fn create(

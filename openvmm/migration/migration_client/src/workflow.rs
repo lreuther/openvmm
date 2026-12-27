@@ -59,7 +59,8 @@ impl Node for Vmm {
         self.check_support().await
     }
     async fn create_destination(&self, config: vmservice::VmConfig) -> Result<(), CallError> {
-        self.create_destination(config).await
+        // PHASE 3: pass the disks of the source.
+        self.create_destination(config, Vec::new()).await
     }
     async fn teardown_vm(&self) -> Result<(), CallError> {
         self.teardown_vm().await

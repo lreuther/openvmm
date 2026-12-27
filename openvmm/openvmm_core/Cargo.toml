@@ -10,6 +10,8 @@ rust-version.workspace = true
 gdb = ["vmm_core/gdb"]
 
 [dev-dependencies]
+disk_prwrap.workspace = true
+disklayer_ram.workspace = true
 test_with_tracing.workspace = true
 
 [dependencies]
@@ -64,6 +66,8 @@ chipset_device_worker.workspace = true
 chipset_resources.workspace = true
 closeable_mutex.workspace = true
 disk_backend.workspace = true
+disk_backend_resources.workspace = true
+disk_detachable.workspace = true
 firmware_pcat.workspace = true
 firmware_uefi_resources.workspace = true
 framebuffer.workspace = true

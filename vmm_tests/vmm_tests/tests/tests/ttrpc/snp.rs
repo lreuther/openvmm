@@ -72,6 +72,7 @@ async fn virtio_blk_file<A>(
                     )),
                     direct: false,
                     create_size_bytes: None,
+                    exclusive_lock: false,
                 })),
             }),
             read_only,

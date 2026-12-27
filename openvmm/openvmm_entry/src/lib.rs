@@ -104,6 +104,7 @@ use openvmm_helpers::config::supports_acpi_power_button;
 use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::create_disk_type;
 use openvmm_helpers::disk::open_disk_type;
+use openvmm_helpers::file_lock::FileLock;
 use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::socket::PolledSocket;
@@ -2613,8 +2614,17 @@ async fn disk_open(
     disk_cli: &DiskCliKind,
     read_only: bool,
 ) -> anyhow::Result<Resource<DiskHandleKind>> {
+    disk_open_locked(disk_cli, read_only, FileLock::None).await
+}
+
+/// Opens a disk, and locks the file that contains its data.
+async fn disk_open_locked(
+    disk_cli: &DiskCliKind,
+    read_only: bool,
+    lock: FileLock,
+) -> anyhow::Result<Resource<DiskHandleKind>> {
     let mut layers = Vec::new();
-    disk_open_inner(disk_cli, read_only, &mut layers).await?;
+    disk_open_inner(disk_cli, read_only, lock, &mut layers).await?;
     if layers.len() == 1 && matches!(layers[0], LayerOrDisk::Disk(_)) {
         let LayerOrDisk::Disk(disk) = layers.pop().unwrap() else {
             unreachable!()
@@ -2640,6 +2650,7 @@ async fn disk_open(
 fn disk_open_inner<'a>(
     disk_cli: &'a DiskCliKind,
     read_only: bool,
+    lock: FileLock,
     layers: &'a mut Vec<LayerOrDisk>,
 ) -> futures::future::BoxFuture<'a, anyhow::Result<()>> {
     Box::pin(async move {
@@ -2667,6 +2678,7 @@ fn disk_open_inner<'a>(
                     OpenDiskOptions {
                         read_only: false,
                         direct: *direct,
+                        lock,
                     },
                 )
                 .with_context(|| format!("failed to create {}", path.display()))?
@@ -2676,6 +2688,7 @@ fn disk_open_inner<'a>(
                     OpenDiskOptions {
                         read_only,
                         direct: *direct,
+                        lock,
                     },
                 )
                 .await
@@ -2697,11 +2710,11 @@ fn disk_open_inner<'a>(
                     len: None,
                     sector_size: None,
                 }));
-                disk_open_inner(inner, true, layers).await?;
+                disk_open_inner(inner, true, FileLock::None, layers).await?;
             }
             DiskCliKind::PersistentReservationsWrapper(inner) => {
                 layers.push(disk(disk_backend_resources::DiskWithReservationsHandle(
-                    disk_open(inner, read_only).await?,
+                    disk_open_locked(inner, read_only, lock).await?,
                 )))
             }
             DiskCliKind::DelayDiskWrapper {
@@ -2709,14 +2722,14 @@ fn disk_open_inner<'a>(
                 disk: inner,
             } => layers.push(disk(DelayDiskHandle {
                 delay: CellUpdater::new(Duration::from_millis(*delay_ms)).cell(),
-                disk: disk_open(inner, read_only).await?,
+                disk: disk_open_locked(inner, read_only, lock).await?,
             })),
             DiskCliKind::Crypt {
                 disk: inner,
                 cipher,
                 key_file,
             } => layers.push(disk(disk_crypt_resources::DiskCryptHandle {
-                disk: disk_open(inner, read_only).await?,
+                disk: disk_open_locked(inner, read_only, lock).await?,
                 cipher: match cipher {
                     cli_args::DiskCipher::XtsAes256 => disk_crypt_resources::Cipher::XtsAes256,
                 },
@@ -2778,7 +2791,7 @@ fn disk_open_inner<'a>(
                         },
                     ),
                 }));
-                disk_open_inner(disk, true, layers).await?;
+                disk_open_inner(disk, true, FileLock::None, layers).await?;
             }
             DiskCliKind::AutoCacheSqlite {
                 cache_path,
@@ -2794,7 +2807,7 @@ fn disk_open_inner<'a>(
                     }
                     .into_resource(),
                 }));
-                disk_open_inner(disk, read_only, layers).await?;
+                disk_open_inner(disk, read_only, lock, layers).await?;
             }
         }
         Ok(())

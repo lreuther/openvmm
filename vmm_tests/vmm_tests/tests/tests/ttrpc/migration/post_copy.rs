@@ -31,7 +31,7 @@ const PAGES: u64 = MEMORY_MB * 256;
 impl Lab {
     /// Prepares the lab: The guest changes its memory, and the source uses post-copy after
     /// its first pass.
-    async fn with_post_copy(mut self) -> anyhow::Result<Self> {
+    pub(super) async fn with_post_copy(mut self) -> anyhow::Result<Self> {
         self.client_options = CLIENT_OPTIONS;
         self.allow_post_copy = true;
         self.options = vmservice::MigrationSourceOptions {

@@ -6,18 +6,30 @@
 //! A live migration closes them on one node, and opens them on the other one. If it
 //! fails, the first node opens them again.
 
+use super::migration::CallError;
+use super::migration::missing;
+use super::migration::rejected;
 use anyhow::Context;
+use disk_backend_resources::DiskProperties;
+use disk_backend_resources::MovableDiskHandle;
+use disk_backend_resources::MovableDiskState;
 use futures::executor::block_on;
+use openvmm_defs::migration::MigrationErrorItem;
+use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
 use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::open_disk_type;
+use openvmm_helpers::file_lock::FileLock;
 use openvmm_ttrpc_vmservice as vmservice;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use vm_resource::IntoResource;
+use vm_resource::Resource;
+use vm_resource::kind::DiskHandleKind;
 
 /// How to open the external resources of a VM, by their names. A name is equal on both
 /// nodes.
@@ -25,12 +37,11 @@ use std::sync::Arc;
 pub struct HostResources(BTreeMap<String, Settings>);
 
 /// How to open an external resource that exists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Settings {
     Disk {
         path: PathBuf,
-        read_only: bool,
-        direct: bool,
+        options: OpenDiskOptions,
     },
 }
 
@@ -38,15 +49,159 @@ impl Settings {
     /// Can block for a long time, for example on a network file system.
     fn open(self) -> anyhow::Result<HostResource> {
         match self {
-            Self::Disk {
-                path,
-                read_only,
-                direct,
-            } => {
-                let disk = open_disk_type(&path, OpenDiskOptions { read_only, direct });
+            Self::Disk { path, options } => {
+                let disk = open_disk_type(&path, options);
                 Ok(HostResource::Disk(block_on(disk)?))
             }
         }
+    }
+}
+
+/// The name of a disk of the SCSI controller. There is only one controller.
+pub fn scsi_name(lun: u32) -> String {
+    format!("scsi0/{lun}")
+}
+
+/// The name of the resource of a PCIe device.
+pub fn pcie_name(port: &str) -> String {
+    format!("pcie/{port}")
+}
+
+fn file_lock(exclusive_lock: bool) -> FileLock {
+    match exclusive_lock {
+        true => FileLock::Required,
+        false => FileLock::None,
+    }
+}
+
+/// Creates the external resources of a new VM, so that a migration can close them.
+#[derive(Default)]
+pub struct NewResources {
+    /// Only on a destination: what the guest sees of the disks that the source still uses.
+    closed_disks: Option<BTreeMap<String, DiskProperties>>,
+}
+
+impl NewResources {
+    /// The VM uses its resources only after the migration.
+    pub fn destination(
+        destination: vmservice::MigrationDestinationConfig,
+        config: &vmservice::VmConfig,
+    ) -> Result<Self, CallError> {
+        let vmservice::MigrationDestinationConfig { disks } = destination;
+        let created = HostResources::created_files(config);
+        if !created.is_empty() {
+            let mut error = rejected(
+                Reason::UnsupportedVm,
+                "the source still uses the files of the VM",
+            );
+            error.items = (created.into_iter())
+                .map(|name| MigrationErrorItem::new(name, "not supported: create_size_bytes"))
+                .collect();
+            return Err(error.into());
+        }
+        let mut closed_disks = BTreeMap::new();
+        for disk in disks {
+            let (name, properties) = parse_disk_properties(disk)?;
+            if closed_disks.insert(name.clone(), properties).is_some() {
+                return Err(invalid_disk(&name, "more than one entry"));
+            }
+        }
+        Ok(Self {
+            closed_disks: Some(closed_disks),
+        })
+    }
+
+    /// Creates a disk. `open` runs only if this node uses the disk already. `fallback_id` is
+    /// the ID that the guest sees if the disk has none.
+    pub async fn disk(
+        &mut self,
+        name: String,
+        fallback_id: Option<[u8; 16]>,
+        open: impl Future<Output = anyhow::Result<Resource<DiskHandleKind>>>,
+    ) -> anyhow::Result<Resource<DiskHandleKind>> {
+        let state = match &mut self.closed_disks {
+            None => MovableDiskState::Open {
+                disk: open.await?,
+                fallback_id,
+            },
+            Some(disks) => MovableDiskState::Closed(
+                (disks.remove(&name))
+                    .ok_or_else(|| missing(&format!("migration_destination.disks[{name}]")))?,
+            ),
+        };
+        Ok(MovableDiskHandle { name, state }.into_resource())
+    }
+
+    /// Fails if the client described a disk that the VM does not have.
+    pub fn ensure_complete(self) -> Result<(), CallError> {
+        let mut disks = self.closed_disks.unwrap_or_default().into_keys();
+        match disks.next() {
+            Some(name) => Err(invalid_disk(&name, "the VM has no such disk")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn invalid_disk(name: &str, text: &str) -> CallError {
+    let field = format!("migration_destination.disks[{name}]");
+    rejected(
+        Reason::InvalidValue,
+        "the properties of a disk are not valid",
+    )
+    .with(MigrationErrorItem::new(field, text))
+    .into()
+}
+
+fn parse_disk_properties(
+    disk: vmservice::DiskProperties,
+) -> Result<(String, DiskProperties), CallError> {
+    let vmservice::DiskProperties {
+        disk_name,
+        sector_count,
+        sector_size,
+        physical_sector_size,
+        disk_id,
+        read_only,
+        force_unit_access,
+        supports_unmap,
+        optimal_unmap_sectors,
+    } = disk;
+    let disk_id = disk_id.map(<[u8; 16]>::try_from).transpose();
+    let properties = DiskProperties {
+        sector_count,
+        sector_size,
+        physical_sector_size,
+        disk_id: disk_id.map_err(|_| invalid_disk(&disk_name, "disk_id needs 16 bytes"))?,
+        read_only,
+        force_unit_access,
+        supports_unmap,
+        optimal_unmap_sectors,
+    };
+    Ok((disk_name, properties))
+}
+
+/// The other direction of [`parse_disk_properties`].
+pub fn disk_properties((disk_name, disk): (String, DiskProperties)) -> vmservice::DiskProperties {
+    let DiskProperties {
+        sector_count,
+        sector_size,
+        physical_sector_size,
+        disk_id,
+        read_only,
+        force_unit_access,
+        supports_unmap,
+        optimal_unmap_sectors,
+    } = disk;
+    vmservice::DiskProperties {
+        disk_name,
+        sector_count,
+        sector_size,
+        physical_sector_size,
+        disk_id: disk_id.map(Vec::from),
+        read_only,
+        force_unit_access,
+        supports_unmap,
+        optimal_unmap_sectors,
     }
 }
 
@@ -79,30 +234,31 @@ impl HostResources {
         for disk in (config.devices_config.iter()).flat_map(|config| &config.scsi_disks) {
             let settings = Settings::Disk {
                 path: disk.host_path.clone().into(),
-                read_only: disk.read_only,
-                direct: false,
+                options: OpenDiskOptions {
+                    read_only: disk.read_only,
+                    direct: false,
+                    lock: file_lock(disk.exclusive_lock),
+                },
             };
-            // There is only one controller.
-            this.0.insert(format!("scsi0/{}", disk.lun), settings);
+            this.0.insert(scsi_name(disk.lun), settings);
         }
-        for complex in config.pcie.iter().flat_map(|pcie| &pcie.root_complexes) {
-            this.add_ports(&complex.root_ports);
+        for (port, device) in pcie_devices(config) {
+            let settings = device_settings(device);
+            this.0.extend(settings.map(|s| (pcie_name(port), s)));
         }
         this
     }
 
-    fn add_ports(&mut self, ports: &[vmservice::PciePort]) {
-        use vmservice::pcie_attachment::Kind;
-        for port in ports {
-            match port.attached.as_ref().and_then(|a| a.kind.as_ref()) {
-                Some(Kind::Device(device)) => {
-                    let name = format!("pcie/{}", port.name);
-                    self.0.extend(device_settings(device).map(|s| (name, s)));
-                }
-                Some(Kind::Switch(switch)) => self.add_ports(&switch.downstream_ports),
-                None => {}
-            }
-        }
+    /// Returns the names of the resources whose files are created or emptied together with
+    /// the VM.
+    fn created_files(config: &vmservice::VmConfig) -> Vec<String> {
+        pcie_devices(config)
+            .into_iter()
+            .filter(|(_, device)| {
+                file_disk(device).is_some_and(|(_, file)| file.create_size_bytes.is_some())
+            })
+            .map(|(port, _)| pcie_name(port))
+            .collect()
     }
 
     /// Serves the requests of the VM worker until it ends.
@@ -142,31 +298,64 @@ impl HostResources {
     }
 }
 
-fn device_settings(device: &vmservice::PcieDeviceKind) -> Option<Settings> {
+/// Returns all PCIe devices together with the names of their ports.
+pub fn pcie_devices(config: &vmservice::VmConfig) -> Vec<(&str, &vmservice::PcieDeviceKind)> {
+    use vmservice::pcie_attachment::Kind;
+    let complexes = config.pcie.iter().flat_map(|pcie| &pcie.root_complexes);
+    let mut ports = complexes
+        .flat_map(|complex| &complex.root_ports)
+        .collect::<Vec<_>>();
+    let mut devices = Vec::new();
+    while let Some(port) = ports.pop() {
+        match port.attached.as_ref().and_then(|a| a.kind.as_ref()) {
+            Some(Kind::Device(device)) => devices.push((port.name.as_str(), device)),
+            Some(Kind::Switch(switch)) => ports.extend(&switch.downstream_ports),
+            None => {}
+        }
+    }
+    devices
+}
+
+/// Returns the file of a `virtio-blk` device.
+pub fn file_disk(
+    device: &vmservice::PcieDeviceKind,
+) -> Option<(&vmservice::VirtioBlk, &vmservice::FileDisk)> {
     use vmservice::disk_backend::Kind as Backend;
-    use vmservice::file_disk::Source;
     use vmservice::pcie_device_kind::Kind as Pcie;
     use vmservice::virtio_device::Kind as Virtio;
-    let Some(Pcie::Virtio(vmservice::VirtioDevice { kind: Some(device) })) = &device.kind else {
+    let Some(Pcie::Virtio(vmservice::VirtioDevice {
+        kind: Some(Virtio::Blk(disk)),
+    })) = &device.kind
+    else {
         return None;
     };
-    match device {
-        Virtio::Blk(disk) => match disk.backend.as_ref()?.kind.as_ref()? {
-            // `create_size_bytes` is not a part of the settings. The worker would lose the
-            // content of its own disk otherwise.
-            Backend::File(vmservice::FileDisk {
-                source: Some(Source::Path(path)),
-                direct,
-                create_size_bytes: _,
-            }) => Some(Settings::Disk {
-                path: path.into(),
-                read_only: disk.read_only,
-                direct: *direct,
-            }),
-            _ => None,
-        },
+    match disk.backend.as_ref()?.kind.as_ref()? {
+        Backend::File(file) => Some((disk, file)),
         _ => None,
     }
+}
+
+fn device_settings(device: &vmservice::PcieDeviceKind) -> Option<Settings> {
+    let (disk, file) = file_disk(device)?;
+    // `create_size_bytes` is not a part of the settings. The VM would lose the content of its
+    // own disk otherwise.
+    let vmservice::FileDisk {
+        source: Some(vmservice::file_disk::Source::Path(path)),
+        direct,
+        create_size_bytes: _,
+        exclusive_lock,
+    } = file
+    else {
+        return None;
+    };
+    Some(Settings::Disk {
+        path: path.into(),
+        options: OpenDiskOptions {
+            read_only: disk.read_only,
+            direct: *direct,
+            lock: file_lock(*exclusive_lock),
+        },
+    })
 }
 
 #[cfg(test)]
@@ -184,6 +373,7 @@ mod tests {
             source: Some(source),
             direct: false,
             create_size_bytes: Some(0x1000),
+            exclusive_lock: false,
         });
         let device = vmservice::virtio_device::Kind::Blk(vmservice::VirtioBlk {
             backend: Some(vmservice::DiskBackend {

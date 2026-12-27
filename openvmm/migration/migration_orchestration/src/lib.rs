@@ -46,6 +46,7 @@ pub use allow_list::Inventory;
 pub use allow_list::is_classified;
 pub use driver::destination::run_destination;
 pub use driver::source::run_source;
+pub use test_switches::TestSwitches;
 pub use vm::ClosableMemory;
 pub use vm::ClosedMemory;
 pub use vm::CollectedPages;

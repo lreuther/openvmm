@@ -6,6 +6,7 @@
 use super::Code;
 use super::ResourceRegistry;
 use super::Status;
+use super::host_resources;
 use crate::vm_controller::migration::MigrationUpdate;
 use anyhow::Context as _;
 use mesh::payload::Timestamp;
@@ -261,6 +262,9 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         .as_ref()
         .and_then(|config| config.backing_file_path.as_deref())
         .is_some_and(|path| !path.is_empty());
+    // PHASE 3: accept these VMs always.
+    let accepts_devices = std::env::var("OPENVMM_MIGRATION_TEST")
+        .is_ok_and(|switches| switches.split(',').any(|switch| switch == "devices"));
     let mut error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
     for (used, field, name) in [
         (!direct_boot, "boot_config", "only direct boot"),
@@ -271,7 +275,11 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             "a backing file",
         ),
         (numa_config.is_some(), "numa_config", "NUMA"),
-        (!scsi_disks.is_empty(), "devices_config.scsi_disks", "disks"),
+        (
+            !scsi_disks.is_empty() && !accepts_devices,
+            "devices_config.scsi_disks",
+            "disks",
+        ),
         (
             !vpmem_disks.is_empty(),
             "devices_config.vpmem_disks",
@@ -298,7 +306,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             "virtio consoles",
         ),
         (hvsocket_config.is_some(), "hvsocket_config", "hvsocket"),
-        (pcie.is_some(), "pcie", "PCIe"),
+        (pcie.is_some() && !accepts_devices, "pcie", "PCIe"),
         (!iommufds.is_empty(), "iommufds", "iommufd contexts"),
         (isolated, "isolation_config", "isolation"),
         (*nested_virt, "nested_virt", "nested virtualization"),
@@ -312,6 +320,9 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             };
             error = error.with(Item::new(field, text));
         }
+    }
+    if accepts_devices {
+        error.items.extend(unsupported_pcie(config));
     }
     if !error.items.is_empty() {
         return Err(error);
@@ -332,6 +343,42 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         vmbus: !disable_vmbus,
         serial_ports,
     })
+}
+
+/// Returns the parts of the PCIe topology that cannot migrate.
+fn unsupported_pcie(config: &vmservice::VmConfig) -> Vec<Item> {
+    use vmservice::file_disk::Source;
+    let mut items = Vec::new();
+    let mut reject = |field: String, text: &str| {
+        items.push(Item::new(field, format_args!("not supported: {text}")));
+    };
+    let vmservice::PcieTopologyConfig {
+        root_complexes,
+        generic_initiators,
+    } = &config.pcie.clone().unwrap_or_default();
+    if !generic_initiators.is_empty() {
+        reject("pcie.generic_initiators".into(), "NUMA");
+    }
+    for complex in root_complexes {
+        if complex.iommu.is_some() {
+            reject(format!("pcie.{}.iommu", complex.name), "an IOMMU");
+        }
+        if complex.node.is_some() {
+            reject(format!("pcie.{}.node", complex.name), "NUMA");
+        }
+    }
+    for (port, device) in host_resources::pcie_devices(config) {
+        let text = match host_resources::file_disk(device) {
+            None => "this device, or its backend",
+            Some((_, file)) => match &file.source {
+                Some(Source::Path(_)) => continue,
+                // OpenVMM cannot open it again.
+                _ => "a disk that the client has opened",
+            },
+        };
+        reject(host_resources::pcie_name(port), text);
+    }
+    items
 }
 
 /// Returns the options of the source and of the destination. The ones of the
@@ -1327,6 +1374,66 @@ mod tests {
             Ok(settings) => assert_eq!(settings.serial_ports, [0, 1]),
             Err(error) => assert_eq!(error.reason, Reason::NotSupported),
         }
+    }
+
+    /// Only files that OpenVMM can open again can move.
+    #[test]
+    fn unsupported_pcie_devices_are_reported() {
+        use vmservice::disk_backend::Kind as Backend;
+        use vmservice::file_disk::Source;
+        use vmservice::virtio_device::Kind;
+        let disk = |backend| {
+            Kind::Blk(vmservice::VirtioBlk {
+                backend: Some(vmservice::DiskBackend {
+                    kind: Some(backend),
+                }),
+                ..Default::default()
+            })
+        };
+        let file = |source| {
+            disk(Backend::File(vmservice::FileDisk {
+                source: Some(source),
+                ..Default::default()
+            }))
+        };
+        let port = |name: &str, kind| {
+            let kind = vmservice::pcie_device_kind::Kind::Virtio(vmservice::VirtioDevice {
+                kind: Some(kind),
+            });
+            vmservice::PciePort {
+                name: name.into(),
+                attached: Some(vmservice::PcieAttachment {
+                    kind: Some(vmservice::pcie_attachment::Kind::Device(
+                        vmservice::PcieDeviceKind { kind: Some(kind) },
+                    )),
+                }),
+                ..Default::default()
+            }
+        };
+        let topology = vmservice::PcieTopologyConfig {
+            root_complexes: vec![vmservice::PcieRootComplex {
+                name: "rc".into(),
+                iommu: Some(Default::default()),
+                root_ports: vec![
+                    port("path", file(Source::Path("disk".into()))),
+                    port("handle", file(Source::ResourceName("disk".into()))),
+                    port("memory", disk(Backend::Memory(Default::default()))),
+                    port("other", Kind::Rng(Default::default())),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let items = unsupported_pcie(&vmservice::VmConfig {
+            pcie: Some(topology),
+            ..Default::default()
+        });
+        let mut names = items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["pcie.rc.iommu", "pcie/handle", "pcie/memory", "pcie/other"]
+        );
     }
 
     #[test]

@@ -134,6 +134,8 @@ pub struct ExternalResources(Arc<Mutex<List>>);
 struct List {
     next_id: u64,
     resources: BTreeMap<u64, Entry>,
+    /// The names of resources that cannot move, and the reasons.
+    rejected: BTreeMap<String, String>,
 }
 
 struct Entry {
@@ -174,6 +176,19 @@ impl ExternalResources {
         }
     }
 
+    /// Records that a resource of the VM cannot move to another node, so that the VM cannot
+    /// migrate.
+    pub fn reject(&self, name: impl Into<String>, reason: impl Into<String>) {
+        (self.0.lock().rejected).insert(name.into(), reason.into());
+    }
+
+    /// Returns the names of the resources that cannot move, and the reasons.
+    pub fn rejected(&self) -> Vec<(String, String)> {
+        let list = self.0.lock();
+        let rejected = list.rejected.iter();
+        rejected.map(|(n, r)| (n.clone(), r.clone())).collect()
+    }
+
     /// Returns the names of all resources in ascending order.
     pub fn names(&self) -> Vec<String> {
         let list = self.0.lock();
@@ -204,7 +219,11 @@ impl ExternalResources {
 impl Inspect for ExternalResources {
     fn inspect(&self, req: inspect::Request<'_>) {
         let mut resp = req.respond();
-        for entry in self.0.lock().resources.values() {
+        let list = self.0.lock();
+        for (name, reason) in &list.rejected {
+            resp.field(name, format!("cannot move: {reason}"));
+        }
+        for entry in list.resources.values() {
             let state = match entry.resource {
                 Some(_) => "available",
                 None => "used by a migration",
