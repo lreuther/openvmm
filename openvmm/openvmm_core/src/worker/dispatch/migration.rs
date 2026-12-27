@@ -40,6 +40,7 @@ use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::RefreshDetail;
 use vm_resource::ResourceName;
 use vmcore::migration::MigrationPhase;
+use vmcore::migration::PendingIoAfterStop;
 use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::SavedStateBlob;
 
@@ -210,8 +211,8 @@ impl migration_orchestration::MemoryChanges for MemoryChanges {
         Ok(Box::new(CollectedPages(self.changes.collect(block)?)))
     }
 
-    fn begin_final(&self) -> Result<(), TrackingError> {
-        self.changes.begin_final()?;
+    fn begin_final(&self, pending_io: PendingIoAfterStop) -> Result<(), TrackingError> {
+        self.changes.begin_final(pending_io)?;
         Ok(())
     }
 

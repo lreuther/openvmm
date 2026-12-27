@@ -249,6 +249,23 @@ async fn source_waits_if_a_resource_cannot_return() {
     runs_on_source(&vm, &mut nodes).await;
 }
 
+/// The time limit of a step must not interrupt this. A second try would believe that the resource
+/// is still open.
+#[async_test]
+async fn closing_again_can_take_long() {
+    let fails = Behavior::FailTimes(Arc::new(AtomicU32::new(1)));
+    let vm = vm_with(3)
+        .resource(Role::Source, 0, Acquire, fails)
+        // This ends the attempt, too.
+        .resource(Role::Source, 1, Release, Behavior::Delay(2 * STEP_LIMIT));
+    let mut nodes = start(&vm);
+    let events = nodes.source.transfer().await;
+    assert!(events.contains(&VmCannotReturn), "{events:?}");
+    assert!(owned_by(&vm, None));
+    nodes.source.resume().await.unwrap();
+    runs_on_source(&vm, &mut nodes).await;
+}
+
 /// As before, but the client gives up.
 #[async_test]
 async fn source_ends_without_its_resources() {
@@ -339,6 +356,30 @@ async fn destination_does_not_report_an_open_resource() {
     let error = unusable(&nodes.destination).await;
     let names = item_names(&error);
     assert_eq!(names, [unit_name(2), resource_name(1)], "{error}");
+}
+
+/// The destination repeats the I/O that was in progress when the VM stopped. It can change its
+/// buffer after the memory was sent.
+#[async_test]
+async fn late_io_can_change_its_buffer() {
+    const BUFFER: u64 = 2 * 4096 + 5;
+    for change in [BUFFER, BUFFER + 8] {
+        let gate = Arc::new(Gate::default());
+        let vm = vm_with(2)
+            .with(1, Operation::Save, Behavior::Block(gate.clone()))
+            .with(1, Operation::Save, Behavior::Write(change))
+            .resource(Role::Source, 1, Complete, Behavior::Block(gate.clone()))
+            .resource(Role::Source, 1, Complete, Behavior::Write(BUFFER));
+        let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
+            source.verify_memory_checksums = true;
+        });
+        while nodes.source.events.next().await.unwrap() != FirstMemoryPassDone {}
+        gate.open();
+        let events = nodes.destination.transfer().await;
+        let succeeded = events.last() == Some(&TransferEnded(TransferResult::Succeeded));
+        // The checksums still find another change in the same page.
+        assert_eq!(succeeded, change == BUFFER, "{events:?}");
+    }
 }
 
 #[async_test]

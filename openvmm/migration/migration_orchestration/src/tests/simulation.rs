@@ -188,6 +188,7 @@ struct SimulatedResource {
     role: Role,
     storage: Arc<Storage>,
     behaviors: Vec<(ResourceOperation, Behavior)>,
+    memory: Arc<TestMemory>,
     state: Arc<Mutex<State>>,
     tracks_io: bool,
 }
@@ -264,6 +265,7 @@ impl VmBuilder {
                 behaviors: behaviors
                     .map(|(_, _, operation, behavior)| (*operation, behavior.clone()))
                     .collect(),
+                memory: memory.clone(),
                 state: state.clone(),
                 tracks_io: false,
             }) as Box<dyn ExternalResource>
@@ -505,7 +507,9 @@ impl SimulatedResource {
                     CancelContext::new().with_timeout(*delay).cancelled().await;
                 }
                 Behavior::Block(gate) => gate.wait().await,
-                Behavior::Write(_) | Behavior::Read(..) => unreachable!("only for units"),
+                // The result belongs to the operation, see below.
+                Behavior::Write(gpa) => self.memory.write(*gpa, 1),
+                Behavior::Read(..) => unreachable!("only for units"),
             }
         }
         let mut state = self.state.lock();
@@ -579,7 +583,11 @@ impl ExternalResource for SimulatedResource {
     async fn complete_pending_io(&mut self) -> Vec<Range<u64>> {
         let completed = self.run(ResourceOperation::Complete).await;
         completed.expect("this cannot fail");
-        Vec::new()
+        let writes = self.behaviors.iter().filter_map(|behavior| match behavior {
+            (ResourceOperation::Complete, Behavior::Write(gpa)) => Some(*gpa..*gpa + 8),
+            _ => None,
+        });
+        writes.collect()
     }
 
     async fn release_ownership(&mut self) -> ResourceFingerprint {

@@ -38,7 +38,8 @@
 //!   its pages first, and then leaves the list. The reader uses the opposite
 //!   order, and thus finds the pages in at least one place.
 //! - A lock for an I/O must have ended before the final query. See
-//!   [`WriteLogSession::active_io`].
+//!   [`WriteLogSession::active_io`]. The only exception is an I/O that is repeated after a
+//!   migration, see [`GuestMemory::for_repeatable_io`](crate::GuestMemory::for_repeatable_io).
 
 mod bits;
 
@@ -108,7 +109,17 @@ pub struct WriteLog {
     /// on whether the log is on.
     held: Mutex<HeldPages>,
     active_io: IoCounters,
+    repeatable_io: IoCounters,
     untracked: UntrackedAccess,
+}
+
+/// What happens to an I/O that is in progress when a VM moves to another host.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum IoKind {
+    /// Its result would be lost, so it must end before.
+    Once,
+    /// The other host repeats it.
+    Repeatable,
 }
 
 /// The pages of each lock.
@@ -159,7 +170,15 @@ impl WriteLog {
             bits: AtomicPtr::new(null_mut()),
             held: Default::default(),
             active_io: Default::default(),
+            repeatable_io: Default::default(),
             untracked,
+        }
+    }
+
+    fn io_counters(&self, kind: IoKind) -> &IoCounters {
+        match kind {
+            IoKind::Once => &self.active_io,
+            IoKind::Repeatable => &self.repeatable_io,
         }
     }
 
@@ -276,6 +295,7 @@ impl LockedMemory {
 pub(crate) struct IoWrites<'a> {
     /// All logs of the memory. This can include some that the I/O does not need.
     logs: &'a [Arc<WriteLog>],
+    kind: IoKind,
     /// The counter in each log. The I/O can end on another thread.
     counter: usize,
     pub memory: LockedMemory,
@@ -283,13 +303,15 @@ pub(crate) struct IoWrites<'a> {
 
 impl<'a> IoWrites<'a> {
     #[inline]
-    pub fn new(logs: &'a [Arc<WriteLog>]) -> Self {
+    pub fn new(logs: &'a [Arc<WriteLog>], kind: IoKind) -> Self {
         let counter = IoCounters::of_this_thread();
         for log in logs {
-            log.active_io.0[counter].0.fetch_add(1, Ordering::Relaxed);
+            let counters = log.io_counters(kind);
+            counters.0[counter].0.fetch_add(1, Ordering::Relaxed);
         }
         Self {
             logs,
+            kind,
             counter,
             memory: Default::default(),
         }
@@ -306,7 +328,7 @@ impl Drop for IoWrites<'_> {
             }
         }
         for log in self.logs {
-            let counter = &log.active_io.0[self.counter].0;
+            let counter = &log.io_counters(self.kind).0[self.counter].0;
             counter.fetch_sub(1, Ordering::Release);
         }
     }
@@ -431,9 +453,14 @@ impl WriteLogSession {
     }
 
     /// Returns the number of locks for an I/O that writes. If this is 0, all their
-    /// pages are marked.
+    /// pages are marked. This does not include [`Self::repeatable_io`].
     pub fn active_io(&self) -> usize {
         self.log.active_io.sum()
+    }
+
+    /// As [`Self::active_io`], for the I/O that is repeated after a migration.
+    pub fn repeatable_io(&self) -> usize {
+        self.log.repeatable_io.sum()
     }
 }
 

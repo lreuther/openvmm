@@ -20,6 +20,7 @@ use super::phase_failed;
 use crate::gate::all_open;
 use crate::protocol::MAX_RESOURCES;
 use crate::protocol::ResourceDescription;
+use crate::transfer::checksums::merge;
 use crate::vm::UnitError;
 use futures::future::join_all;
 use mesh::CancelContext;
@@ -27,6 +28,7 @@ use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use parking_lot::Mutex;
+use std::ops::Range;
 use std::time::Duration;
 use thiserror::Error;
 use vmcore::migration::ExpectedContent;
@@ -56,6 +58,8 @@ struct State {
     expected: Option<ExpectedContent>,
     /// The properties at the start of the attempt.
     properties: ResourceProperties,
+    /// The addresses that the I/O can change that was in progress when the units stopped.
+    changed_memory: Vec<Range<u64>>,
 }
 
 /// Why a resource does not continue.
@@ -75,6 +79,7 @@ impl Resource {
                 open,
                 expected: None,
                 properties: Default::default(),
+                changed_memory: Vec::new(),
             }),
         }
     }
@@ -97,10 +102,12 @@ impl Resource {
     }
 
     /// Completes all I/O, and closes the resource. No unit runs.
-    async fn close(&self) {
+    ///
+    /// If this is dropped, the resource can still be open.
+    async fn close(&self, flush_limit: Duration) {
         let mut resource = self.get().await;
         resource.complete_pending_io().await;
-        if let Err(error) = resource.flush_cached_writes().await {
+        if let Err(error) = limited(flush_limit, resource.flush_cached_writes()).await {
             // The guest gets the same error when it wants to be sure that its data is stored.
             tracing::error!(
                 resource = resource.resource_name(),
@@ -283,6 +290,15 @@ impl SourceTasks<'_> {
         fingerprints.collect()
     }
 
+    /// Waits until no I/O can change the memory any more. Returns the addresses that can have
+    /// changed since the units stopped.
+    pub async fn changed_by_pending_io(&self) -> Vec<Range<u64>> {
+        self.finish.all_ended().await;
+        let resources = self.tasks.resources.iter();
+        let changed = resources.flat_map(|r| r.state.lock().changed_memory.clone());
+        merge(changed.collect())
+    }
+
     /// Moves a resource through the blackout.
     pub async fn run_resource(&self, index: usize) {
         let tasks = &self.tasks;
@@ -320,7 +336,8 @@ impl SourceTasks<'_> {
         tasks.unless_aborted(index, "is in use", stopped).await?;
         let finish = async {
             let mut resource_guard = resource.get().await;
-            resource_guard.complete_pending_io().await;
+            let changed_memory = resource_guard.complete_pending_io().await;
+            resource.state.lock().changed_memory = changed_memory;
             resource_guard.flush_cached_writes().await?;
             let properties = resource_guard.read_properties().await?;
             let expected = resource.state.lock().properties.clone();
@@ -357,20 +374,11 @@ impl SourceTasks<'_> {
             tasks.reports.send(Report::ResourcesReopened);
             return;
         }
-        let close = tasks.for_all(|resource| async {
-            if resource.is_open() {
-                resource.close().await;
-            }
-            Ok(())
-        });
-        for item in close.await {
-            // The other node never got it.
-            tracing::error!(
-                resource = item.name,
-                error = item.error,
-                "an external resource stays open, although the VM cannot continue"
-            );
-        }
+        // As in the blackout, this always waits for the end. Otherwise, nobody would know whether
+        // a resource is open when the client tries this again. No unit has used it.
+        let limit = tasks.session.timeouts().step;
+        let open = tasks.resources.iter().filter(|resource| resource.is_open());
+        join_all(open.map(|resource| resource.close(limit))).await;
         let message = "an external resource of the VM cannot be opened again";
         let mut error = tasks.session.local(Reason::ResourceUnavailable, message);
         error.items = errors;
@@ -435,10 +443,11 @@ impl DestinationTasks<'_> {
     /// Closes all resources, after all units have stopped. Returns the ones that can still be in
     /// use, for example because a write does not end. The other node must not use them.
     pub async fn close_resources(&self, units_stopped: bool) -> Vec<Item> {
+        let limit = self.tasks.session.timeouts().step;
         let close = self.tasks.for_all(|resource| async move {
             if resource.is_open() {
                 anyhow::ensure!(units_stopped, "a state unit does not stop");
-                resource.close().await;
+                resource.close(limit).await;
             }
             Ok(())
         });

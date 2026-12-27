@@ -21,12 +21,14 @@ mod negotiation;
 pub use content::Checksum;
 pub use content::GuestMemoryChecksums;
 pub use content::GuestMemoryPages;
+pub use content::IgnoredBytes;
 pub use content::InvalidContent;
 pub use content::MAX_CHECKSUMS;
 pub use content::MAX_CONTENT_HEADER;
 pub use content::MAX_MAP_BLOCK;
 pub use content::MAX_REQUEST_RANGES;
 pub use content::MEMORY_CHUNK;
+pub use content::MemoryChecksum;
 pub use content::MemoryContent;
 #[cfg(any(test, feature = "fuzzing"))]
 pub use content::PageRange;
