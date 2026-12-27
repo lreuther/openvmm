@@ -37,12 +37,14 @@
 #![forbid(unsafe_code)]
 
 pub mod loopback;
+pub mod migration;
 pub mod null;
 pub mod quiesce;
 pub mod resolve;
 pub mod tests;
 
 use async_trait::async_trait;
+use event_listener::Event;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::TryFutureExt;
@@ -58,9 +60,11 @@ use null::NullEndpoint;
 use pal_async::driver::Driver;
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::task::Context;
 use std::task::Poll;
 use thiserror::Error;
+use vmcore::migration::ResourceRegistration;
 
 pub use net_backend_core::*;
 
@@ -228,6 +232,15 @@ pub trait Queue: Send + InspectMut {
     fn tx_poll(&mut self, pool: &mut dyn BufferAccess, done: &mut [TxId])
     -> Result<usize, TxError>;
 
+    /// Sends a complete Ethernet frame of the host to the network, as if the guest had sent
+    /// it. The frontend and the guest do not learn of it.
+    ///
+    /// The frame can get lost, for example because the network is busy.
+    fn send_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        let _ = frame;
+        anyhow::bail!("the network backend cannot send frames of the host")
+    }
+
     /// Returns the queue's quiesce support, if any.
     ///
     /// Must return `Some` if the endpoint that created this queue returns
@@ -329,9 +342,36 @@ enum DisconnectableEndpointUpdate {
     EndpointDisconnected(Rpc<(), Option<Box<dyn Endpoint>>>),
 }
 
+/// What a [`DisconnectableEndpoint`] and its control share.
+struct DisconnectableBackend {
+    endpoint: Option<Box<dyn Endpoint>>,
+    null_endpoint: Box<dyn Endpoint>,
+    receive_update: mesh::Receiver<DisconnectableEndpointUpdate>,
+}
+
+impl DisconnectableBackend {
+    fn current(&self) -> &dyn Endpoint {
+        self.endpoint
+            .as_ref()
+            .unwrap_or(&self.null_endpoint)
+            .as_ref()
+    }
+
+    fn current_mut(&mut self) -> &mut dyn Endpoint {
+        self.endpoint
+            .as_mut()
+            .unwrap_or(&mut self.null_endpoint)
+            .as_mut()
+    }
+}
+
 pub struct DisconnectableEndpointControl {
     send_update: mesh::Sender<DisconnectableEndpointUpdate>,
     is_ordered: Option<bool>,
+    /// A device that runs holds the lock while it waits for an action of the endpoint.
+    backend: Weak<Mutex<DisconnectableBackend>>,
+    /// Only for [`DisconnectableEndpoint::with_properties`].
+    queues: Option<Arc<DisconnectableQueues>>,
 }
 
 impl DisconnectableEndpointControl {
@@ -356,9 +396,48 @@ impl DisconnectableEndpointControl {
             .map_err(anyhow::Error::from)
             .await
     }
+
+    /// Disconnects and stops the endpoint of a device that is stopped. In contrast to
+    /// [`Self::disconnect`], the device does not take part in this. It keeps its queues, which
+    /// lose all packets until the next [`Self::connect`].
+    ///
+    /// Panics unless [`DisconnectableEndpoint::with_properties`] has created the endpoint.
+    pub async fn disconnect_stopped(&mut self) {
+        let queues = self.queues();
+        let Some(backend) = self.backend.upgrade() else {
+            // The device is gone, together with its endpoint.
+            return;
+        };
+        let mut backend = backend.lock().await;
+        // The device might not know the latest endpoint yet.
+        while let Ok(update) = backend.receive_update.try_recv() {
+            match update {
+                DisconnectableEndpointUpdate::EndpointConnected(endpoint) => {
+                    backend.endpoint = Some(endpoint);
+                }
+                DisconnectableEndpointUpdate::EndpointDisconnected(rpc) => {
+                    rpc.complete(backend.endpoint.take());
+                }
+            }
+        }
+        for slot in queues.current() {
+            let queue = slot.lock().take();
+            drop(queue);
+        }
+        if let Some(mut endpoint) = backend.endpoint.take() {
+            endpoint.stop().await;
+        }
+    }
+
+    fn queues(&self) -> &Arc<DisconnectableQueues> {
+        let queues = self.queues.as_ref();
+        queues.expect("the queues cannot be disconnected from their device")
+    }
 }
 
-pub struct DisconnectableEndpointCachedState {
+/// What a device can ask an endpoint for at any time.
+#[derive(Clone)]
+pub struct EndpointProperties {
     is_ordered: bool,
     tx_offload_support: TxOffloadSupport,
     multiqueue_support: MultiQueueSupport,
@@ -366,61 +445,122 @@ pub struct DisconnectableEndpointCachedState {
     link_speed: u64,
 }
 
+impl EndpointProperties {
+    pub fn new(endpoint: &dyn Endpoint) -> Self {
+        Self {
+            is_ordered: endpoint.is_ordered(),
+            tx_offload_support: endpoint.tx_offload_support(),
+            multiqueue_support: endpoint.multiqueue_support(),
+            tx_fast_completions: endpoint.tx_fast_completions(),
+            link_speed: endpoint.link_speed(),
+        }
+    }
+}
+
 pub struct DisconnectableEndpoint {
-    endpoint: Option<Box<dyn Endpoint>>,
-    null_endpoint: Box<dyn Endpoint>,
-    cached_state: Option<DisconnectableEndpointCachedState>,
-    receive_update: Arc<Mutex<mesh::Receiver<DisconnectableEndpointUpdate>>>,
+    backend: Arc<Mutex<DisconnectableBackend>>,
+    cached_state: Option<EndpointProperties>,
     notify_disconnect_complete: Option<(
         Rpc<(), Option<Box<dyn Endpoint>>>,
         Option<Box<dyn Endpoint>>,
     )>,
+    /// Only if the control can disconnect the queues from a stopped device.
+    queues: Option<Arc<DisconnectableQueues>>,
+    /// Only if a migration can move the endpoint.
+    _registration: Option<ResourceRegistration>,
 }
 
 impl InspectMut for DisconnectableEndpoint {
     fn inspect_mut(&mut self, req: inspect::Request<'_>) {
-        self.current_mut().inspect_mut(req)
+        // The control only holds the lock while the device is stopped.
+        if let Some(mut backend) = self.backend.try_lock() {
+            backend.current_mut().inspect_mut(req)
+        }
     }
 }
 
 impl DisconnectableEndpoint {
     pub fn new() -> (Self, DisconnectableEndpointControl) {
-        let (endpoint_tx, endpoint_rx) = mesh::channel();
+        Self::create(None, None)
+    }
+
+    /// Returns an endpoint that a device can use before the first
+    /// [`DisconnectableEndpointControl::connect`]. The control can also disconnect it while the
+    /// device is stopped, so each queue has a lock.
+    pub fn with_properties(
+        properties: EndpointProperties,
+    ) -> (Self, DisconnectableEndpointControl) {
+        Self::create(Some(properties), Some(Arc::default()))
+    }
+
+    fn create(
+        cached_state: Option<EndpointProperties>,
+        queues: Option<Arc<DisconnectableQueues>>,
+    ) -> (Self, DisconnectableEndpointControl) {
+        let (send_update, receive_update) = mesh::channel();
+        let backend = Arc::new(Mutex::new(DisconnectableBackend {
+            endpoint: None,
+            null_endpoint: Box::new(NullEndpoint::new()),
+            receive_update,
+        }));
         let control = DisconnectableEndpointControl {
-            send_update: endpoint_tx,
-            is_ordered: None,
+            send_update,
+            is_ordered: cached_state.as_ref().map(|state| state.is_ordered),
+            backend: Arc::downgrade(&backend),
+            queues: queues.clone(),
         };
-        (
-            Self {
-                endpoint: None,
-                null_endpoint: Box::new(NullEndpoint::new()),
-                cached_state: None,
-                receive_update: Arc::new(Mutex::new(endpoint_rx)),
-                notify_disconnect_complete: None,
-            },
-            control,
-        )
+        let endpoint = Self {
+            backend,
+            cached_state,
+            notify_disconnect_complete: None,
+            queues,
+            _registration: None,
+        };
+        (endpoint, control)
     }
 
-    fn current(&self) -> &dyn Endpoint {
-        self.endpoint
-            .as_ref()
-            .unwrap_or(&self.null_endpoint)
-            .as_ref()
+    fn update(
+        &mut self,
+        backend: &mut DisconnectableBackend,
+        update: DisconnectableEndpointUpdate,
+    ) {
+        match update {
+            DisconnectableEndpointUpdate::EndpointConnected(endpoint) => {
+                let mut state = EndpointProperties::new(&*endpoint);
+                let old_endpoint = backend.endpoint.replace(endpoint);
+                assert!(old_endpoint.is_none());
+                if let Some(prev) = &self.cached_state {
+                    assert!(
+                        !prev.is_ordered || state.is_ordered,
+                        "network endpoint reattached as unordered after being ordered"
+                    );
+                    state.is_ordered = prev.is_ordered;
+                }
+                self.cached_state = Some(state);
+            }
+            DisconnectableEndpointUpdate::EndpointDisconnected(rpc) => {
+                let old_endpoint = backend.endpoint.take();
+                // Wait until the next call into this function to notify the
+                // caller that the operation has completed. This makes it more
+                // likely that the endpoint is no longer referenced (old queues
+                // have been disposed, etc.).
+                self.notify_disconnect_complete = Some((rpc, old_endpoint));
+            }
+        }
     }
 
-    fn current_mut(&mut self) -> &mut dyn Endpoint {
-        self.endpoint
-            .as_mut()
-            .unwrap_or(&mut self.null_endpoint)
-            .as_mut()
+    fn properties(&self) -> &EndpointProperties {
+        self.cached_state
+            .as_ref()
+            .expect("Endpoint needs connected at least once before use")
     }
 }
 
 #[async_trait]
 impl Endpoint for DisconnectableEndpoint {
     fn endpoint_type(&self) -> &'static str {
-        self.current().endpoint_type()
+        let backend = self.backend.try_lock();
+        backend.map_or("disconnected", |backend| backend.current().endpoint_type())
     }
 
     async fn get_queues(
@@ -429,39 +569,50 @@ impl Endpoint for DisconnectableEndpoint {
         rss: Option<&RssConfig<'_>>,
         queues: &mut Vec<Box<dyn Queue>>,
     ) -> anyhow::Result<()> {
-        self.current_mut().get_queues(config, rss, queues).await
+        let backend = self.backend.clone();
+        let mut backend = backend.lock().await;
+        let Some(shared) = self.queues.clone() else {
+            return backend.current_mut().get_queues(config, rss, queues).await;
+        };
+        // The device gets the queues of the latest endpoint now, so it needs no restart for it.
+        while let Ok(update) = backend.receive_update.try_recv() {
+            self.update(&mut backend, update);
+        }
+        let mut slots = Vec::new();
+        slots.resize_with(config.len(), Arc::<QueueSlot>::default);
+        if let Some(endpoint) = &mut backend.endpoint {
+            let mut connected = Vec::new();
+            endpoint.get_queues(config, rss, &mut connected).await?;
+            assert_eq!(connected.len(), slots.len());
+            for (slot, queue) in slots.iter().zip(connected) {
+                *slot.lock() = Some(queue);
+            }
+        }
+        *shared.slots.lock() = slots.iter().map(Arc::downgrade).collect();
+        shared.changed.notify(usize::MAX);
+        let slots = slots.into_iter();
+        queues.extend(slots.map(|slot| Box::new(DisconnectableQueue { slot }) as Box<dyn Queue>));
+        Ok(())
     }
 
     async fn stop(&mut self) {
-        self.current_mut().stop().await
+        self.backend.lock().await.current_mut().stop().await
     }
 
     fn is_ordered(&self) -> bool {
-        self.cached_state
-            .as_ref()
-            .expect("Endpoint needs connected at least once before use")
-            .is_ordered
+        self.properties().is_ordered
     }
 
     fn tx_offload_support(&self) -> TxOffloadSupport {
-        self.cached_state
-            .as_ref()
-            .expect("Endpoint needs connected at least once before use")
-            .tx_offload_support
+        self.properties().tx_offload_support
     }
 
     fn multiqueue_support(&self) -> MultiQueueSupport {
-        self.cached_state
-            .as_ref()
-            .expect("Endpoint needs connected at least once before use")
-            .multiqueue_support
+        self.properties().multiqueue_support
     }
 
     fn tx_fast_completions(&self) -> bool {
-        self.cached_state
-            .as_ref()
-            .expect("Endpoint needs connected at least once before use")
-            .tx_fast_completions
+        self.properties().tx_fast_completions
     }
 
     fn supports_queue_quiesce(&self) -> bool {
@@ -471,11 +622,13 @@ impl Endpoint for DisconnectableEndpoint {
     }
 
     async fn set_data_path_to_guest_vf(&self, use_vf: bool) -> anyhow::Result<()> {
-        self.current().set_data_path_to_guest_vf(use_vf).await
+        let backend = self.backend.lock().await;
+        backend.current().set_data_path_to_guest_vf(use_vf).await
     }
 
     async fn get_data_path_to_guest_vf(&self) -> anyhow::Result<bool> {
-        self.current().get_data_path_to_guest_vf().await
+        let backend = self.backend.lock().await;
+        backend.current().get_data_path_to_guest_vf().await
     }
 
     async fn wait_for_endpoint_action(&mut self) -> EndpointAction {
@@ -489,74 +642,164 @@ impl Endpoint for DisconnectableEndpoint {
             DisconnectableEndpointUpdate(DisconnectableEndpointUpdate),
             UpdateFromEndpoint(EndpointAction),
         }
-        let receiver = self.receive_update.clone();
-        let mut receive_update = receiver.lock().await;
-        let update = async {
-            match receive_update.next().await {
-                Some(m) => Message::DisconnectableEndpointUpdate(m),
-                None => {
-                    pending::<()>().await;
-                    unreachable!()
+        let backend = self.backend.clone();
+        let mut backend = backend.lock().await;
+        loop {
+            let DisconnectableBackend {
+                endpoint,
+                null_endpoint,
+                receive_update,
+            } = &mut *backend;
+            let update = async {
+                match receive_update.next().await {
+                    Some(m) => Message::DisconnectableEndpointUpdate(m),
+                    None => {
+                        pending::<()>().await;
+                        unreachable!()
+                    }
                 }
+            };
+            let ep_update = endpoint
+                .as_mut()
+                .unwrap_or(null_endpoint)
+                .wait_for_endpoint_action()
+                .map(Message::UpdateFromEndpoint);
+            let m = (update, ep_update).race().await;
+            match m {
+                Message::DisconnectableEndpointUpdate(update) => {
+                    self.update(&mut backend, update);
+                    // A device without queues asks for them when it needs them.
+                    if (self.queues.as_ref()).is_none_or(|queues| !queues.current().is_empty()) {
+                        return EndpointAction::RestartRequired;
+                    }
+                }
+                Message::UpdateFromEndpoint(update) => return update,
             }
-        };
-        let ep_update = self
-            .current_mut()
-            .wait_for_endpoint_action()
-            .map(Message::UpdateFromEndpoint);
-        let m = (update, ep_update).race().await;
-        match m {
-            Message::DisconnectableEndpointUpdate(
-                DisconnectableEndpointUpdate::EndpointConnected(endpoint),
-            ) => {
-                let old_endpoint = self.endpoint.take();
-                assert!(old_endpoint.is_none());
-                self.endpoint = Some(endpoint);
-                let new_is_ordered = self.current().is_ordered();
-                let is_ordered = if let Some(prev) = &self.cached_state {
-                    assert!(
-                        !prev.is_ordered || new_is_ordered,
-                        "network endpoint reattached as unordered after being ordered"
-                    );
-                    prev.is_ordered
-                } else {
-                    new_is_ordered
-                };
-                self.cached_state = Some(DisconnectableEndpointCachedState {
-                    is_ordered,
-                    tx_offload_support: self.current().tx_offload_support(),
-                    multiqueue_support: self.current().multiqueue_support(),
-                    tx_fast_completions: self.current().tx_fast_completions(),
-                    link_speed: self.current().link_speed(),
-                });
-                EndpointAction::RestartRequired
-            }
-            Message::DisconnectableEndpointUpdate(
-                DisconnectableEndpointUpdate::EndpointDisconnected(rpc),
-            ) => {
-                let old_endpoint = self.endpoint.take();
-                // Wait until the next call into this function to notify the
-                // caller that the operation has completed. This makes it more
-                // likely that the endpoint is no longer referenced (old queues
-                // have been disposed, etc.).
-                self.notify_disconnect_complete = Some((rpc, old_endpoint));
-                EndpointAction::RestartRequired
-            }
-            Message::UpdateFromEndpoint(update) => update,
         }
     }
 
     fn link_speed(&self) -> u64 {
-        self.cached_state
-            .as_ref()
-            .expect("Endpoint needs connected at least once before use")
-            .link_speed
+        self.properties().link_speed
+    }
+}
+
+/// The queues of a device whose endpoint can be disconnected while it is stopped.
+#[derive(Default)]
+struct DisconnectableQueues {
+    /// The current ones. The device drops them before it gets new ones.
+    slots: parking_lot::Mutex<Vec<Weak<QueueSlot>>>,
+    /// The device has new queues.
+    changed: Event,
+}
+
+/// The queue of the connected endpoint.
+type QueueSlot = parking_lot::Mutex<Option<Box<dyn Queue>>>;
+
+impl DisconnectableQueues {
+    fn current(&self) -> Vec<Arc<QueueSlot>> {
+        self.slots.lock().iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Sends a frame of the host as soon as the device uses a connected endpoint.
+    async fn send_host_frame(&self, frame: &[u8]) -> anyhow::Result<()> {
+        loop {
+            let changed = self.changed.listen();
+            for slot in self.current() {
+                if let Some(queue) = slot.lock().as_mut() {
+                    return queue.send_host_frame(frame);
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+/// A queue that receives nothing and drops what the guest sends while it is disconnected.
+///
+/// It does not forward the statistics of the queue, its support for quiesce, or its target
+/// processor. The endpoints that a migration can move do not use them.
+struct DisconnectableQueue {
+    slot: Arc<QueueSlot>,
+}
+
+impl Drop for DisconnectableQueue {
+    fn drop(&mut self) {
+        // Somebody else can still refer to the slot. An endpoint must not stop before its queue
+        // is gone.
+        let queue = self.slot.lock().take();
+        drop(queue);
+    }
+}
+
+impl InspectMut for DisconnectableQueue {
+    fn inspect_mut(&mut self, req: inspect::Request<'_>) {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.inspect_mut(req),
+            None => req.value("disconnected"),
+        }
+    }
+}
+
+impl Queue for DisconnectableQueue {
+    fn poll_ready(&mut self, cx: &mut Context<'_>, pool: &mut dyn BufferAccess) -> Poll<()> {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.poll_ready(cx, pool),
+            None => Poll::Pending,
+        }
+    }
+
+    fn rx_avail(&mut self, pool: &mut dyn BufferAccess, done: &[RxId]) {
+        // The next queues get all free buffers again.
+        if let Some(queue) = self.slot.lock().as_mut() {
+            queue.rx_avail(pool, done);
+        }
+    }
+
+    fn rx_poll(
+        &mut self,
+        pool: &mut dyn BufferAccess,
+        packets: &mut [RxId],
+    ) -> anyhow::Result<usize> {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.rx_poll(pool, packets),
+            None => Ok(0),
+        }
+    }
+
+    fn tx_avail(
+        &mut self,
+        pool: &mut dyn BufferAccess,
+        segments: &[TxSegment],
+    ) -> anyhow::Result<(bool, usize)> {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.tx_avail(pool, segments),
+            None => Ok((true, segments.len())),
+        }
+    }
+
+    fn tx_poll(
+        &mut self,
+        pool: &mut dyn BufferAccess,
+        done: &mut [TxId],
+    ) -> Result<usize, TxError> {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.tx_poll(pool, done),
+            None => Ok(0),
+        }
+    }
+
+    fn send_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        match self.slot.lock().as_mut() {
+            Some(queue) => queue.send_host_frame(frame),
+            None => anyhow::bail!("the network endpoint is disconnected"),
+        }
     }
 }
 
 #[cfg(test)]
 mod disconnectable_endpoint_tests {
     use super::*;
+    use pal_async::async_test;
     use test_with_tracing::test;
 
     #[derive(InspectMut)]
@@ -610,5 +853,13 @@ mod disconnectable_endpoint_tests {
         control
             .connect(Box::new(TestEndpoint { is_ordered: true }))
             .unwrap();
+    }
+
+    /// Whoever waits for the end of an endpoint must not wait forever.
+    #[async_test]
+    async fn control_notices_that_the_endpoint_is_gone() {
+        let (endpoint, mut control) = DisconnectableEndpoint::new();
+        drop(endpoint);
+        assert!(control.disconnect().await.is_err());
     }
 }

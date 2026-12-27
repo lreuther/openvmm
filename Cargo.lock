@@ -5505,6 +5505,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "event-listener",
  "futures",
  "futures-concurrency",
  "guestmem",
@@ -5521,6 +5522,7 @@ dependencies = [
  "tracing",
  "vm_resource",
  "vm_topology",
+ "vmcore",
 ]
 
 [[package]]

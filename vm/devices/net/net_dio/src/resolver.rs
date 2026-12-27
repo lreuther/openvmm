@@ -6,7 +6,9 @@ use anyhow::Context;
 use guid::Guid;
 use net_backend::resolve::ResolveEndpointParams;
 use net_backend::resolve::ResolvedEndpoint;
+use net_backend_resources::dio::DisconnectedDirectIoHandle;
 use net_backend_resources::dio::WindowsDirectIoHandle;
+use std::convert::Infallible;
 use vm_resource::ResolveResource;
 use vm_resource::declare_static_resolver;
 use vm_resource::kind::NetEndpointHandleKind;
@@ -16,6 +18,7 @@ pub struct DioResolver;
 declare_static_resolver! {
     DioResolver,
     (NetEndpointHandleKind, WindowsDirectIoHandle),
+    (NetEndpointHandleKind, DisconnectedDirectIoHandle),
 }
 
 impl ResolveResource<NetEndpointHandleKind, WindowsDirectIoHandle> for DioResolver {
@@ -43,5 +46,18 @@ impl ResolveResource<NetEndpointHandleKind, WindowsDirectIoHandle> for DioResolv
         })?;
         let endpoint = DioEndpoint::new(nic);
         Ok(endpoint.into())
+    }
+}
+
+impl ResolveResource<NetEndpointHandleKind, DisconnectedDirectIoHandle> for DioResolver {
+    type Output = ResolvedEndpoint;
+    type Error = Infallible;
+
+    fn resolve(
+        &self,
+        DisconnectedDirectIoHandle: DisconnectedDirectIoHandle,
+        _input: ResolveEndpointParams,
+    ) -> Result<Self::Output, Self::Error> {
+        Ok(DioEndpoint::disconnected().into())
     }
 }

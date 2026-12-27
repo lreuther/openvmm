@@ -447,6 +447,63 @@ mod tap_tests {
         );
     }
 
+    /// A frame of the host leaves the queue as a frame of the guest does. The kernel answers
+    /// the question for its address.
+    async fn test_tap_host_frame(driver: DefaultDriver) {
+        let (_endpoint, mut queue, mut pool, mem) =
+            rx_queue(&driver, "tap0", Default::default()).await;
+        queue.rx_avail(&mut pool, &(1..64).map(RxId).collect::<Vec<_>>());
+
+        let address = [2, 0, 0, 0, 0, 2];
+        let mut frame = [&[0xff; 6][..], &address, &[8, 6, 0, 1, 8, 0, 6, 4, 0, 1]].concat();
+        frame.extend([&address[..], &[10, 0, 0, 2], &[0; 6], &[10, 0, 0, 1]].concat());
+        frame.resize(60, 0);
+        queue.send_host_frame(&frame).unwrap();
+
+        loop {
+            poll_fn(|cx| queue.poll_ready(cx, &mut pool)).await;
+            let mut packets = [RxId(0)];
+            queue.rx_poll(&mut pool, &mut packets).unwrap();
+            let mut answer = [0; 42];
+            mem.read_at(packets[0].0 as u64 * 2048, &mut answer)
+                .unwrap();
+            // There can be other packets.
+            if answer[..6] == address && answer[12..14] == [8, 6] {
+                assert_eq!(answer[20..22], [0, 2], "not a reply");
+                assert_eq!(answer[28..32], [10, 0, 0, 1]);
+                break;
+            }
+        }
+    }
+
+    /// Whoever wants to open an interface again needs one that does not disappear.
+    fn test_tap_persistent() -> Result<(), libtest_mimic::Failed> {
+        let exists = || {
+            // SAFETY: the name ends with a zero.
+            unsafe { libc::if_nametoindex(c"tap1".as_ptr()) != 0 }
+        };
+        // This creates an interface, which must not stay.
+        let result = tap::open_persistent_tap("tap1");
+        assert!(matches!(result, Err(tap::Error::NotPersistent)));
+        assert!(!exists());
+
+        const TUNSETPERSIST: libc::Ioctl = 0x400454cb;
+        let fd = tap::open_tap("tap1")?;
+        assert!(!tap::is_persistent(&fd)?);
+        // SAFETY: the argument is a number.
+        let result = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST, 1) };
+        assert_eq!(result, 0);
+        drop(fd);
+        for _ in 0..2 {
+            let fd = tap::open_persistent_tap("tap1")?;
+            assert!(tap::is_persistent(&fd)?);
+            // Only one VM can use it.
+            assert!(tap::open_persistent_tap("tap1").is_err());
+        }
+        assert!(exists());
+        Ok(())
+    }
+
     /// Validates that an undersized receive buffer remains at the front until
     /// a later frame fits, preserving receive completion order.
     async fn test_tap_rx_reuses_undersized_buffer(driver: DefaultDriver) {
@@ -978,6 +1035,8 @@ mod tap_tests {
             Trial::test("tap_create", test_tap_create),
             async_trial("tap_get_queues", test_tap_get_queues),
             async_trial("tap_tx_sends_frame", test_tap_tx_sends_frame),
+            async_trial("tap_host_frame", test_tap_host_frame),
+            Trial::test("tap_persistent", test_tap_persistent),
             async_trial("tap_rx_receives_packet", test_tap_rx_receives_packet),
             async_trial(
                 "tap_rx_reuses_undersized_buffer",
