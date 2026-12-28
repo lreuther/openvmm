@@ -10,3 +10,4 @@ mod rom;
 mod spi_layout;
 mod virtio_mmio;
 pub mod vm_loaders;
+mod vmgs_content;

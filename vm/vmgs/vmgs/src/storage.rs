@@ -59,6 +59,10 @@ impl VmgsStorage {
         Ok(storage)
     }
 
+    pub fn disk(&self) -> &Disk {
+        &self.disk
+    }
+
     pub fn validate(&self) -> Result<(), StorageError> {
         let sector_count = self.sector_count();
         let sector_size = self.sector_size();

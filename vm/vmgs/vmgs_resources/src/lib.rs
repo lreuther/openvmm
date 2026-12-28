@@ -67,6 +67,17 @@ impl VmgsResource {
     }
 }
 
+/// Where both nodes of a live migration find the VMGS file.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, MeshPayload)]
+pub enum VmgsLocation {
+    /// Both nodes can open the same file. Only one of them does this at a time.
+    #[default]
+    Shared,
+    /// Each node has its own file. The migration creates the one of the destination, and copies
+    /// the content.
+    Local,
+}
+
 /// VMGS disk resource
 #[derive(MeshPayload, Debug)]
 pub struct VmgsDisk {

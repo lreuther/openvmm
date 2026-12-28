@@ -6,11 +6,16 @@
 //! Only one node can use a VMGS file. The broker keeps its metadata in memory, so it must
 //! forget them when another node uses the file. Otherwise, an early read would show old
 //! variables to the guest, and the next write would destroy the newer ones.
+//!
+//! If the nodes do not share the file, each of them has its own one, and [`VmgsContentReader`]
+//! reads what the destination needs. The fingerprint shows whether the copy is complete.
 
 use crate::VmgsClient;
 use crate::broker::VmgsBrokerError;
 use crate::broker::VmgsBrokerRpc;
 use crate::broker::VmgsBrokerTask;
+use crate::content::ContentError;
+use crate::content::VmgsContent;
 use anyhow::Context;
 use async_trait::async_trait;
 use disk_backend::Disk;
@@ -21,6 +26,7 @@ use mesh::rpc::Rpc;
 use mesh::rpc::RpcSend;
 use pal_async::task::Spawn;
 use pal_async::task::Task;
+use std::sync::Arc;
 use thiserror::Error;
 use vmcore::migration::ExpectedContent;
 use vmcore::migration::ExternalResource;
@@ -28,14 +34,16 @@ use vmcore::migration::ResourceFingerprint;
 use vmcore::migration::ResourceProperties;
 use vmgs::Vmgs;
 use vmgs::VmgsRevision;
+use vmgs_resources::VmgsLocation;
 
 /// Opens the VMGS file again, which must exist.
 pub type OpenVmgsDisk = Box<dyn Fn() -> BoxFuture<'static, anyhow::Result<Disk>> + Send + Sync>;
 
 /// The file of a broker that a migration can close, and open on another node.
 pub struct MovableVmgs {
-    control: mesh::Sender<OwnershipRequest>,
+    control: Arc<mesh::Sender<OwnershipRequest>>,
     open: OpenVmgsDisk,
+    location: VmgsLocation,
     /// What the file contained when its data was written the last time.
     revision: Option<VmgsRevision>,
 }
@@ -44,10 +52,37 @@ pub struct MovableVmgs {
 enum OwnershipRequest {
     /// Write all cached data. Returns what the file contains then, unless another node uses it.
     Flush(Rpc<(), Result<Option<VmgsRevision>, VmgsBrokerError>>),
+    /// Read all of the file, after all requests of the clients that were sent before.
+    Read(Rpc<(), Result<VmgsContent, ReadError>>),
     /// Give the file up, after all requests of the clients that were sent before.
     Take(Rpc<(), Option<Vmgs>>),
     /// The clients can use the file from now on.
     Put(Box<Vmgs>),
+}
+
+/// The content of the file cannot be read.
+#[derive(Debug, Error)]
+pub enum ReadError {
+    /// The migration has not opened the file, or has closed it.
+    #[error("another node uses the VMGS file")]
+    Closed,
+    /// The broker has ended.
+    #[error("the VMGS broker has ended")]
+    BrokerGone,
+    /// The file cannot be read.
+    #[error(transparent)]
+    Content(#[from] ContentError),
+}
+
+/// Reads the content of the file for a copy on another node.
+pub struct VmgsContentReader(Arc<mesh::Sender<OwnershipRequest>>);
+
+impl VmgsContentReader {
+    /// Reads all that the devices of the VM have written. They must be stopped.
+    pub async fn read(&self) -> Result<VmgsContent, ReadError> {
+        let content = self.0.call(OwnershipRequest::Read, ()).await;
+        content.map_err(|_| ReadError::BrokerGone)?
+    }
 }
 
 /// As [`spawn_vmgs_broker`](crate::spawn_vmgs_broker), for a VM that can migrate.
@@ -58,6 +93,7 @@ pub fn spawn_movable_vmgs_broker(
     spawner: impl Spawn,
     vmgs: Option<Vmgs>,
     open: OpenVmgsDisk,
+    location: VmgsLocation,
 ) -> (VmgsClient, Task<()>, MovableVmgs) {
     let (client, requests) = mesh::mpsc_channel();
     let (control, control_recv) = mesh::channel();
@@ -69,8 +105,9 @@ pub fn spawn_movable_vmgs_broker(
     });
     let client = VmgsClient { control: client };
     let vmgs = MovableVmgs {
-        control,
+        control: Arc::new(control),
         open,
+        location,
         revision: None,
     };
     (client, task, vmgs)
@@ -103,11 +140,16 @@ impl MovableBroker {
                         };
                         rpc.handle(flush).await
                     }
+                    Ok(OwnershipRequest::Read(rpc)) => {
+                        self.process_all(&mut requests).await;
+                        let read = async |()| match &self.broker {
+                            Some(broker) => Ok(VmgsContent::read(broker.vmgs.disk()).await?),
+                            None => Err(ReadError::Closed),
+                        };
+                        rpc.handle(read).await
+                    }
                     Ok(OwnershipRequest::Take(rpc)) => {
-                        // A device can stop before the broker has handled its last request.
-                        while let Ok(request) = requests.try_recv() {
-                            self.process(request).await;
-                        }
+                        self.process_all(&mut requests).await;
                         rpc.handle_sync(|()| self.broker.take().map(|broker| broker.vmgs))
                     }
                     Ok(OwnershipRequest::Put(vmgs)) => {
@@ -123,6 +165,14 @@ impl MovableBroker {
             }
         }
         while let Ok(request) = requests.recv().await {
+            self.process(request).await;
+        }
+    }
+
+    /// Handles what the clients have sent before. A device can stop before the broker has
+    /// handled its last request.
+    async fn process_all(&mut self, requests: &mut mesh::Receiver<VmgsBrokerRpc>) {
+        while let Ok(request) = requests.try_recv() {
             self.process(request).await;
         }
     }
@@ -199,6 +249,13 @@ fn check(actual: VmgsRevision, content: &ExpectedContent) -> Result<(), Differen
     Err(DifferentFile::Revision { expected, actual })
 }
 
+impl MovableVmgs {
+    /// Returns what reads the content of the file for another node.
+    pub fn content_reader(&self) -> VmgsContentReader {
+        VmgsContentReader(self.control.clone())
+    }
+}
+
 #[async_trait]
 impl ExternalResource for MovableVmgs {
     fn resource_name(&self) -> &str {
@@ -207,7 +264,14 @@ impl ExternalResource for MovableVmgs {
 
     async fn read_properties(&mut self) -> anyhow::Result<ResourceProperties> {
         // The guest does not see the file.
-        Ok(ResourceProperties::default())
+        let location = match self.location {
+            VmgsLocation::Shared => "shared",
+            VmgsLocation::Local => "local",
+        };
+        Ok(ResourceProperties {
+            fixed: vec![("location".into(), location.into())],
+            storage_size: None,
+        })
     }
 
     fn caches_writes(&self) -> bool {
@@ -301,7 +365,8 @@ mod tests {
                 let disk = disk.clone();
                 async { Ok(disk) }.boxed()
             });
-            let (client, task, vmgs) = spawn_movable_vmgs_broker(driver, vmgs, open);
+            let (client, task, vmgs) =
+                spawn_movable_vmgs_broker(driver, vmgs, open, VmgsLocation::Shared);
             Self {
                 client,
                 vmgs,
@@ -381,6 +446,40 @@ mod tests {
         broken.store(false, Ordering::Relaxed);
         node.acquire(expected).await.unwrap();
         assert_eq!(node.read().await, b"a");
+    }
+
+    /// The destination has its own file, and must get the last write of a device.
+    #[async_test]
+    async fn file_is_copied_to_another_node(driver: DefaultDriver) {
+        let disk = new_disk();
+        let mut source = Node::new(&driver, &disk, true).await;
+        source.write(b"a").await;
+        let client = source.client.clone();
+        let mut write = Box::pin(client.write_file(FILE, b"b".into()));
+        assert!((&mut write).now_or_never().is_none());
+        let content = source.vmgs.content_reader().read().await.unwrap();
+        write.await.unwrap();
+
+        let copy = new_disk();
+        content.write(&copy).await.unwrap();
+        let mut destination = Node::new(&driver, &copy, false).await;
+        let reader = destination.vmgs.content_reader();
+        assert!(matches!(reader.read().await, Err(ReadError::Closed)));
+        let fingerprint = source.vmgs.release_ownership().await;
+        let expected = ExpectedContent::Exactly(fingerprint);
+        destination.acquire(expected).await.unwrap();
+        assert_eq!(destination.read().await, b"b");
+
+        // The devices of the source must not write after this.
+        destination.write(b"c").await;
+        let content = reader.read().await.unwrap();
+        destination.write(b"d").await;
+        let fingerprint = destination.vmgs.release_ownership().await;
+        let copy = new_disk();
+        content.write(&copy).await.unwrap();
+        let mut next = Node::new(&driver, &copy, false).await;
+        let expected = ExpectedContent::Exactly(fingerprint);
+        next.acquire(expected).await.unwrap_err();
     }
 
     /// Nothing changes a file that does not belong to the VM.

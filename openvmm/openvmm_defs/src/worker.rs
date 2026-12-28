@@ -14,6 +14,7 @@ use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
 use vm_resource::kind::SerialBackendHandle;
+use vmgs_resources::VmgsLocation;
 use vmm_core_defs::HaltReason;
 
 /// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
@@ -79,6 +80,9 @@ pub enum HostResourceRequest {
     /// The other process does not keep a copy of the handle, because a file lock would
     /// not end otherwise.
     OpenResource(FailableRpc<String, HostResource>),
+    /// Create the VMGS file of a migration destination with this size in bytes, if each node
+    /// has its own one. It contains only zeros.
+    CreateVmgs(FailableRpc<u64, Resource<DiskHandleKind>>),
 }
 
 /// An external resource that was opened for the VM worker.
@@ -110,4 +114,6 @@ pub struct VmWorkerParameters {
     pub notify: mesh::Sender<HaltReason>,
     /// Opens the external resources of the VM again. `None` if the VM cannot migrate.
     pub host_resources: Option<mesh::Sender<HostResourceRequest>>,
+    /// Whether a migration has to copy the VMGS file.
+    pub vmgs_location: VmgsLocation,
 }

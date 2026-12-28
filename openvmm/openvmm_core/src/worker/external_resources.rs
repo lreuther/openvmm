@@ -4,6 +4,7 @@
 //! Creates the external resources of a VM, so that a live migration can close them on one
 //! node, and open them on the other one.
 
+use super::vmgs_content::VmgsContentUnit;
 use anyhow::Context;
 use async_trait::async_trait;
 use disk_backend::Disk;
@@ -37,9 +38,11 @@ use serial_core::resources::ResolveSerialBackendParams;
 use serial_core::resources::ResolvedSerialBackend;
 use serial_core::resources::SerialBackend;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use vm_resource::AsyncResolveResource;
 use vm_resource::CanResolveTo;
+use vm_resource::Resource;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
@@ -50,16 +53,35 @@ use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmgs::Vmgs;
 use vmgs_broker::VmgsClient;
+use vmgs_broker::content::VmgsContent;
+use vmgs_broker::content::check_disk;
+use vmgs_resources::VmgsLocation;
 use vmgs_resources::VmgsResource;
 
-/// Requests to the process that can open the resources of the VM.
-#[derive(Clone)]
-pub struct HostResources(pub Option<mesh::Sender<HostResourceRequest>>);
+/// How the VM gets its resources from the host.
+#[derive(Clone, Default)]
+pub struct HostResources {
+    /// Requests to the process that can open them. `None` if the VM cannot migrate.
+    pub requests: Option<mesh::Sender<HostResourceRequest>>,
+    /// Whether a migration has to copy the VMGS file.
+    pub vmgs_location: VmgsLocation,
+}
 
 impl HostResources {
+    fn requests(&self) -> anyhow::Result<&mesh::Sender<HostResourceRequest>> {
+        let requests = self.requests.as_ref();
+        requests.context("the VM was not created for this")
+    }
+
     async fn open(&self, name: &str) -> anyhow::Result<HostResource> {
-        let requests = self.0.as_ref().context("the VM was not created for this")?;
+        let requests = self.requests()?;
         let result = requests.call_failable(HostResourceRequest::OpenResource, name.into());
+        Ok(result.await?)
+    }
+
+    async fn create_vmgs(&self, size: u64) -> anyhow::Result<Resource<DiskHandleKind>> {
+        let requests = self.requests()?;
+        let result = requests.call_failable(HostResourceRequest::CreateVmgs, size);
         Ok(result.await?)
     }
 }
@@ -69,6 +91,8 @@ pub struct VmgsBroker {
     pub client: VmgsClient,
     pub task: Task<()>,
     pub registration: Option<ResourceRegistration>,
+    /// Only if a migration has to copy the file.
+    pub content: Option<VmgsContentUnit>,
 }
 
 /// Starts the broker of the VMGS file, unless the VM has none.
@@ -78,6 +102,7 @@ pub async fn start_vmgs_broker(
     driver_source: &VmTaskDriverSource,
     resources: &ExternalResources,
     host_resources: HostResources,
+    migrates: &Arc<AtomicBool>,
 ) -> anyhow::Result<Option<VmgsBroker>> {
     const NAME: &str = "vmgs";
     let open = async |disk| {
@@ -111,8 +136,12 @@ pub async fn start_vmgs_broker(
             )
         }
     };
+    let location = host_resources.vmgs_location;
     let blocker = match &disk {
-        Some(disk) => blocks_migration(disk).await,
+        Some(disk) => blocks_migration(disk).await.or_else(|| match location {
+            VmgsLocation::Local => check_disk(disk).err().map(|error| error.to_string()),
+            VmgsLocation::Shared => None,
+        }),
         None => None,
     };
     drop(disk);
@@ -121,12 +150,13 @@ pub async fn start_vmgs_broker(
         resources.reject(NAME, reason);
     }
     Ok(Some(match vmgs {
-        Some(vmgs) if blocker.is_some() || host_resources.0.is_none() => {
+        Some(vmgs) if blocker.is_some() || host_resources.requests.is_none() => {
             let (client, task) = vmgs_broker::spawn_vmgs_broker(driver, vmgs);
             VmgsBroker {
                 client,
                 task,
                 registration: None,
+                content: None,
             }
         }
         vmgs => {
@@ -137,15 +167,44 @@ pub async fn start_vmgs_broker(
                 resolver: resolver.clone(),
                 driver_source: driver_source.clone(),
             });
+            let creator = opener.clone();
+            // The source can close its file, and the client can want to run the VM, before this
+            // node has written its own one.
+            let (written, is_written) = match (location, &vmgs) {
+                (VmgsLocation::Local, None) => {
+                    let (send, recv) = mesh::oneshot();
+                    let recv = recv.map(|result: Result<(), _>| result.is_ok());
+                    (Some(send), Some(recv.shared()))
+                }
+                _ => (None, None),
+            };
             let open = Box::new(move || {
                 let opener = opener.clone();
-                async move { opener.open().await }.boxed()
+                let is_written = is_written.clone();
+                async move {
+                    if let Some(is_written) = is_written {
+                        anyhow::ensure!(is_written.await, "the file has no content");
+                    }
+                    opener.open().await
+                }
+                .boxed()
             });
-            let (client, task, vmgs) = vmgs_broker::spawn_movable_vmgs_broker(driver, vmgs, open);
+            let (client, task, vmgs) =
+                vmgs_broker::spawn_movable_vmgs_broker(driver, vmgs, open, location);
+            let content = (location == VmgsLocation::Local).then(|| VmgsContentUnit {
+                reader: vmgs.content_reader(),
+                create: Box::new(move |content| {
+                    let opener = creator.clone();
+                    async move { opener.create_vmgs(content).await }.boxed()
+                }),
+                written,
+                migrates: migrates.clone(),
+            });
             VmgsBroker {
                 client,
                 task,
                 registration: Some(resources.register(Box::new(vmgs))),
+                content,
             }
         }
     }))
@@ -173,11 +232,27 @@ impl OpenDisk for Opener {
         let HostResource::Disk(disk) = self.host_resources.open(&self.name).await? else {
             anyhow::bail!("{} is not a disk", self.name);
         };
+        self.resolve(disk).await
+    }
+}
+
+impl Opener {
+    async fn resolve(&self, disk: Resource<DiskHandleKind>) -> anyhow::Result<Disk> {
         let parameters = ResolveDiskParameters {
             read_only: self.read_only,
             driver_source: &self.driver_source,
         };
         Ok(self.resolver.resolve(disk, parameters).await?.0)
+    }
+
+    /// Creates the VMGS file of this node, and closes it.
+    async fn create_vmgs(&self, content: VmgsContent) -> anyhow::Result<()> {
+        let disk = self.host_resources.create_vmgs(content.size()?).await?;
+        let disk = self.resolve(disk).await?;
+        let written = content.write(&disk).await;
+        // The file has a lock, so it must be closed before the migration opens it.
+        blocking::unblock(move || drop(disk)).await;
+        Ok(written?)
     }
 }
 
@@ -420,7 +495,7 @@ mod tests {
         resolver.add_async_resolver(DetachableDiskResolver {
             resources: resources.clone(),
             disks: disks.clone(),
-            host_resources: HostResources(None),
+            host_resources: HostResources::default(),
         });
         let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
         let mut all = Vec::new();

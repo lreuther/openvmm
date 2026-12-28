@@ -15,12 +15,14 @@ use disk_backend_resources::MovableDiskHandle;
 use disk_backend_resources::MovableDiskState;
 use futures::executor::block_on;
 use guid::Guid;
+use mesh::rpc::FailableRpc;
 use net_backend_resources::migration::MovableEndpointHandle;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
 use openvmm_helpers::disk::OpenDiskOptions;
+use openvmm_helpers::disk::create_disk_type;
 use openvmm_helpers::disk::open_disk_type;
 use openvmm_helpers::file_lock::FileLock;
 use openvmm_ttrpc_vmservice as vmservice;
@@ -35,12 +37,17 @@ use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
 use vm_resource::kind::NetEndpointHandleKind;
 use vm_resource::kind::SerialBackendHandle;
+use vmgs_resources::VmgsLocation;
 use vmservice::nic_backend::Kind as Nic;
 
 /// How to open the external resources of a VM, by their names. A name is equal on both
 /// nodes.
 #[derive(Debug, Default)]
-pub struct HostResources(BTreeMap<String, Settings>);
+pub struct HostResources {
+    settings: BTreeMap<String, Settings>,
+    /// The VMGS file, if it belongs to this node only. The migration sets its size.
+    new_vmgs: Option<Arc<UnusedVmgs>>,
+}
 
 /// How to open an external resource that exists.
 #[derive(Debug, Clone)]
@@ -82,6 +89,62 @@ impl Settings {
             }
         }
     }
+}
+
+/// The VMGS file of a migration destination that does not share it with the source. It is
+/// deleted when this is dropped, because the VM has not arrived.
+pub struct NewVmgs(Arc<UnusedVmgs>);
+
+/// The path of the file, as long as the VM has not used it. A request of the VM worker can be late,
+/// so it needs the lock to change the file.
+type UnusedVmgs = Mutex<Option<PathBuf>>;
+
+impl NewVmgs {
+    /// Creates an empty file. `options` must be suitable for the real one, too.
+    fn create(path: PathBuf, options: OpenDiskOptions) -> anyhow::Result<Self> {
+        // The file can contain the variables of another VM. If the nodes share it, it is the
+        // one of the source.
+        std::fs::File::create_new(&path)?;
+        let new = Self(Arc::new(Mutex::new(Some(path))));
+        // Not each type of image can be created. The client learns this now.
+        create_vmgs(&new.0, 0, options, |file| file.map(drop))?;
+        Ok(new)
+    }
+
+    /// The VM has arrived, and needs the file from now on.
+    pub fn keep(self) {
+        self.0.lock().take();
+    }
+}
+
+impl Drop for NewVmgs {
+    fn drop(&mut self) {
+        let mut path = self.0.lock();
+        if let Some(path) = path.take()
+            && let Err(error) = std::fs::remove_file(&path)
+        {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                path = %path.display(),
+                "cannot delete the VMGS file of a VM that has not arrived"
+            );
+        }
+    }
+}
+
+/// Gives the file of [`NewVmgs`] a size, and passes it to `receive`. It contains only zeros then.
+///
+/// The receiver can be gone. Windows cannot delete the file before the last handle is closed, so
+/// the lock ends only afterwards.
+fn create_vmgs<T>(
+    file: &UnusedVmgs,
+    size: u64,
+    options: OpenDiskOptions,
+    receive: impl FnOnce(anyhow::Result<Resource<DiskHandleKind>>) -> T,
+) -> T {
+    let path = file.lock();
+    let path = path.as_ref().context("the VM does not need the file");
+    receive(path.and_then(|path| create_disk_type(path, size, options)))
 }
 
 /// The name of the VMGS file.
@@ -356,7 +419,7 @@ impl HostResources {
                     lock: file_lock(disk.exclusive_lock),
                 },
             };
-            this.0.insert(scsi_name(disk.lun), settings);
+            this.settings.insert(scsi_name(disk.lun), settings);
         }
         if let Some((path, file)) = vmgs_file(config) {
             let settings = Settings::Disk {
@@ -367,24 +430,40 @@ impl HostResources {
                     lock: FileLock::IfSupported,
                 },
             };
-            this.0.insert(VMGS_NAME.into(), settings);
+            this.settings.insert(VMGS_NAME.into(), settings);
         }
         for (port, device) in pcie_devices(config) {
             let settings = device_settings(device);
-            this.0.extend(settings.map(|s| (pcie_name(port), s)));
+            this.settings.extend(settings.map(|s| (pcie_name(port), s)));
         }
         for port in config.serial_config.iter().flat_map(|config| &config.ports) {
             let settings = Settings::Serial {
                 path: port.socket_path.clone().into(),
                 connect: port.connect,
             };
-            this.0.insert(serial_name(port.port), settings);
+            this.settings.insert(serial_name(port.port), settings);
         }
         for (name, backend) in network_adapters(config) {
             let settings = backend.as_ref().and_then(endpoint_settings);
-            this.0.extend(settings.map(|settings| (name, settings)));
+            this.settings
+                .extend(settings.map(|settings| (name, settings)));
         }
         this
+    }
+
+    /// Creates the VMGS file of a migration destination, which gets its content later. Returns
+    /// `None` if the VM has no such file.
+    pub fn new_vmgs(&mut self) -> Result<Option<NewVmgs>, CallError> {
+        let Some(Settings::Disk { path, options }) = self.settings.get(VMGS_NAME) else {
+            return Ok(None);
+        };
+        let new = NewVmgs::create(path.clone(), *options).map_err(|error| {
+            let message = "the VMGS file of the destination cannot be created";
+            let item = MigrationErrorItem::from_error("vmgs.backend", error.as_ref());
+            rejected(Reason::InvalidValue, message).with(item)
+        })?;
+        self.new_vmgs = Some(new.0.clone());
+        Ok(Some(new))
     }
 
     /// Returns the names of the resources whose files are created or emptied together with
@@ -407,34 +486,64 @@ impl HostResources {
     /// answer, and this process can wait for the worker at the same time.
     pub async fn serve(self, mut requests: mesh::Receiver<HostResourceRequest>) {
         let all = Arc::default();
-        while let Ok(HostResourceRequest::OpenResource(rpc)) = requests.recv().await {
-            let (name, rpc) = rpc.split();
-            let Some(settings) = self.0.get(&name).cloned() else {
-                rpc.fail(anyhow::anyhow!("the VM has no resource {name}"));
-                continue;
-            };
-            // The worker does not wait forever, but a blocked thread cannot be ended.
-            let Some(opening) = Opening::new(&name, &all) else {
-                rpc.fail(anyhow::anyhow!(
-                    "the last request to open {name} is not complete"
-                ));
-                continue;
-            };
-            let thread = std::thread::Builder::new().name("open-resource".into());
-            let result = thread.spawn(move || {
-                let result = settings.open();
-                // The worker can repeat its request as soon as it has the answer.
-                drop(opening);
-                rpc.handle_failable_sync(|()| result);
-            });
-            if let Err(error) = result.context("cannot create a thread") {
-                tracing::error!(
-                    error = error.as_ref() as &dyn std::error::Error,
-                    name,
-                    "cannot open an external resource"
-                );
+        while let Ok(request) = requests.recv().await {
+            match request {
+                HostResourceRequest::OpenResource(rpc) => {
+                    let (name, rpc) = rpc.split();
+                    match self.settings.get(&name).cloned() {
+                        Some(settings) => {
+                            start(&all, &name, rpc, |complete| complete(settings.open()))
+                        }
+                        None => rpc.fail(anyhow::anyhow!("the VM has no resource {name}")),
+                    }
+                }
+                HostResourceRequest::CreateVmgs(rpc) => {
+                    let (size, rpc) = rpc.split();
+                    match (self.settings.get(VMGS_NAME), self.new_vmgs.clone()) {
+                        (Some(&Settings::Disk { options, .. }), Some(file)) => {
+                            start(&all, VMGS_NAME, rpc, move |complete| {
+                                create_vmgs(&file, size, options, complete)
+                            });
+                        }
+                        _ => rpc.fail(anyhow::anyhow!("the VM has no new VMGS file")),
+                    }
+                }
             }
         }
+    }
+}
+
+/// Sends the result of an operation to the VM worker.
+type Complete<T> = Box<dyn FnOnce(anyhow::Result<T>)>;
+
+/// Runs an operation for the VM worker in a new thread.
+fn start<T: 'static + Send>(
+    all: &Arc<Mutex<BTreeSet<String>>>,
+    name: &str,
+    rpc: FailableRpc<(), T>,
+    run: impl 'static + FnOnce(Complete<T>) + Send,
+) {
+    // The worker does not wait forever, but a blocked thread cannot be ended.
+    let Some(opening) = Opening::new(name, all) else {
+        rpc.fail(anyhow::anyhow!(
+            "the last request to open {name} is not complete"
+        ));
+        return;
+    };
+    let thread = std::thread::Builder::new().name("open-resource".into());
+    let result = thread.spawn(move || {
+        run(Box::new(move |result| {
+            // The worker can repeat its request as soon as it has the answer.
+            drop(opening);
+            rpc.handle_failable_sync(|()| result);
+        }));
+    });
+    if let Err(error) = result.context("cannot create a thread") {
+        tracing::error!(
+            error = error.as_ref() as &dyn std::error::Error,
+            name,
+            "cannot open an external resource"
+        );
     }
 }
 
@@ -520,6 +629,21 @@ pub fn vmgs_file(config: &vmservice::VmConfig) -> Option<(&str, &vmservice::File
     match file.source.as_ref()? {
         vmservice::file_disk::Source::Path(path) => Some((path, file)),
         vmservice::file_disk::Source::ResourceName(_) => None,
+    }
+}
+
+/// Returns whether a migration has to copy the VMGS file.
+pub fn vmgs_location(config: &vmservice::VmConfig) -> Result<VmgsLocation, CallError> {
+    use vmservice::vmgs_config::Storage;
+    let storage = config.vmgs.as_ref().map_or(0, |vmgs| vmgs.storage);
+    match Storage::from_i32(storage) {
+        Some(Storage::Unspecified | Storage::Shared) => Ok(VmgsLocation::Shared),
+        Some(Storage::Local) => Ok(VmgsLocation::Local),
+        None => {
+            let error = rejected(Reason::InvalidValue, "the VMGS configuration is not valid");
+            let item = MigrationErrorItem::new("vmgs.storage", "an unknown value");
+            Err(error.with(item).into())
+        }
     }
 }
 
@@ -685,6 +809,65 @@ mod tests {
             assert_eq!(std::fs::read(file).unwrap(), [7; 512]);
         }
         assert!(!missing.exists());
+    }
+
+    fn vm_with_vmgs(path: &Path) -> vmservice::VmConfig {
+        let path = vmservice::file_disk::Source::Path(path.to_str().unwrap().into());
+        let file = vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+            source: Some(path),
+            ..Default::default()
+        });
+        vmservice::VmConfig {
+            vmgs: Some(vmservice::VmgsConfig {
+                backend: Some(vmservice::DiskBackend { kind: Some(file) }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[async_test]
+    async fn vmgs_file_exists_as_long_as_the_vm_needs_it(driver: DefaultDriver) {
+        const SIZE: u64 = 64 * 1024;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("guest.vmgs");
+        let vm = vm_with_vmgs(&path);
+        for arrives in [false, true] {
+            let mut resources = HostResources::new(&vm);
+            let new = resources.new_vmgs().unwrap().unwrap();
+            // Another VM cannot get the same file.
+            assert!(HostResources::new(&vm).new_vmgs().is_err());
+            assert!(path.exists());
+
+            let (requests, recv) = mesh::channel();
+            driver.spawn("test", resources.serve(recv)).detach();
+            let created = requests.call_failable(HostResourceRequest::CreateVmgs, SIZE);
+            drop(created.await.unwrap());
+            assert_eq!(path.metadata().unwrap().len(), SIZE + 512);
+            std::fs::write(&path, [7; 1024]).unwrap();
+            open(&requests, VMGS_NAME).await.unwrap();
+            match arrives {
+                true => new.keep(),
+                false => drop(new),
+            }
+            // The worker sent this before it ended.
+            let late = requests.call_failable(HostResourceRequest::CreateVmgs, SIZE);
+            assert!(late.await.is_err());
+            assert_eq!(path.exists(), arrives);
+        }
+        // It can contain the variables of another VM.
+        assert!(HostResources::new(&vm).new_vmgs().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [7; 1024]);
+        let requests = serve(&driver, &vm);
+        let created = requests.call_failable(HostResourceRequest::CreateVmgs, SIZE);
+        created.await.unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), [7; 1024]);
+
+        // This type of image cannot be created.
+        let path = folder.path().join("guest.vhdx");
+        let mut resources = HostResources::new(&vm_with_vmgs(&path));
+        assert!(resources.new_vmgs().is_err());
+        assert!(!path.exists());
     }
 
     /// Returns how many handles of this process refer to a file.

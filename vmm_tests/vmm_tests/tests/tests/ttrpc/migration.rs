@@ -336,6 +336,8 @@ struct Devices {
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
     vmgs: Option<PathBuf>,
+    /// A folder with the VMGS files of the nodes, if each of them has its own one.
+    local_vmgs: Option<PathBuf>,
     network: Option<Arc<network::Network>>,
     #[cfg(windows)]
     ports: Option<Arc<switch::Ports>>,
@@ -351,6 +353,7 @@ impl Devices {
             client_disks: _,
             pcie,
             vmgs,
+            local_vmgs,
             network,
             #[cfg(windows)]
             ports,
@@ -363,6 +366,7 @@ impl Devices {
         scsi_disks.is_empty()
             && pcie.is_empty()
             && vmgs.is_none()
+            && local_vmgs.is_none()
             && network.is_none()
             && !second_port
     }
@@ -374,6 +378,7 @@ impl Devices {
             client_disks: _,
             mut pcie,
             vmgs,
+            local_vmgs,
             network,
             #[cfg(windows)]
             ports,
@@ -399,7 +404,12 @@ impl Devices {
             nic_config = adapters;
             pcie.push(on_port);
         }
-        if let Some(path) = vmgs {
+        let storage = match local_vmgs.is_some() {
+            true => vmservice::vmgs_config::Storage::Local,
+            false => vmservice::vmgs_config::Storage::Unspecified,
+        };
+        let local = local_vmgs.map(|folder| uefi::local_vmgs(&folder, node.computer));
+        if let Some(path) = vmgs.or(local) {
             // It stores its state in the file.
             config.guest_watchdog = true;
             let source = vmservice::file_disk::Source::Path(path.display().to_string());
@@ -409,6 +419,7 @@ impl Devices {
             });
             config.vmgs = Some(vmservice::VmgsConfig {
                 backend: Some(vmservice::DiskBackend { kind: Some(file) }),
+                storage: storage as i32,
                 ..Default::default()
             });
         }

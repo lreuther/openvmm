@@ -24,6 +24,7 @@ use super::external_resources::MovableEndpointResolver;
 use super::external_resources::MovableSerialResolver;
 use super::external_resources::VmgsBroker;
 use super::external_resources::start_vmgs_broker;
+use super::vmgs_content::VmgsContentUnit;
 use crate::emuplat;
 use crate::partition::BindHvliteVp;
 use crate::partition::HvlitePartition;
@@ -127,9 +128,11 @@ use serial_16550_resources::ComPort;
 use state_unit::SavedStateUnit;
 use state_unit::SpawnedUnit;
 use state_unit::StateUnits;
+use state_unit::run_unit;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::thread::JoinHandle;
 use tpm_resources::TpmVersion;
@@ -402,7 +405,10 @@ impl Worker for VmWorker {
         };
 
         let vm = block_with_io(|_| {
-            let host_resources = HostResources(parameters.host_resources);
+            let host_resources = HostResources {
+                requests: parameters.host_resources,
+                vmgs_location: parameters.vmgs_location,
+            };
             vm.load(initial_state, parameters.notify, host_resources)
         })?;
 
@@ -441,7 +447,7 @@ impl Worker for VmWorker {
             let load = vm.load(
                 InitialState::Restore(saved_state),
                 notify,
-                HostResources(None),
+                HostResources::default(),
             );
             let mut vm = load.await?;
 
@@ -1008,6 +1014,9 @@ struct LoadedVmInner {
     next_igvm_file: Option<IgvmFile>,
     _vmgs_task: Option<Task<()>>,
     _vmgs_registration: Option<ResourceRegistration>,
+    _vmgs_content: Option<SpawnedUnit<VmgsContentUnit>>,
+    /// A migration controls the state units.
+    migrates: Arc<AtomicBool>,
     vmgs_client_inspect_handle: Option<vmgs_broker::VmgsClient>,
 
     /// VFIO container manager inspect handle (Linux only).
@@ -1730,24 +1739,27 @@ impl InitializedVm {
             unimplemented!("guest state encryption not supported on openvmm");
         }
 
+        let migrates = Arc::<AtomicBool>::default();
         let vmgs = start_vmgs_broker(
             cfg.vmgs,
             &resolver,
             &driver_source,
             &external_resources,
             host_resources,
+            &migrates,
         )
         .await?;
-        let (vmgs_client, vmgs_task, vmgs_registration) = match vmgs {
+        let (vmgs_client, vmgs_task, vmgs_registration, vmgs_content) = match vmgs {
             Some(VmgsBroker {
                 client,
                 task,
                 registration,
+                content,
             }) => {
                 resolver.add_resolver(client.clone());
-                (Some(client), Some(task), registration)
+                (Some(client), Some(task), registration, content)
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         resolver.add_async_resolver(
@@ -1915,6 +1927,16 @@ impl InitializedVm {
                 }
             })
             .unwrap();
+
+        let vmgs_content = vmgs_content.map(|unit| {
+            state_units
+                .add("vmgs-content")
+                .migration_contract(VmgsContentUnit::migration_contract())
+                .spawn(driver_source.simple(), async |recv| {
+                    run_unit(unit, recv).await
+                })
+                .unwrap()
+        });
 
         let mut input_distributor = InputDistributor::new(cfg.input);
         resolver.add_async_resolver::<KeyboardInputHandleKind, _, MultiplexedInputHandle, _>(
@@ -3418,6 +3440,8 @@ impl InitializedVm {
                 next_igvm_file: None,
                 _vmgs_task: vmgs_task,
                 _vmgs_registration: vmgs_registration,
+                _vmgs_content: vmgs_content,
+                migrates,
                 vmgs_client_inspect_handle,
                 #[cfg(target_os = "linux")]
                 vfio_inspect,

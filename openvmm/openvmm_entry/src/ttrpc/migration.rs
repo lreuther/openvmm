@@ -272,6 +272,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         let condition = vmgs.provision_condition;
         vmservice::vmgs_config::ProvisionCondition::from_i32(condition).is_none()
     });
+    let unknown_storage = host_resources::vmgs_location(config).is_err();
     let mut error = rejected(Reason::UnsupportedVm, "the VM cannot migrate");
     for (used, field, name) in [
         (!supported_boot, "boot_config", "only direct boot and UEFI"),
@@ -316,6 +317,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             "vmgs.provision_condition",
             "an unknown value",
         ),
+        (unknown_storage, "vmgs.storage", "an unknown value"),
     ] {
         if used {
             let text = match field {
@@ -776,6 +778,11 @@ impl Attempt {
     /// Whether the worker of the VM has ended.
     pub fn vm_is_gone(&self) -> bool {
         self.vm_is_gone
+    }
+
+    /// Whether the VM can have run on this node.
+    pub fn vm_has_run(&self) -> bool {
+        self.status.vm_has_run
     }
 
     /// Records that a client resumed a VM that stayed paused after the attempt.
@@ -2619,6 +2626,69 @@ mod tests {
         };
         let create = server.client.call().start(vmservice::Vm::CreateVm, request);
         check_failed(create.await, Code::Internal, reason, &["stop"]);
+    }
+
+    /// The file is deleted if the VM never ran here, and only after its process has ended. The
+    /// guest can also have stored something before all of its devices were ready.
+    #[async_test]
+    async fn vmgs_file_disappears_with_a_vm_that_did_not_arrive(driver: DefaultDriver) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("guest.vmgs");
+        let source = vmservice::file_disk::Source::Path(path.to_str().unwrap().into());
+        let file = vmservice::disk_backend::Kind::File(vmservice::FileDisk {
+            source: Some(source),
+            ..Default::default()
+        });
+        let config = vmservice::VmConfig {
+            vmgs: Some(vmservice::VmgsConfig {
+                backend: Some(vmservice::DiskBackend { kind: Some(file) }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let can_start = || MigrationUpdate::ProcessorsCanStart;
+        let never_ran = Event::WorkerEnds {
+            processors_ran: false,
+        };
+        for (updates, stays) in [
+            (vec![], false),
+            (vec![can_start()], true),
+            (vec![can_start(), update(never_ran)], false),
+        ] {
+            let mut service = crate::ttrpc::tests::service(driver.clone(), None);
+            service.vm = None;
+            service.new_vmgs = host_resources::HostResources::new(&config)
+                .new_vmgs()
+                .unwrap();
+            let mut attempt = Attempt::new("m".into(), Role::Destination);
+            attempt.apply(MigrationUpdate::Resuming);
+            for update in updates {
+                attempt.apply(update);
+            }
+            let failed = Item::new("VM worker", "failed");
+            attempt.apply(MigrationUpdate::WorkerEnded(Some(failed)));
+            service.attempt = Some(Arc::new(Mutex::new(attempt)));
+            let (end, ended) = mesh::oneshot::<()>();
+            let process = async move { drop(ended.await) };
+            service.controller_task = Some(driver.spawn("controller", process));
+
+            let request = vmservice::FinalizeMigrationRequest {
+                migration_id: "m".into(),
+                action: Action::Stop as i32,
+            };
+            let (send, mut stop) = mesh::oneshot();
+            let request = vmservice::Vm::FinalizeMigration(request, send);
+            service.handle(mesh::CancelContext::new(), request).await;
+            assert!((&mut stop).now_or_never().is_none());
+            assert!(path.exists());
+            end.send(());
+            service.finish_stop("the process has ended").await;
+            stop.await.unwrap().unwrap();
+            assert_eq!(path.exists(), stays);
+            if stays {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
     }
 
     #[async_test]
