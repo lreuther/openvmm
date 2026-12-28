@@ -7,6 +7,7 @@ use crate::common::IcPipe;
 use crate::common::NegotiateState;
 use crate::common::Versions;
 use anyhow::Context;
+use vmcore::migration::MigrationContract;
 #[cfg(test)]
 #[path = "kvp_tests.rs"]
 mod tests;
@@ -115,6 +116,10 @@ impl SimpleVmbusDevice for KvpIc {
             },
             ..Default::default()
         }
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved()
     }
 
     fn inspect(&mut self, req: inspect::Request<'_>, runner: Option<&mut Self::Runner>) {

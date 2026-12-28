@@ -30,6 +30,7 @@ use std::task::Context;
 use std::task::Waker;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 
 /// An Intel 8042 keyboard/mouse controller.
 #[derive(InspectMut)]
@@ -128,6 +129,10 @@ impl I8042Device {
 }
 
 impl ChangeDeviceState for I8042Device {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

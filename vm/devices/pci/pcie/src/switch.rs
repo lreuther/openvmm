@@ -41,6 +41,7 @@ use pci_core::spec::hwid::ProgrammingInterface;
 use pci_core::spec::hwid::Subclass;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 
 /// A PCI Express upstream switch port emulator.
 ///
@@ -389,6 +390,10 @@ impl GenericPcieSwitch {
 }
 
 impl ChangeDeviceState for GenericPcieSwitch {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     /// No-op start hook: switch state is fully modeled in config-space state.
     fn start(&mut self) {}
 

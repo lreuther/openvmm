@@ -25,6 +25,7 @@ use openvmm_defs::migration::ResumeMigratedVmRpc;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::time::Duration;
+use vmcore::migration::MigrationContract;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -77,6 +78,8 @@ pub struct VmBuilder {
     pub units: Vec<Vec<usize>>,
     pub running: bool,
     pub behaviors: Vec<(usize, Operation, Behavior)>,
+    /// The units whose contract does not follow from their state.
+    pub contracts: Vec<(usize, MigrationContract)>,
     /// The guest changes its power state before the VM can stop.
     pub halts: bool,
     pub ram: Vec<MemoryRange>,
@@ -91,6 +94,7 @@ impl Default for VmBuilder {
             units: vec![vec![], vec![0], vec![0, 1]],
             running: true,
             behaviors: Vec::new(),
+            contracts: Vec::new(),
             halts: false,
             ram: vec![MemoryRange::new(0..4 * 4096)],
             closable: false,
@@ -118,6 +122,15 @@ pub fn unit_state(index: usize) -> Option<Vec<u8>> {
 }
 
 impl VmBuilder {
+    pub fn contract(&self, unit: usize) -> MigrationContract {
+        let contract = self.contracts.iter().find(|(index, _)| *index == unit);
+        match contract {
+            Some((_, contract)) => contract.clone(),
+            None if unit_state(unit).is_some() => MigrationContract::saved(),
+            None => MigrationContract::stateless(),
+        }
+    }
+
     pub fn with(mut self, unit: usize, operation: Operation, behavior: Behavior) -> Self {
         self.behaviors.push((unit, operation, behavior));
         self
@@ -161,6 +174,7 @@ impl VmBuilder {
                     dependencies: dependencies.clone(),
                     dependents: dependents.clone(),
                     processors: index == count - 1,
+                    contract: self.contract(index),
                     control: Box::new(SimulatedUnit {
                         index,
                         dependencies: dependencies.clone(),

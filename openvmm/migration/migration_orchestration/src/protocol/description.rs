@@ -5,12 +5,15 @@
 
 use super::MAX_SETUP;
 use super::error::shorten_item;
+use crate::vm::Unit;
 use crate::vm::Vm;
 use memory_range::MemoryRange;
 use mesh::payload::Protobuf;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::VmSettings;
 use std::collections::BTreeMap;
+use vmcore::migration::MigrationContract;
+use vmcore::migration::SaveSupport;
 
 /// Describes the VM of the source. The destination compares it with its own one.
 #[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
@@ -43,6 +46,88 @@ pub struct UnitDescription {
     /// Equal on both nodes.
     #[mesh(1)]
     pub name: String,
+    /// Not set if the unit has no saved state.
+    #[mesh(2)]
+    pub state: Option<StateDescription>,
+}
+
+/// Describes the saved state of a unit.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct StateDescription {
+    /// The version that this node writes.
+    #[mesh(1)]
+    pub version: u32,
+    /// The oldest version that this node can restore.
+    #[mesh(2)]
+    pub oldest_supported: u32,
+    /// The largest state in bytes.
+    #[mesh(3)]
+    pub max_size: u64,
+}
+
+impl UnitDescription {
+    fn new(unit: &Unit) -> Self {
+        let MigrationContract {
+            save,
+            max_state_size,
+            ..
+        } = &unit.contract;
+        let state = match *save {
+            SaveSupport::Yes {
+                version,
+                oldest_supported,
+            } => Some(StateDescription {
+                version,
+                oldest_supported,
+                max_size: *max_state_size,
+            }),
+            // The attempt never starts with a unit that cannot be saved.
+            SaveSupport::Stateless | SaveSupport::Unknown | SaveSupport::No(_) => None,
+        };
+        Self {
+            name: unit.name.clone(),
+            state,
+        }
+    }
+
+    /// Returns the reason why `destination` cannot restore the state of this unit.
+    fn difference(&self, destination: &Self) -> Option<MigrationErrorItem> {
+        let item = |error: &str, source: String, destination: String| {
+            Some(MigrationErrorItem::new(&self.name, error).values(source, destination))
+        };
+        match (self.state, destination.state) {
+            (None, None) => None,
+            (Some(_), None) => item(
+                "the unit has a saved state only on the source",
+                "a state".into(),
+                "no state".into(),
+            ),
+            (None, Some(_)) => item(
+                "the unit has a saved state only on the destination",
+                "no state".into(),
+                "a state".into(),
+            ),
+            (Some(source), Some(destination)) => {
+                let supported = destination.oldest_supported..=destination.version;
+                if !supported.contains(&source.version) {
+                    return item(
+                        "the destination does not support the version of the saved state",
+                        format!("version {}", source.version),
+                        format!("versions {} to {}", supported.start(), supported.end()),
+                    );
+                }
+                if source.max_size > destination.max_size {
+                    return item(
+                        "the saved state can be too large for the destination",
+                        format!("{} bytes", source.max_size),
+                        format!("{} bytes", destination.max_size),
+                    );
+                }
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Protobuf)]
@@ -112,9 +197,7 @@ pub enum PostCopySupport {
 impl VmDescription {
     /// `required_features` is only for the source.
     pub fn new(vm: &Vm, settings: VmSettings, required_features: Vec<u32>) -> Self {
-        let units = vm.units.iter().map(|unit| UnitDescription {
-            name: unit.name.clone(),
-        });
+        let units = vm.units.iter().map(UnitDescription::new);
         Self {
             architecture: std::env::consts::ARCH.into(),
             page_size: guestmem::PAGE_SIZE as u64,
@@ -222,10 +305,14 @@ impl VmDescription {
         let ports = |vm: &Self| format!("{:?}", vm.settings.serial_ports);
         compare("serial ports", ports(self), ports(destination));
         let mut missing = destination.unit_positions();
-        for UnitDescription { name } in &self.units {
-            if missing.remove(name.as_str()).is_none() {
-                let error = "the destination does not have this state unit, or it is not unique";
-                items.push(MigrationErrorItem::new(name, error));
+        for unit in &self.units {
+            match missing.remove(unit.name.as_str()) {
+                Some(index) => items.extend(unit.difference(&destination.units[index])),
+                None => {
+                    let error =
+                        "the destination does not have this state unit, or it is not unique";
+                    items.push(MigrationErrorItem::new(&unit.name, error));
+                }
             }
         }
         for name in missing.into_keys() {
@@ -276,7 +363,60 @@ mod tests {
 
     fn units(names: &[&str]) -> Vec<UnitDescription> {
         let names = names.iter().map(|&name| name.into());
-        names.map(|name| UnitDescription { name }).collect()
+        names
+            .map(|name| UnitDescription { name, state: None })
+            .collect()
+    }
+
+    /// A state that the destination cannot restore must be found while the VM runs.
+    #[test]
+    fn saved_states_must_be_compatible() {
+        let post_copy = PostCopySupport::NotSupported(Vec::new());
+        let state = |version, oldest_supported, max_size| {
+            Some(StateDescription {
+                version,
+                oldest_supported,
+                max_size,
+            })
+        };
+        for (source, destination, expected) in [
+            (None, None, None),
+            (state(1, 1, 10), state(1, 1, 10), None),
+            // The destination is newer, and still knows the old version.
+            (state(1, 1, 10), state(3, 1, 20), None),
+            (state(1, 1, 10), None, Some(("a state", "no state"))),
+            (None, state(1, 1, 10), Some(("no state", "a state"))),
+            (
+                state(1, 1, 10),
+                state(3, 2, 10),
+                Some(("version 1", "versions 2 to 3")),
+            ),
+            (
+                state(4, 1, 10),
+                state(3, 2, 10),
+                Some(("version 4", "versions 2 to 3")),
+            ),
+            (
+                state(1, 1, 11),
+                state(1, 1, 10),
+                Some(("11 bytes", "10 bytes")),
+            ),
+        ] {
+            let vm = |state| {
+                let mut vm = description();
+                vm.units[1].state = state;
+                vm
+            };
+            let comparison = vm(source).compare(&vm(destination), &post_copy);
+            let items = comparison.differences.iter().map(|item| {
+                assert_eq!(item.name, "b");
+                (
+                    item.expected.as_deref().unwrap(),
+                    item.actual.as_deref().unwrap(),
+                )
+            });
+            assert!(items.eq(expected), "{comparison:?}");
+        }
     }
 
     /// The nodes can create their units in a different order.

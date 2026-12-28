@@ -35,6 +35,7 @@ use task_control::InspectTaskMut;
 use task_control::StopTask;
 use task_control::TaskControl;
 use vmbus_ring::RingMem;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -53,6 +54,13 @@ pub trait SimpleVmbusDevice<M: RingMem = GpadlRingMem>: 'static + Send {
 
     /// The channel offer parameters.
     fn offer(&self) -> OfferParams;
+
+    /// Describes how the device behaves in a live migration.
+    ///
+    /// The result must not change. The default prevents the migration of the VM.
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::default()
+    }
 
     /// Inspects a channel.
     fn inspect(&mut self, req: inspect::Request<'_>, runner: Option<&mut Self::Runner>);
@@ -128,6 +136,8 @@ pub struct SimpleDeviceWrapper<T: SimpleVmbusDevice> {
     #[inspect(skip)]
     offer: OfferParams,
     #[inspect(skip)]
+    contract: MigrationContract,
+    #[inspect(skip)]
     resources: DeviceResources,
     #[inspect(flatten, mut)]
     device: TaskControl<DeviceTask<T>, T::Runner>,
@@ -157,10 +167,12 @@ impl<T: SimpleVmbusDevice> SimpleDeviceWrapper<T> {
     /// Creates a new wrapper, spawning tasks on `driver_source`.
     pub fn new(driver: VmTaskDriver, device: T) -> Self {
         let offer = device.offer();
+        let contract = device.migration_contract();
         Self {
             running: false,
             driver,
             offer,
+            contract,
             resources: Default::default(),
             device: TaskControl::new(DeviceTask(device)),
         }
@@ -225,6 +237,10 @@ impl<T: SimpleVmbusDevice> SimpleDeviceWrapper<T> {
 impl<T: SimpleVmbusDevice> VmbusDevice for SimpleDeviceWrapper<T> {
     fn offer(&self) -> OfferParams {
         self.offer.clone()
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        self.contract.clone()
     }
 
     fn install(&mut self, resources: DeviceResources) {

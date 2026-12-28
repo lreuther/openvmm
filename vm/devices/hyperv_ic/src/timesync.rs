@@ -6,6 +6,7 @@
 use crate::common::IcPipe;
 use crate::common::NegotiateState;
 use crate::common::Versions;
+use vmcore::migration::MigrationContract;
 #[cfg(test)]
 #[path = "timesync_tests.rs"]
 mod tests;
@@ -118,6 +119,10 @@ impl SimpleVmbusDevice for TimesyncIc {
             },
             ..Default::default()
         }
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved()
     }
 
     fn inspect(&mut self, req: inspect::Request<'_>, runner: Option<&mut Self::Runner>) {

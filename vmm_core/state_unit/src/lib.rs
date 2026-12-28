@@ -72,6 +72,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use thiserror::Error;
 use tracing::Instrument;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -290,6 +291,7 @@ struct Unit {
     state: State,
     /// Only used by a [`MigrationSession`].
     restore_allowed: bool,
+    migration_contract: MigrationContract,
     inspect_sensitivity: inspect::SensitivityLevel,
 }
 
@@ -404,6 +406,7 @@ impl Inspect for Inner {
                     });
                 }
                 resp.field("unit_state", unit.state)
+                    .field("migration_contract", &unit.migration_contract)
                     .merge(&inspect::send(&unit.send, StateRequest::Inspect));
             });
         }
@@ -523,6 +526,7 @@ impl StateUnits {
             name: name.into(),
             dependencies: BTreeSet::new(),
             dependents: BTreeSet::new(),
+            migration_contract: MigrationContract::default(),
             inspect_sensitivity: inspect::SensitivityLevel::Unspecified,
         }
     }
@@ -951,6 +955,7 @@ pub struct UnitBuilder<'a> {
     name: Arc<str>,
     dependencies: BTreeSet<u64>,
     dependents: BTreeSet<u64>,
+    migration_contract: MigrationContract,
     inspect_sensitivity: inspect::SensitivityLevel,
 }
 
@@ -970,6 +975,13 @@ impl UnitBuilder<'_> {
     /// its dependants, and that it will reset or restore before its dependants.
     pub fn dependency_of(mut self, handle: &UnitHandle) -> Self {
         self.dependents.insert(self.handle_id(handle));
+        self
+    }
+
+    /// Describes how this unit behaves in a live migration. A VM can migrate only if all
+    /// of its units have a contract.
+    pub fn migration_contract(mut self, contract: MigrationContract) -> Self {
+        self.migration_contract = contract;
         self
     }
 
@@ -1018,6 +1030,7 @@ impl UnitBuilder<'_> {
                     dependents: self.dependents,
                     state: State::Stopped,
                     restore_allowed: false,
+                    migration_contract: self.migration_contract,
                     inspect_sensitivity: self.inspect_sensitivity,
                 },
             );

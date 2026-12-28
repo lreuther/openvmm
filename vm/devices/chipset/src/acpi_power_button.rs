@@ -30,6 +30,7 @@ use vm_resource::declare_static_async_resolver;
 use vm_resource::kind::ChipsetDeviceHandleKind;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 
 #[derive(InspectMut)]
 struct AcpiPowerButton {
@@ -108,6 +109,10 @@ impl PollDevice for AcpiPowerButton {
 }
 
 impl ChangeDeviceState for AcpiPowerButton {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

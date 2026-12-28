@@ -35,6 +35,7 @@ use vmbus_channel::gpadl_ring::GpadlRingMem;
 use vmbus_channel::simple::SaveRestoreSimpleVmbusDevice;
 use vmbus_channel::simple::SimpleVmbusDevice;
 use vmbus_ring::RingMem;
+use vmcore::migration::MigrationContract;
 use zerocopy::IntoBytes;
 
 const SHUTDOWN_VERSIONS: &[hyperv_ic_protocol::Version] = &[
@@ -304,6 +305,10 @@ impl SimpleVmbusDevice for ShutdownIc {
             },
             ..Default::default()
         }
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved()
     }
 
     fn inspect(&mut self, req: inspect::Request<'_>, runner: Option<&mut Self::Runner>) {

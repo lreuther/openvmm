@@ -44,6 +44,7 @@ use open_enum::open_enum;
 use std::ops::RangeInclusive;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 
 // Battery MMIO constants
 pub const BATTERY_MMIO_REGION_BASE_ADDRESS_X64: u64 = 0xfed3f000;
@@ -208,6 +209,10 @@ impl BatteryDevice {
 }
 
 impl ChangeDeviceState for BatteryDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

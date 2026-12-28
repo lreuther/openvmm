@@ -20,6 +20,7 @@ inspect = { workspace = true, features = ["std", "defer"] }
 memory_range = { workspace = true, features = ["mesh"] }
 virt.workspace = true
 vm_resource.workspace = true
+vmcore.workspace = true
 
 mesh.workspace = true
 open_enum.workspace = true

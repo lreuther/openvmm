@@ -45,6 +45,7 @@ use pci_core::spec::hwid::ProgrammingInterface;
 use pci_core::spec::hwid::Subclass;
 use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
 use vmcore::save_restore::SavedStateNotSupported;
@@ -439,6 +440,10 @@ impl NvmeController {
 }
 
 impl ChangeDeviceState for NvmeController {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::not_supported("the device cannot be saved")
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

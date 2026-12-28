@@ -58,6 +58,7 @@ use std::sync::Arc;
 use task_control::TaskControl;
 use thiserror::Error;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SaveRestore;
@@ -377,6 +378,10 @@ impl GdmaDevice {
 }
 
 impl ChangeDeviceState for GdmaDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::not_supported("the device cannot be saved")
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {}

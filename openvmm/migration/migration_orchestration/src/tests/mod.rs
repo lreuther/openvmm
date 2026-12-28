@@ -3,6 +3,7 @@
 
 //! Runs both nodes in one process, with a VM that only consists of memory.
 
+mod contracts;
 mod memory;
 mod observability;
 mod other_node;

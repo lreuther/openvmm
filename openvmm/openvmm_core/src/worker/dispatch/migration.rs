@@ -315,6 +315,7 @@ fn inventory(vm: &LoadedVm, hypervisor: ResourceName) -> Inventory {
     let unsupported = unsupported.into_iter().filter(|&(used, ..)| used);
     Inventory {
         components,
+        units: vm.state_units.migration_contracts(),
         unsupported: unsupported
             .map(|(_, name, reason)| MigrationErrorItem::new(name, reason))
             .collect(),
@@ -333,6 +334,7 @@ fn hand_over(
         dependencies: unit.info().dependencies.clone(),
         dependents: unit.info().dependents.clone(),
         processors: *unit.info().name == *PARTITION_UNIT,
+        contract: unit.info().contract.clone(),
         control: Box::new(MigratedUnit(unit)),
     });
     let ram = ram(vm);

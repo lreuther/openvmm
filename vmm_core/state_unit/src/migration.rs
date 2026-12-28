@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use std::fmt::Debug;
 use std::sync::Arc;
 use thiserror::Error;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SavedStateBlob;
 
 /// Controls each unit of a [`StateUnits`] on its own.
@@ -65,6 +66,8 @@ pub struct UnitInfo {
     pub dependencies: Vec<usize>,
     /// The units that must be stopped before this one.
     pub dependents: Vec<usize>,
+    /// How the unit behaves in a migration.
+    pub contract: MigrationContract,
 }
 
 /// The reason why an operation on a single unit failed.
@@ -98,6 +101,15 @@ pub enum UnitError {
 pub struct DifferentStates(Vec<String>);
 
 impl StateUnits {
+    /// Returns the name and the contract of each unit, in the order of their construction.
+    pub fn migration_contracts(&self) -> Vec<(String, MigrationContract)> {
+        let inner = self.inner.lock();
+        let units = inner.units.values();
+        units
+            .map(|unit| (unit.name.to_string(), unit.migration_contract.clone()))
+            .collect()
+    }
+
     /// Starts to control each unit on its own.
     ///
     /// The units can run or be stopped.
@@ -136,6 +148,7 @@ impl MigrationSession {
                 name: unit.name.clone(),
                 dependencies: unit.dependencies.iter().map(index).collect(),
                 dependents: unit.dependents.iter().map(index).collect(),
+                contract: unit.migration_contract.clone(),
             },
         });
         units.collect()

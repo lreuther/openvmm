@@ -33,6 +33,7 @@ use std::sync::Arc;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
 use vmcore::line_interrupt::LineInterrupt;
+use vmcore::migration::MigrationContract;
 
 /// MMIO-specific transport state.
 #[derive(Inspect)]
@@ -361,6 +362,10 @@ impl VirtioMmioDevice {
 }
 
 impl ChangeDeviceState for VirtioMmioDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        self.core.migration_contract.clone()
+    }
+
     fn start(&mut self) {
         self.core.start(&mut self.mmio);
     }
