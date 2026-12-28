@@ -29,6 +29,7 @@ use petri::openvmm::OpenVmmPetriBackend;
 use petri::pipette::cmd;
 use petri_artifacts_common::tags::OsFlavor;
 use petri_artifacts_vmm_test::artifacts::virtio_win::VIRTIO_WINDOWS_DRIVERS;
+use std::sync::Arc;
 use virtio_resources::VirtioPciDeviceHandle;
 use virtio_resources::net::VirtioNetHandle;
 use vm_resource::IntoResource;
@@ -626,6 +627,50 @@ async fn virtio_blk_device(config: PetriVmBuilder<OpenVmmPetriBackend>) -> anyho
         "post-restore write/read mismatch: {readback}"
     );
 
+    agent.power_off().await?;
+    vm.wait_for_clean_teardown().await?;
+    Ok(())
+}
+
+/// The save and restore cycle closes a disk that can be opened again, as a live migration does.
+/// The guest writes to the disk all the time, and finds everything that it has written.
+#[openvmm_test(linux_direct_x64)]
+async fn scsi_disk_closed_by_save_restore(
+    config: PetriVmBuilder<OpenVmmPetriBackend>,
+) -> anyhow::Result<()> {
+    const LOAD: &str = r#"
+        i=0
+        echo 0 > /tmp/count
+        while true; do
+            dd if=/dev/urandom of=/tmp/data bs=64k count=16
+            dd if=/tmp/data of=/dev/sda bs=64k oflag=direct
+            dd if=/dev/sda bs=64k count=16 iflag=direct | cmp - /tmp/data || touch /tmp/error
+            i=$((i + 1))
+            echo $i > /tmp/count.new
+            mv /tmp/count.new /tmp/count
+        done > /dev/null 2>&1 < /dev/null &
+    "#;
+    let controller = Guid::new_random();
+    let file = tempfile::NamedTempFile::with_suffix(".img")?;
+    file.as_file().set_len(8 << 20)?;
+    let disk = petri::Disk::Temporary(Arc::new(file.into_temp_path()));
+    let (mut vm, mut agent) = config
+        .add_vmbus_storage_controller(&controller, petri::Vtl::Vtl0, petri::VmbusStorageType::Scsi)
+        .add_vmbus_drive(petri::Drive::new(Some(disk), false), &controller, Some(0))
+        .run()
+        .await?;
+    let sh = agent.unix_shell();
+    cmd!(sh, "sh -c {LOAD}").run().await?;
+    for _ in 0..5 {
+        // Its connection does not survive the restore.
+        drop(agent);
+        vm.backend().verify_save_restore().await?;
+        agent = vm.backend().wait_for_agent(false).await?;
+        let sh = agent.unix_shell();
+        let wait = "n=$(cat /tmp/count); while [ $(cat /tmp/count) -lt $((n + 5)) ]; do sleep 0.05; done; ls /tmp";
+        let files = cmd!(sh, "sh -c {wait}").read().await?;
+        assert!(!files.contains("error"), "{files}");
+    }
     agent.power_off().await?;
     vm.wait_for_clean_teardown().await?;
     Ok(())

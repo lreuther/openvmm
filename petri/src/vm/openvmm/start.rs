@@ -204,7 +204,8 @@ impl PetriVmConfigOpenVmm {
             );
         }
 
-        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, restore)
+        let vmgs_path = resources.vmgs_path.take();
+        let (worker, halt_notif) = Worker::launch(&host, config, shared_memory, restore, vmgs_path)
             .await
             .context("failed to launch vm worker")?;
 

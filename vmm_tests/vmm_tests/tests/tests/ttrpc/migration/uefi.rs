@@ -40,7 +40,7 @@ fn require_uefi(resolver: &petri::ArtifactResolver<'_>) -> Option<Artifacts> {
     })
 }
 
-fn vmgs(folder: &Path) -> anyhow::Result<Devices> {
+pub(super) fn vmgs(folder: &Path) -> anyhow::Result<Devices> {
     let path = folder.join("guest.vmgs");
     let size = vmgs_format::VMGS_DEFAULT_CAPACITY;
     create_disk_type(&path, size, OpenDiskOptions::default())?;
@@ -52,7 +52,7 @@ fn vmgs(folder: &Path) -> anyhow::Result<Devices> {
 
 macro_rules! uefi_test {
     ($name:ident, $protocol:expr, $arguments:expr) => {
-        lab_test!($name, $protocol, $arguments, "devices", vmgs, require_uefi);
+        lab_test!($name, $protocol, $arguments, "", vmgs, require_uefi);
     };
 }
 

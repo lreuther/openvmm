@@ -155,6 +155,13 @@ false, set `readiness.max_passes` to 0. OpenVMM then stops the VM before it send
 memory. Otherwise, OpenVMM
 [sends the memory while the VM runs](../../architecture/openvmm/live-migration.md#memory-passes).
 
+**Disks.** Read `disks` of the source with `PropertiesVM` and the type
+`PROPERTIES_TYPE_DISK`, and pass them unchanged in `migration_destination.disks` of `CreateVM`.
+They contain what the guest knows of its disks. Set `exclusive_lock` for each disk that the
+guest can write. See [External
+resources](../../architecture/openvmm/live-migration.md#external-resources) for what else you
+must prepare.
+
 For a VM that changes its memory faster than the network can transfer it, consider
 [post-copy](../../architecture/openvmm/live-migration.md#post-copy). It keeps the blackout
 short, but a failure during the transfer can lose the VM.

@@ -42,7 +42,12 @@ const VM_IS_LOST: &str = "the VM is lost. Start it again. Its disks are in the s
 /// What the workflow needs from OpenVMM.
 pub(crate) trait Node {
     async fn check_support(&self) -> anyhow::Result<()>;
-    async fn create_destination(&self, config: vmservice::VmConfig) -> Result<(), CallError>;
+    async fn disks(&self) -> Result<Vec<vmservice::DiskProperties>, CallError>;
+    async fn create_destination(
+        &self,
+        config: vmservice::VmConfig,
+        disks: Vec<vmservice::DiskProperties>,
+    ) -> Result<(), CallError>;
     async fn teardown_vm(&self) -> Result<(), CallError>;
     async fn start_migration(&self, parameters: StartParameters) -> anyhow::Result<()>;
     async fn wait_events(
@@ -58,9 +63,15 @@ impl Node for Vmm {
     async fn check_support(&self) -> anyhow::Result<()> {
         self.check_support().await
     }
-    async fn create_destination(&self, config: vmservice::VmConfig) -> Result<(), CallError> {
-        // PHASE 3: pass the disks of the source.
-        self.create_destination(config, Vec::new()).await
+    async fn disks(&self) -> Result<Vec<vmservice::DiskProperties>, CallError> {
+        self.disks().await
+    }
+    async fn create_destination(
+        &self,
+        config: vmservice::VmConfig,
+        disks: Vec<vmservice::DiskProperties>,
+    ) -> Result<(), CallError> {
+        self.create_destination(config, disks).await
     }
     async fn teardown_vm(&self) -> Result<(), CallError> {
         self.teardown_vm().await
@@ -321,11 +332,14 @@ async fn start_source(
     link: &mut Link,
 ) -> anyhow::Result<()> {
     let token = ConnectionToken(random_bytes()?);
+    let disks = node.disks().await;
+    let disks = disks.context("OpenVMM on the source did not describe its disks")?;
     link.send(&Message::Offer {
         version: VERSION,
         migration_id: options.migration_id.clone(),
         token: token.0,
         connections: options.connections,
+        disks: disks.iter().map(prost::Message::encode_to_vec).collect(),
     })
     .await?;
     expect(link, Message::Ready).await?;
@@ -458,19 +472,25 @@ async fn start_destination(
     options: vmservice::MigrationDestinationOptions,
     link: &mut Link,
 ) -> anyhow::Result<String> {
-    let (migration_id, token, connections) = match link.receive().await? {
+    let (migration_id, token, connections, disks) = match link.receive().await? {
         Message::Offer {
             version: VERSION,
             migration_id,
             token,
             connections,
-        } => (migration_id, ConnectionToken(token), connections),
+            disks,
+        } => (migration_id, ConnectionToken(token), connections, disks),
         Message::Offer { version, .. } => {
             anyhow::bail!("the other client has version {version} instead of {VERSION}")
         }
         message => anyhow::bail!("unexpected message of the other client: {message:?}"),
     };
-    let create = node.create_destination(config).await;
+    let disks = disks
+        .iter()
+        .map(|disk| prost::Message::decode(disk.as_slice()));
+    let disks = disks.collect::<Result<_, _>>();
+    let disks = disks.context("the other client sent an invalid disk")?;
+    let create = node.create_destination(config, disks).await;
     create.context("OpenVMM on the destination did not create the VM")?;
     let started = async {
         link.send(&Message::Ready).await?;
@@ -643,6 +663,14 @@ mod tests {
         }
     }
 
+    fn disk() -> vmservice::DiskProperties {
+        vmservice::DiskProperties {
+            disk_name: "scsi0/0".into(),
+            sector_count: 1 << 40,
+            ..Default::default()
+        }
+    }
+
     /// The connection broke before the reply arrived.
     fn lost() -> CallError {
         CallError {
@@ -671,7 +699,16 @@ mod tests {
             Ok(())
         }
 
-        async fn create_destination(&self, _: vmservice::VmConfig) -> Result<(), CallError> {
+        async fn disks(&self) -> Result<Vec<vmservice::DiskProperties>, CallError> {
+            Ok(vec![disk()])
+        }
+
+        async fn create_destination(
+            &self,
+            _: vmservice::VmConfig,
+            disks: Vec<vmservice::DiskProperties>,
+        ) -> Result<(), CallError> {
+            assert_eq!(disks, [disk()]);
             self.state.lock().calls.push("create");
             match self.create_fails {
                 true => Err(call_error("no memory")),

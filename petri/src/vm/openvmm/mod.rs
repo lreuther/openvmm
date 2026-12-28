@@ -40,6 +40,7 @@ use crate::PetriVmmBackend;
 use crate::VmmQuirks;
 use crate::linux_direct_serial_agent::LinuxDirectSerialAgent;
 use crate::vm::PetriVmProperties;
+use crate::worker::detachable_file;
 use anyhow::Context;
 use async_trait::async_trait;
 use chipset_resources::acpi_power_button::PowerButtonRpc;
@@ -387,6 +388,9 @@ struct PetriVmResourcesOpenVmm {
     // properties needed at runtime
     properties: PetriVmProperties,
 
+    // The VMGS file, if the VM changes it.
+    vmgs_path: Option<PathBuf>,
+
     // vmswitch DirectIO switch port handles, held in the test (parent)
     // process for the lifetime of the child VMM so the kernel port object
     // survives until the VMM detaches.
@@ -614,7 +618,7 @@ async fn petri_disk_to_openvmm(disk: &Disk) -> anyhow::Result<Resource<DiskHandl
             .await?
         }
         Disk::Temporary(path) => {
-            open_disk_type(
+            let disk = open_disk_type(
                 path.as_ref(),
                 OpenDiskOptions {
                     read_only: false,
@@ -622,7 +626,8 @@ async fn petri_disk_to_openvmm(disk: &Disk) -> anyhow::Result<Resource<DiskHandl
                     ..Default::default()
                 },
             )
-            .await?
+            .await?;
+            detachable_file(path, disk)?
         }
     })
 }

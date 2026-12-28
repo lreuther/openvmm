@@ -647,6 +647,10 @@ impl PetriVmConfigOpenVmm {
             }
         };
 
+        let vmgs_path = match vmgs.disk() {
+            Some(crate::Disk::Persistent(path)) => Some(path.clone()),
+            _ => None,
+        };
         let vmgs = if firmware.is_openhcl() {
             None
         } else {
@@ -819,6 +823,7 @@ impl PetriVmConfigOpenVmm {
                 vtl2_vsock_path,
                 _vsock_path: vsock_path,
                 properties: properties.clone(),
+                vmgs_path,
                 #[cfg(windows)]
                 _switch_ports: Vec::new(),
             },

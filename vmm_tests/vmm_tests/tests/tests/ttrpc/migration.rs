@@ -158,8 +158,37 @@ second_port() {
     done
 }
 
+# Gets the addresses of all network adapters from the network.
+dhcp() {
+    /bin/busybox printf '%s\n' '#!/bin/busybox sh' '[ "$1" = bound ] || exit 0' \
+        '/bin/busybox ip addr add $ip/$mask dev $interface' \
+        'echo $router > /tmp/gateway.$interface' \
+        'echo "address of $interface: $ip"' > /tmp/dhcp
+    /bin/busybox chmod +x /tmp/dhcp
+    for path in /sys/class/net/eth*; do
+        dev=${path##*/}
+        /bin/busybox ip link set $dev up
+        /bin/busybox udhcpc -q -n -i $dev -s /tmp/dhcp > /tmp/dhcp.log 2>&1
+        /bin/busybox grep "address of" /tmp/dhcp.log
+    done
+    echo "network end"
+}
+
+# Sends packets to the gateway with each network adapter. The firewall of a host usually blocks a
+# ping, but not this.
+gateway() {
+    for path in /sys/class/net/eth*; do
+        dev=${path##*/}
+        gateway=$(/bin/busybox cat /tmp/gateway.$dev)
+        /bin/busybox arping -I $dev -c 5 $gateway
+    done
+    echo "network end"
+}
+
 (while read command; do
     case $command in
+        dhcp) dhcp ;;
+        gateway) gateway ;;
         second-port) second_port & ;;
         net-up) net_up ;;
         disk-load) disk_loads ;;
@@ -277,11 +306,14 @@ macro_rules! lab_test {
     };
 }
 
+mod all_devices;
 mod disks;
 mod network;
 mod passes;
 mod post_copy;
 mod serial;
+#[cfg(windows)]
+mod switch;
 mod uefi;
 
 /// How the OpenVMM processes of a test run.
@@ -299,23 +331,35 @@ struct Launch {
 #[derive(Default, Clone)]
 struct Devices {
     scsi_disks: Vec<vmservice::ScsiDisk>,
+    /// Disks that the sample client adds. A test cannot use it for other devices.
+    client_disks: Vec<PathBuf>,
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
     vmgs: Option<PathBuf>,
     network: Option<Arc<network::Network>>,
+    #[cfg(windows)]
+    ports: Option<Arc<switch::Ports>>,
     /// A serial port whose socket OpenVMM creates.
     second_port: bool,
 }
 
 impl Devices {
-    fn is_empty(&self) -> bool {
+    /// Whether the sample client can create the VM.
+    fn fits_client(&self) -> bool {
         let Self {
             scsi_disks,
+            client_disks: _,
             pcie,
             vmgs,
             network,
+            #[cfg(windows)]
+            ports,
             second_port,
         } = self;
+        #[cfg(windows)]
+        if ports.is_some() {
+            return false;
+        }
         scsi_disks.is_empty()
             && pcie.is_empty()
             && vmgs.is_none()
@@ -327,9 +371,12 @@ impl Devices {
     fn add_to(&self, config: &mut vmservice::VmConfig, node: &Node) {
         let Self {
             scsi_disks,
+            client_disks: _,
             mut pcie,
             vmgs,
             network,
+            #[cfg(windows)]
+            ports,
             second_port,
         } = self.clone();
         if second_port {
@@ -343,6 +390,12 @@ impl Devices {
         let mut nic_config = Vec::new();
         if network.is_some() {
             let (adapters, on_port) = network::adapters(node.computer);
+            nic_config = adapters;
+            pcie.push(on_port);
+        }
+        #[cfg(windows)]
+        if let Some(ports) = ports {
+            let (adapters, on_port) = ports.adapters(node.computer);
             nic_config = adapters;
             pcie.push(on_port);
         }
@@ -700,7 +753,7 @@ impl Lab {
     /// Creates and starts a guest on the source.
     async fn boot(&self) -> anyhow::Result<()> {
         self.open_console(&self.source)?;
-        if self.devices.is_empty() {
+        if self.devices.fits_client() {
             let arguments = self.vm_arguments(&self.source);
             let created = self.command(&self.source, "create-vm", arguments).await?;
             anyhow::ensure!(created == Verdict::Done);
@@ -781,6 +834,12 @@ impl Lab {
         .into_iter()
         .flat_map(|(name, value)| [name.into(), value])
         .chain(["--serial-connect".into()])
+        .chain(
+            self.devices
+                .client_disks
+                .iter()
+                .flat_map(|path| ["--disk".into(), path.display().to_string()]),
+        )
         .collect()
     }
 
@@ -962,7 +1021,7 @@ impl Lab {
     /// Creates a VM on the destination that waits for a migration.
     async fn create_destination(&self) -> anyhow::Result<()> {
         let config = self.vm_config(&self.destination);
-        let disks = match self.devices.is_empty() {
+        let disks = match self.devices.fits_client() {
             true => Vec::new(),
             false => self.source.vmm.disks().await?,
         };
@@ -1774,6 +1833,38 @@ async fn migration_of_different_vms(lab: Lab) -> anyhow::Result<()> {
     lab.quit().await
 }
 
+lab_test!(
+    migration_of_different_address_maps,
+    Protocol::Grpc,
+    MULTI_PROCESS
+);
+/// The guest would look for its devices at the wrong addresses.
+async fn migration_of_different_address_maps(lab: Lab) -> anyhow::Result<()> {
+    let mut config = lab.vm_config(&lab.destination);
+    let memory = config.memory_config.as_mut().context("no memory")?;
+    memory.low_mmio_gap_in_mb = 512;
+    lab.destination
+        .vmm
+        .create_destination(config, Vec::new())
+        .await?;
+    let connections = lab.connect(false).await?;
+    let timeouts = Timeouts::default();
+    lab.start(&lab.destination, connections.destination, timeouts)
+        .await?;
+    lab.start(&lab.source, connections.source, timeouts).await?;
+    for node in [&lab.source, &lab.destination] {
+        node.check_failed(
+            Outcome::Failed,
+            Reason::Incompatible,
+            MigrationNode::Destination,
+            &["chipset MMIO"],
+        )
+        .await?;
+    }
+    lab.check_stayed().await?;
+    lab.quit().await
+}
+
 /// The guest changes its power state before the VM stops.
 async fn guest_ends_attempt(
     lab: &Lab,
@@ -2021,14 +2112,14 @@ lab_test!(
 async fn migration_requests_are_rejected(lab: Lab) -> anyhow::Result<()> {
     let mut config = lab.vm_config(&lab.destination);
     config.nested_virt = true;
-    config.pcie = Some(Default::default());
+    config.numa_config = Some(Default::default());
     check_rejected(
         lab.destination
             .vmm
             .create_destination(config, Vec::new())
             .await,
         Reason::UnsupportedVm,
-        &["pcie", "nested_virt"],
+        &["numa_config", "nested_virt"],
     )?;
 
     // OpenVMM checks the sockets that it received.

@@ -73,8 +73,8 @@ const ADAPTERS: std::ops::RangeInclusive<u32> = 1..=3;
 
 /// This computer cannot run a test.
 #[derive(Debug, Error)]
-#[error("needs a network namespace: {0}")]
-pub struct NoNetwork(String);
+#[error("cannot create a network: {0}")]
+pub struct NoNetwork(pub String);
 
 /// A network that ends when this is dropped.
 pub struct Network {
@@ -160,7 +160,7 @@ impl Network {
 }
 
 /// The network traffic of all adapters.
-struct Load(Vec<(Child, PathBuf)>);
+pub(super) struct Load(Vec<(Child, PathBuf)>);
 
 impl Drop for Load {
     fn drop(&mut self) {
@@ -217,7 +217,7 @@ pub fn adapters(
     )
 }
 
-fn network(folder: &Path) -> anyhow::Result<Devices> {
+pub(super) fn network(folder: &Path) -> anyhow::Result<Devices> {
     Ok(Devices {
         network: Some(Arc::new(Network::new(folder)?)),
         ..Default::default()
@@ -230,7 +230,7 @@ impl Lab {
     }
 
     /// Waits until the guest uses its adapters.
-    async fn start_network(&self) -> anyhow::Result<()> {
+    pub(super) async fn start_network(&self) -> anyhow::Result<()> {
         self.source.console.command("net-up")?;
         let console = &self.source.console;
         self.poll("the guest uses the network", || {
@@ -248,7 +248,7 @@ impl Lab {
         Ok(())
     }
 
-    fn start_network_load(&self) -> anyhow::Result<Load> {
+    pub(super) fn start_network_load(&self) -> anyhow::Result<Load> {
         let network = self.network();
         let load = ADAPTERS.map(|adapter| {
             let output = self.dir.path().join(format!("load{adapter}"));
@@ -264,7 +264,7 @@ impl Lab {
     }
 
     /// Waits until each adapter has transferred its data several times.
-    async fn check_network_load(&self, load: &Load) -> anyhow::Result<()> {
+    pub(super) async fn check_network_load(&self, load: &Load) -> anyhow::Result<()> {
         for (adapter, (_, output)) in ADAPTERS.zip(&load.0) {
             let read = || -> anyhow::Result<_> {
                 let text = std::fs::read_to_string(output)?;
@@ -314,7 +314,7 @@ lab_test!(
     migration_network,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 async fn migration_network(lab: Lab) -> anyhow::Result<()> {
@@ -326,7 +326,7 @@ lab_test!(
     migration_network_single_process,
     Protocol::Ttrpc,
     &[],
-    "devices",
+    "",
     network
 );
 async fn migration_network_single_process(lab: Lab) -> anyhow::Result<()> {
@@ -338,7 +338,7 @@ lab_test!(
     migration_network_sandbox,
     Protocol::Grpc,
     &["--multi-process", "--sandbox"],
-    "devices",
+    "",
     network
 );
 /// The VM worker cannot open the TAP devices itself.
@@ -351,7 +351,7 @@ lab_test!(
     migration_network_passes,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 /// The guest runs during the transfer, and both nodes compare their complete memory.
@@ -364,7 +364,7 @@ lab_test!(
     migration_post_copy_network,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 /// The adapters write to memory that has not arrived yet.
@@ -377,7 +377,7 @@ lab_test!(
     migration_network_silent_guest,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 /// The guest only answers, so nobody could reach it after a migration without the help of the
@@ -407,7 +407,7 @@ lab_test!(
     migration_network_returns,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 /// The source closes its network, and opens it again.
@@ -447,7 +447,7 @@ lab_test!(
     migration_network_requirements,
     Protocol::Grpc,
     MULTI_PROCESS,
-    "devices",
+    "",
     network
 );
 async fn migration_network_requirements(lab: Lab) -> anyhow::Result<()> {

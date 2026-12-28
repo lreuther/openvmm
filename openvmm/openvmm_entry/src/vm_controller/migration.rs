@@ -330,6 +330,7 @@ mod tests {
                     hyperv_enlightenments: true,
                     vmbus: true,
                     serial_ports: Vec::new(),
+                    hardware: Vec::new(),
                 },
             };
             let reply = self
