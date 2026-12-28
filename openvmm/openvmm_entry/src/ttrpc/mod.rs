@@ -1674,7 +1674,11 @@ impl VmService {
         }
 
         let host_resources = HostResources::new(&req_config);
-        let vmgs = build_vmgs(req_config.vmgs.take()).await?;
+        let vmgs = match req_config.vmgs.take() {
+            // The migration opens it later.
+            Some(_) if is_destination => Some(VmgsResource::UsedByMigrationSource),
+            config => build_vmgs(config).await?,
+        };
         let iommufds = IommufdContexts::new(std::mem::take(&mut req_config.iommufds))?;
 
         // Snapshot the registry so devices can resolve resources passed in

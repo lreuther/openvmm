@@ -63,6 +63,7 @@ fn disks(folder: &Path) -> anyhow::Result<Devices> {
             ("port0", virtio_disk(&create("virtio.img")?, false)),
             ("port1", virtio_disk(&data, true)),
         ],
+        ..Default::default()
     })
 }
 
@@ -112,7 +113,7 @@ impl Lab {
     }
 
     /// Moves the guest.
-    async fn move_as(&self, id: &str) -> anyhow::Result<()> {
+    pub(super) async fn move_as(&self, id: &str) -> anyhow::Result<()> {
         self.create_destination().await?;
         let connections = self.connect(false).await?;
         let timeouts = Timeouts::default();

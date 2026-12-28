@@ -82,6 +82,7 @@ use std::task::Waker;
 use thiserror::Error;
 use uefi_nvram_storage::VmmNvramStorage;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use vmcore::vmtime::VmTimeSource;
 use watchdog_core::platform::WatchdogPlatform;
 
@@ -487,6 +488,11 @@ impl UefiDevice {
 }
 
 impl ChangeDeviceState for UefiDevice {
+    fn migration_contract(&self) -> MigrationContract {
+        // The saved state contains the variables, so the restore does not need their store.
+        MigrationContract::saved()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {

@@ -16,6 +16,7 @@ use inspect::Inspect;
 use inspect::InspectMut;
 use std::task::Context;
 use vmcore::device_state::ChangeDeviceState;
+use vmcore::migration::MigrationContract;
 use vmcore::vmtime::VmTimeAccess;
 use watchdog_core::WatchdogServices;
 use watchdog_core::platform::WatchdogPlatform;
@@ -133,6 +134,10 @@ impl PollDevice for GuestWatchdogServices {
 }
 
 impl ChangeDeviceState for GuestWatchdogServices {
+    fn migration_contract(&self) -> MigrationContract {
+        MigrationContract::saved_without_memory()
+    }
+
     fn start(&mut self) {}
 
     async fn stop(&mut self) {

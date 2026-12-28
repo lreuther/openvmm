@@ -69,11 +69,20 @@ impl BaseWatchdogPlatform {
     pub async fn new(
         store: Box<dyn NonVolatileStore>,
     ) -> Result<Self, WatchdogVmgsFormatStoreError> {
-        Ok(BaseWatchdogPlatform {
+        Ok(Self::from_store(WatchdogVmgsFormatStore::new(store).await?))
+    }
+
+    /// For a VM that moves to this host. The store is only usable when the VM runs.
+    pub fn new_unread(store: Box<dyn NonVolatileStore>) -> Self {
+        Self::from_store(WatchdogVmgsFormatStore::new_unread(store))
+    }
+
+    fn from_store(store: WatchdogVmgsFormatStore) -> Self {
+        BaseWatchdogPlatform {
             watchdog_expired: false,
             callbacks: Vec::new(),
-            store: WatchdogVmgsFormatStore::new(store).await?,
-        })
+            store,
+        }
     }
 }
 

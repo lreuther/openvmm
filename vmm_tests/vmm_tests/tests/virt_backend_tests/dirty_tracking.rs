@@ -164,8 +164,8 @@ struct TestVm {
 
 fn layout() -> anyhow::Result<MemoryLayout> {
     // The end of the first 4 GiB is not RAM.
-    let ranges = [1, 2, 3, 5, 6, 7, 8]
-        .map(|gib| MemoryRange::new(gib * GIB - 2 * MIB..gib * GIB + 2 * MIB));
+    let ranges =
+        [1, 2, 3, 5, 6, 7, 8].map(|gib| MemoryRange::new(gib * GIB - 2 * MIB..gib * GIB + 2 * MIB));
     let mut end = 2 * MIB;
     let mut gaps = Vec::new();
     for range in ranges {
@@ -558,7 +558,10 @@ where
             anyhow::ensure!(lost == [0, 0], "{walkers} walkers lost {lost:?} changes");
         }
         // The VPs did something.
-        for page in vm.ram[1..].iter().flat_map(|ram| [ram.start(), ram.end() - PAGE]) {
+        for page in vm.ram[1..]
+            .iter()
+            .flat_map(|ram| [ram.start(), ram.end() - PAGE])
+        {
             let content = vm.memory.read_plain::<[u32; CONTENT]>(page)?;
             let count = content.iter().filter(|&&word| word != 0).count();
             let expected = if vm.hypervisor_pages.contains_addr(page) {
@@ -620,7 +623,12 @@ where
                 let mut pages = PageBitmap::default();
                 tracker.collect(block, &mut pages)?;
                 let start = block.range().start();
-                changed.extend(pages.runs().flatten().map(|page| start + page as u64 * PAGE));
+                changed.extend(
+                    pages
+                        .runs()
+                        .flatten()
+                        .map(|page| start + page as u64 * PAGE),
+                );
             }
             anyhow::Ok(changed)
         };

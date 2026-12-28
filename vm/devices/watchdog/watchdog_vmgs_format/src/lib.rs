@@ -65,38 +65,56 @@ pub enum WatchdogVmgsFormatStoreError {
 /// watchdog data format.
 pub struct WatchdogVmgsFormatStore {
     store: Box<dyn NonVolatileStore>,
-    state: WatchdogVmgsFormat,
+    /// `None` until the first use, if the store was not usable before.
+    state: Option<WatchdogVmgsFormat>,
 }
 
 impl WatchdogVmgsFormatStore {
     /// Construct a new instance of [`WatchdogVmgsFormatStore`], populated
     /// with data from the provided store.
     pub async fn new(
-        mut store: Box<dyn NonVolatileStore>,
+        store: Box<dyn NonVolatileStore>,
     ) -> Result<Self, WatchdogVmgsFormatStoreError> {
+        let mut this = Self::new_unread(store);
+        this.state().await?;
+        Ok(this)
+    }
+
+    /// Construct a new instance of [`WatchdogVmgsFormatStore`] for a store that is
+    /// not usable yet, because another host uses it. The first use reads the data.
+    pub fn new_unread(store: Box<dyn NonVolatileStore>) -> Self {
+        Self { store, state: None }
+    }
+
+    /// Returns the current state, and reads it before if necessary.
+    async fn state(&mut self) -> Result<&mut WatchdogVmgsFormat, WatchdogVmgsFormatStoreError> {
         use WatchdogVmgsFormatStoreError as Error;
 
-        let buf = store
-            .restore()
-            .await
-            .map_err(Error::NonVolatileStoreAccessError)?;
+        if self.state.is_none() {
+            let buf = self
+                .store
+                .restore()
+                .await
+                .map_err(Error::NonVolatileStoreAccessError)?;
 
-        let mut state = WatchdogVmgsFormat::new();
+            let mut state = WatchdogVmgsFormat::new();
 
-        if let Some(buf) = buf {
-            state
-                .update_from_slice(&buf)
-                .map_err(Error::InvalidFormat)?;
+            if let Some(buf) = buf {
+                state
+                    .update_from_slice(&buf)
+                    .map_err(Error::InvalidFormat)?;
+            }
+            self.state = Some(state);
         }
-
-        Ok(Self { store, state })
+        Ok(self.state.as_mut().expect("was read"))
     }
 
     async fn flush(&mut self) -> Result<(), WatchdogVmgsFormatStoreError> {
         use WatchdogVmgsFormatStoreError as Error;
 
+        let data = self.state().await?.as_slice().to_vec();
         self.store
-            .persist(self.state.as_slice().to_vec())
+            .persist(data)
             .await
             .map_err(Error::NonVolatileStoreAccessError)?;
 
@@ -105,8 +123,7 @@ impl WatchdogVmgsFormatStore {
 
     /// Enable the boot status flag.
     pub async fn set_boot_failure(&mut self) -> Result<(), WatchdogVmgsFormatStoreError> {
-        let prev = self.state.boot_failure;
-        self.state.boot_failure = true;
+        let prev = std::mem::replace(&mut self.state().await?.boot_failure, true);
 
         // only flush if data has changed
         if !prev {
@@ -121,8 +138,7 @@ impl WatchdogVmgsFormatStore {
     pub async fn read_and_clear_boot_status(
         &mut self,
     ) -> Result<bool, WatchdogVmgsFormatStoreError> {
-        let prev = self.state.boot_failure;
-        self.state.boot_failure = false;
+        let prev = std::mem::replace(&mut self.state().await?.boot_failure, false);
 
         // only flush if data has changed
         if prev {

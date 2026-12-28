@@ -2595,7 +2595,8 @@ async fn open_vmgs(
     encryption_policy: GuestStateEncryptionPolicy,
 ) -> anyhow::Result<VmgsResource> {
     let disk = VmgsDisk {
-        disk: disk_open(kind, false).await?,
+        // Two VMs with the same file would destroy it.
+        disk: disk_open_locked(kind, false, FileLock::IfSupported).await?,
         encryption_policy,
     };
     Ok(match provision {

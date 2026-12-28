@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod action;
+mod counter;
 mod hibernate;
 mod rt;
 mod splash;
@@ -25,6 +26,7 @@ fn uefi_main() -> Status {
 
     match action::selected_action() {
         action::GuestAction::Hibernate => hibernate::hibernate(),
+        action::GuestAction::Count => counter::count(),
         action::GuestAction::RunTests => tests::run_tests(),
     }
 

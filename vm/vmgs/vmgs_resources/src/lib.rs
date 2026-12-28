@@ -48,6 +48,9 @@ pub enum VmgsResource {
     ReprovisionSingle(VmgsDisk),
     /// Store guest state in memory
     Ephemeral,
+    /// Another host uses the disk with the guest state, until a live migration has moved
+    /// the VM to this host.
+    UsedByMigrationSource,
 }
 
 impl VmgsResource {
@@ -57,7 +60,9 @@ impl VmgsResource {
             VmgsResource::Disk(vmgs)
             | VmgsResource::ReprovisionOnFailure(vmgs)
             | VmgsResource::ReprovisionSingle(vmgs) => vmgs.encryption_policy,
-            VmgsResource::Ephemeral => GuestStateEncryptionPolicy::None(true),
+            VmgsResource::Ephemeral | VmgsResource::UsedByMigrationSource => {
+                GuestStateEncryptionPolicy::None(true)
+            }
         }
     }
 }

@@ -57,6 +57,9 @@ impl Settings {
     }
 }
 
+/// The name of the VMGS file.
+pub const VMGS_NAME: &str = "vmgs";
+
 /// The name of a disk of the SCSI controller. There is only one controller.
 pub fn scsi_name(lun: u32) -> String {
     format!("scsi0/{lun}")
@@ -242,6 +245,23 @@ impl HostResources {
             };
             this.0.insert(scsi_name(disk.lun), settings);
         }
+        if let Some(vmservice::FileDisk {
+            source: Some(vmservice::file_disk::Source::Path(path)),
+            direct,
+            create_size_bytes: _,
+            exclusive_lock: _,
+        }) = vmgs_file(config)
+        {
+            let settings = Settings::Disk {
+                path: path.into(),
+                options: OpenDiskOptions {
+                    read_only: false,
+                    direct: *direct,
+                    lock: FileLock::IfSupported,
+                },
+            };
+            this.0.insert(VMGS_NAME.into(), settings);
+        }
         for (port, device) in pcie_devices(config) {
             let settings = device_settings(device);
             this.0.extend(settings.map(|s| (pcie_name(port), s)));
@@ -252,12 +272,14 @@ impl HostResources {
     /// Returns the names of the resources whose files are created or emptied together with
     /// the VM.
     fn created_files(config: &vmservice::VmConfig) -> Vec<String> {
-        pcie_devices(config)
-            .into_iter()
-            .filter(|(_, device)| {
-                file_disk(device).is_some_and(|(_, file)| file.create_size_bytes.is_some())
-            })
-            .map(|(port, _)| pcie_name(port))
+        let disks = pcie_devices(config).into_iter();
+        let disks =
+            disks.filter_map(|(port, device)| Some((pcie_name(port), file_disk(device)?.1)));
+        let vmgs = vmgs_file(config).map(|file| (VMGS_NAME.into(), file));
+        disks
+            .chain(vmgs)
+            .filter(|(_, file)| file.create_size_bytes.is_some())
+            .map(|(name, _)| name)
             .collect()
     }
 
@@ -314,6 +336,15 @@ pub fn pcie_devices(config: &vmservice::VmConfig) -> Vec<(&str, &vmservice::Pcie
         }
     }
     devices
+}
+
+/// Returns the VMGS file, unless it is in memory.
+pub fn vmgs_file(config: &vmservice::VmConfig) -> Option<&vmservice::FileDisk> {
+    let backend = config.vmgs.as_ref()?.backend.as_ref()?;
+    match backend.kind.as_ref()? {
+        vmservice::disk_backend::Kind::File(file) => Some(file),
+        _ => None,
+    }
 }
 
 /// Returns the file of a `virtio-blk` device.
