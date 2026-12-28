@@ -12,6 +12,11 @@ use crate::ScsiRequestState;
 use crate::StorageDevice;
 use crate::UnsupportedVersion;
 use crate::Version;
+use crate::WorkerInner;
+use crate::scsi::ScsiStatus;
+use crate::scsi::SenseData;
+use crate::scsi::srb::SrbStatus;
+use scsi_core::ScsiResult;
 use scsi_core::save_restore::ScsiSavedState;
 use std::sync::Arc;
 use thiserror::Error;
@@ -21,6 +26,7 @@ use vmbus_channel::channel::RestoreControl;
 use vmbus_ring::gparange::MultiPagedRangeBuf;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
+use zerocopy::FromBytes;
 use zerocopy::FromZeros;
 use zerocopy::IntoBytes;
 
@@ -138,6 +144,22 @@ mod state {
         pub external_data: RangeSavedState,
         #[mesh(3)]
         pub request: Vec<u8>,
+        /// Only if the request is complete. Then it must not be executed again.
+        #[mesh(4)]
+        pub result: Option<ScsiResultSavedState>,
+    }
+
+    #[derive(Clone, Debug, Protobuf)]
+    #[mesh(package = "storage.storvsp")]
+    pub struct ScsiResultSavedState {
+        #[mesh(1)]
+        pub scsi_status: u8,
+        #[mesh(2)]
+        pub srb_status: u8,
+        #[mesh(3)]
+        pub transferred: u32,
+        #[mesh(4)]
+        pub sense_data: Option<Vec<u8>>,
     }
 }
 
@@ -157,6 +179,10 @@ enum StorvspRestoreError {
     Version(#[from] UnsupportedVersion),
     #[error("wrong number of channel states: {0}")]
     InvalidChannelCount(usize),
+    #[error("invalid sense data")]
+    InvalidSenseData,
+    #[error("invalid SRB status {0:#x}")]
+    InvalidSrbStatus(u8),
     #[error("unexpected scsi request in non-ready channel")]
     UnexpectedScsiRequest,
 }
@@ -200,11 +226,13 @@ impl state::ScsiRequestSavedState {
         let &ScsiRequestState {
             transaction_id,
             ref request,
+            ref result,
         } = v;
         Self {
             transaction_id,
             external_data: state::RangeSavedState::save(&request.external_data_buf),
             request: request.request.as_bytes()[..request.request_size].to_vec(),
+            result: result.as_ref().map(state::ScsiResultSavedState::save),
         }
     }
 
@@ -213,6 +241,7 @@ impl state::ScsiRequestSavedState {
             transaction_id,
             external_data,
             request,
+            result,
         } = self;
 
         let mut protocol_request = storvsp_protocol::ScsiRequest::new_zeroed();
@@ -234,7 +263,68 @@ impl state::ScsiRequestSavedState {
                 request: protocol_request,
                 request_size: request.len(),
             }),
+            result: result.as_ref().map(|r| r.restore()).transpose()?,
         })
+    }
+}
+
+impl state::ScsiResultSavedState {
+    fn save(result: &ScsiResult) -> Self {
+        Self {
+            scsi_status: result.scsi_status.0,
+            srb_status: result.srb_status.0,
+            transferred: result.tx as u32,
+            sense_data: result.sense_data.map(|data| data.as_bytes().to_vec()),
+        }
+    }
+
+    fn restore(&self) -> Result<ScsiResult, StorvspRestoreError> {
+        // The response for the guest has only this many bits for the status.
+        if self.srb_status >= 1 << 6 {
+            return Err(StorvspRestoreError::InvalidSrbStatus(self.srb_status));
+        }
+        let sense_data = self.sense_data.as_deref().map(SenseData::read_from_bytes);
+        Ok(ScsiResult {
+            scsi_status: ScsiStatus(self.scsi_status),
+            srb_status: SrbStatus(self.srb_status),
+            tx: self.transferred as usize,
+            sense_data: sense_data
+                .transpose()
+                .map_err(|_| StorvspRestoreError::InvalidSenseData)?,
+        })
+    }
+}
+
+impl WorkerInner {
+    fn save_requests(&self) -> state::WorkerSavedState {
+        let requests = self.scsi_requests_states.iter();
+        state::WorkerSavedState {
+            scsi_requests: requests
+                .map(|(_, request)| state::ScsiRequestSavedState::save(request))
+                .collect(),
+        }
+    }
+
+    /// Executes the saved requests again, except for the ones with a result.
+    fn restore_requests(
+        &mut self,
+        state: &state::WorkerSavedState,
+    ) -> Result<(), StorvspRestoreError> {
+        for request in &state.scsi_requests {
+            let ScsiRequestState {
+                transaction_id,
+                request,
+                result,
+            } = request.restore()?;
+            match result {
+                Some(result) => {
+                    let request_id = self.insert_scsi_request(transaction_id, request);
+                    self.keep_result(request_id, result);
+                }
+                None => self.push_scsi_request(transaction_id, request),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -295,18 +385,8 @@ impl StorageDevice {
         let mut states = Vec::new();
         for task in &self.workers[..subchannel_count as usize + 1] {
             if let Some(worker) = task.worker.state() {
-                let state = {
-                    let scsi_requests = worker
-                        .inner
-                        .scsi_requests_states
-                        .iter()
-                        .map(|(_, req)| state::ScsiRequestSavedState::save(req))
-                        .collect();
-
-                    state::WorkerSavedState { scsi_requests }
-                };
                 states.push(state::ChannelSavedState {
-                    channel: Some(state),
+                    channel: Some(worker.inner.save_requests()),
                 });
             } else {
                 states.push(state::ChannelSavedState { channel: None });
@@ -369,15 +449,10 @@ impl StorageDevice {
             if let Some(request_size) = request_size {
                 worker.inner.request_size = request_size;
             }
-            for saved_state in &channel.scsi_requests {
-                if !ready {
-                    return Err(StorvspRestoreError::UnexpectedScsiRequest);
-                }
-                let state = saved_state.restore()?;
-                worker
-                    .inner
-                    .push_scsi_request(state.transaction_id, state.request);
+            if !ready && !channel.scsi_requests.is_empty() {
+                return Err(StorvspRestoreError::UnexpectedScsiRequest);
             }
+            worker.inner.restore_requests(channel)?;
         }
         Ok(())
     }
@@ -510,5 +585,259 @@ impl StorageDevice {
         }
         *self.protocol.state.write() = state;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Protocol;
+    use crate::ProtocolState;
+    use crate::ScsiController;
+    use crate::ScsiControllerDisk;
+    use crate::Worker;
+    use crate::WorkerState;
+    use crate::scsi::ScsiOp;
+    use crate::scsi::SenseKey;
+    use crate::test_helpers::TestGuest;
+    use event_listener::Event;
+    use futures::FutureExt;
+    use guestmem::GuestMemory;
+    use guestmem::MemoryRead;
+    use inspect::Inspect;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use parking_lot::Mutex;
+    use scsi_buffers::RequestBuffers;
+    use scsi_core::ASYNC_SCSI_DISK_STACK_SIZE;
+    use scsi_core::AsyncScsiDisk;
+    use scsi_core::Request;
+    use scsi_core::ScsiSaveRestore;
+    use stackfuture::StackFuture;
+    use task_control::TaskControl;
+    use test_with_tracing::test;
+    use vmbus_async::queue::IncomingPacket;
+    use vmbus_async::queue::Queue;
+    use vmbus_channel::connected_async_channels;
+    use vmbus_ring::FlatRingMem;
+
+    /// Executes a command when the test allows it.
+    #[derive(Default, Inspect)]
+    #[inspect(skip)]
+    struct TestDisk {
+        executed: Mutex<Vec<ScsiOp>>,
+        allowed: Mutex<Vec<ScsiOp>>,
+        changed: Event,
+    }
+
+    impl TestDisk {
+        fn allow(&self, op: ScsiOp) {
+            self.allowed.lock().push(op);
+            self.changed.notify(usize::MAX);
+        }
+
+        async fn wait_for(&self, condition: impl Fn() -> bool) {
+            loop {
+                let changed = self.changed.listen();
+                if condition() {
+                    break;
+                }
+                changed.await;
+            }
+        }
+
+        /// The commands start in any order.
+        async fn wait_for_executed(&self, count: usize) {
+            self.wait_for(|| self.executed.lock().len() == count).await
+        }
+    }
+
+    impl AsyncScsiDisk for TestDisk {
+        fn execute_scsi<'a>(
+            &'a self,
+            _external_data: &'a RequestBuffers<'a>,
+            request: &'a Request,
+        ) -> StackFuture<'a, ScsiResult, { ASYNC_SCSI_DISK_STACK_SIZE }> {
+            let op = request.scsiop();
+            StackFuture::from(async move {
+                self.executed.lock().push(op);
+                self.changed.notify(usize::MAX);
+                self.wait_for(|| self.allowed.lock().contains(&op)).await;
+                failure(op)
+            })
+        }
+    }
+
+    impl ScsiSaveRestore for TestDisk {
+        fn save(&self) -> Result<Option<ScsiSavedState>, SaveError> {
+            Ok(None)
+        }
+
+        fn restore(&self, _state: &ScsiSavedState) -> Result<(), RestoreError> {
+            Ok(())
+        }
+    }
+
+    /// Each command has another result.
+    fn failure(op: ScsiOp) -> ScsiResult {
+        ScsiResult {
+            scsi_status: ScsiStatus::CHECK_CONDITION,
+            srb_status: SrbStatus::ERROR,
+            tx: op.0.into(),
+            sense_data: Some(SenseData::new(
+                SenseKey::HARDWARE_ERROR,
+                crate::scsi::AdditionalSenseCode::NO_SENSE,
+                op.0,
+            )),
+        }
+    }
+
+    struct Node {
+        disk: Arc<TestDisk>,
+        worker: TaskControl<WorkerState, Worker<FlatRingMem>>,
+        guest: TestGuest,
+    }
+
+    impl Node {
+        fn new(driver: &DefaultDriver) -> Self {
+            let (host, guest) = connected_async_channels(16 * 1024);
+            let disk = Arc::new(TestDisk::default());
+            // The worker reads new requests at once.
+            let controller = ScsiController::new_with_poll_mode_queue_depth(Some(16));
+            controller
+                .attach(ScsiPath::default(), ScsiControllerDisk::new(disk.clone()))
+                .unwrap();
+            let state = ProtocolState::Ready {
+                version: Version::Blue,
+                subchannel_count: 0,
+            };
+            let protocol = Arc::new(Protocol {
+                state: state.into(),
+                ready: Default::default(),
+            });
+            let memory = GuestMemory::allocate(8192);
+            let control = Default::default();
+            let worker = Worker::new(
+                controller.state.clone(),
+                host,
+                0,
+                memory,
+                control,
+                16,
+                protocol,
+                None,
+            );
+            let mut task = TaskControl::new(WorkerState);
+            task.insert(driver, "worker", worker.unwrap());
+            Self {
+                disk,
+                worker: task,
+                guest: TestGuest {
+                    queue: Queue::new(guest).unwrap(),
+                    transaction_id: 1,
+                },
+            }
+        }
+
+        async fn send(&mut self, op: ScsiOp) {
+            let packet = storvsp_protocol::Packet {
+                operation: storvsp_protocol::Operation::EXECUTE_SRB,
+                flags: 0,
+                status: storvsp_protocol::NtStatus::SUCCESS,
+            };
+            let mut request = storvsp_protocol::ScsiRequest {
+                length: storvsp_protocol::SCSI_REQUEST_LEN_V2 as u16,
+                data_transfer_length: 512,
+                ..FromZeros::new_zeroed()
+            };
+            request.payload[0] = op.0;
+            let payload = [packet.as_bytes(), request.as_bytes()];
+            let guest = &mut self.guest;
+            guest.send_gpa_direct_packet_sync(&payload, 0, 512).await;
+        }
+
+        /// Waits until the guest gets a result, and checks it.
+        async fn expect(&mut self, transaction_id: u64, op: ScsiOp) {
+            let (mut reader, _) = self.guest.queue.split();
+            let packet = reader.read().await.unwrap();
+            let IncomingPacket::Completion(packet) = &*packet else {
+                panic!("not a completion");
+            };
+            assert_eq!(packet.transaction_id(), transaction_id);
+            let mut reader = packet.reader();
+            let _: storvsp_protocol::Packet = reader.read_plain().unwrap();
+            let result: storvsp_protocol::ScsiRequest = reader.read_plain().unwrap();
+            let expected = failure(op);
+            assert_eq!(result.scsi_status, expected.scsi_status);
+            assert_eq!(result.srb_status.status(), expected.srb_status);
+            assert_eq!(result.data_transfer_length, expected.tx as u32);
+            let sense_data = expected.sense_data.unwrap();
+            assert!(result.payload.starts_with(sense_data.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn invalid_results_are_rejected() {
+        let valid = state::ScsiResultSavedState {
+            scsi_status: 2,
+            srb_status: 0x3f,
+            transferred: 0,
+            sense_data: Some(vec![0; size_of::<SenseData>()]),
+        };
+        valid.restore().unwrap();
+        for srb_status in [0x40, 0x80, 0xff] {
+            let result = state::ScsiResultSavedState {
+                srb_status,
+                ..valid.clone()
+            };
+            let error = result.restore().unwrap_err();
+            assert!(matches!(error, StorvspRestoreError::InvalidSrbStatus(_)));
+        }
+        let result = state::ScsiResultSavedState {
+            sense_data: Some(vec![0]),
+            ..valid
+        };
+        let error = result.restore().unwrap_err();
+        assert!(matches!(error, StorvspRestoreError::InvalidSenseData));
+    }
+
+    /// A command that changes more than data must be executed once, wherever the VM continues.
+    #[async_test]
+    async fn some_requests_are_not_executed_twice(driver: DefaultDriver) {
+        const RESERVE: ScsiOp = ScsiOp::PERSISTENT_RESERVE_OUT;
+        const READ: ScsiOp = ScsiOp::READ;
+        let mut source = Node::new(&driver);
+        source.worker.start();
+        source.send(READ).await;
+        source.send(RESERVE).await;
+        source.disk.wait_for_executed(2).await;
+        source.worker.stop().await;
+
+        let worker = source.worker.state_mut().unwrap();
+        let mut complete = Box::pin(worker.complete_unrepeatable_requests());
+        assert!((&mut complete).now_or_never().is_none());
+        source.disk.allow(RESERVE);
+        // The read is still in progress.
+        complete.await;
+        let state = worker.inner.save_requests();
+
+        let mut destination = Node::new(&driver);
+        let worker = destination.worker.state_mut().unwrap();
+        worker.inner.restore_requests(&state).unwrap();
+        destination.worker.start();
+        destination.expect(2, RESERVE).await;
+        destination.disk.allow(READ);
+        destination.expect(1, READ).await;
+        assert_eq!(*destination.disk.executed.lock(), [READ]);
+        // The device works as before.
+        destination.send(READ).await;
+        destination.expect(1, READ).await;
+
+        // As if the destination had failed.
+        source.worker.start();
+        source.expect(2, RESERVE).await;
+        source.disk.allow(READ);
+        source.expect(1, READ).await;
+        assert_eq!(source.disk.executed.lock().len(), 2);
     }
 }
