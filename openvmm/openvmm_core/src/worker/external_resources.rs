@@ -1,0 +1,211 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Creates the external resources of a VM, so that a live migration can close them on one
+//! node, and open them on the other one.
+
+use anyhow::Context;
+use async_trait::async_trait;
+use disk_backend::Disk;
+use disk_backend::resolve::ResolveDiskParameters;
+use disk_backend::resolve::ResolvedDisk;
+use disk_backend_resources::MovableDiskHandle;
+use disk_backend_resources::MovableDiskState;
+use disk_detachable::DetachableDisk;
+use disk_detachable::DetachableDisks;
+use disk_detachable::DiskParameters;
+use disk_detachable::OpenDisk;
+use mesh::rpc::RpcSend;
+use migration_orchestration::TestSwitches;
+use openvmm_defs::worker::HostResource;
+use openvmm_defs::worker::HostResourceRequest;
+use std::time::Duration;
+use vm_resource::AsyncResolveResource;
+use vm_resource::ResourceResolver;
+use vm_resource::kind::DiskHandleKind;
+use vmcore::migration::ExternalResources;
+use vmcore::vm_task::VmTaskDriverSource;
+
+/// Requests to the process that can open the resources of the VM.
+#[derive(Clone)]
+pub struct HostResources(pub Option<mesh::Sender<HostResourceRequest>>);
+
+impl HostResources {
+    async fn open(&self, name: &str) -> anyhow::Result<HostResource> {
+        let requests = self.0.as_ref().context("the VM was not created for this")?;
+        let result = requests.call_failable(HostResourceRequest::OpenResource, name.into());
+        Ok(result.await?)
+    }
+}
+
+/// Creates the disks that a migration can close.
+pub struct DetachableDiskResolver {
+    pub resources: ExternalResources,
+    pub disks: DetachableDisks,
+    pub host_resources: HostResources,
+}
+
+/// Opens a disk with the help of the other process.
+struct Opener {
+    name: String,
+    read_only: bool,
+    host_resources: HostResources,
+    resolver: ResourceResolver,
+    driver_source: VmTaskDriverSource,
+}
+
+#[async_trait]
+impl OpenDisk for Opener {
+    async fn open(&self) -> anyhow::Result<Disk> {
+        // This is an error if other resources exist.
+        let HostResource::Disk(disk) = self.host_resources.open(&self.name).await?;
+        let parameters = ResolveDiskParameters {
+            read_only: self.read_only,
+            driver_source: &self.driver_source,
+        };
+        Ok(self.resolver.resolve(disk, parameters).await?.0)
+    }
+}
+
+/// Returns why a migration cannot close a disk and open it again.
+async fn blocks_migration(disk: &Disk) -> Option<String> {
+    if disk.pr().is_some() {
+        return Some("supports persistent reservations, which belong to this node".into());
+    }
+    match disk.read_storage_size().await {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("a migration cannot open a disk of this type again".into()),
+        Err(error) => Some(format!("cannot read the size of the storage: {error}")),
+    }
+}
+
+#[async_trait]
+impl AsyncResolveResource<DiskHandleKind, MovableDiskHandle> for DetachableDiskResolver {
+    type Output = ResolvedDisk;
+    type Error = anyhow::Error;
+
+    async fn resolve(
+        &self,
+        resolver: &ResourceResolver,
+        handle: MovableDiskHandle,
+        input: ResolveDiskParameters<'_>,
+    ) -> anyhow::Result<ResolvedDisk> {
+        let MovableDiskHandle { name, state } = handle;
+        let parameters = DiskParameters {
+            name: name.clone(),
+            opener: Box::new(Opener {
+                name: name.clone(),
+                read_only: input.read_only,
+                host_resources: self.host_resources.clone(),
+                resolver: resolver.clone(),
+                driver_source: input.driver_source.clone(),
+            }),
+            driver: input.driver_source.simple(),
+            resources: &self.resources,
+            disks: &self.disks,
+            delay: match TestSwitches::from_environment().slow_disks {
+                true => Duration::from_millis(50),
+                false => Duration::ZERO,
+            },
+        };
+        let disk = match state {
+            MovableDiskState::Closed(properties) => {
+                DetachableDisk::new_closed(parameters, properties)
+            }
+            MovableDiskState::Open { disk, fallback_id } => {
+                let disk = resolver.resolve(disk, input).await?.0;
+                if let Some(reason) = blocks_migration(&disk).await {
+                    // The VM works without a restriction, but it cannot migrate.
+                    self.resources.reject(name, reason);
+                    return Ok(ResolvedDisk(disk));
+                }
+                DetachableDisk::new_open(parameters, disk, fallback_id)
+            }
+        };
+        Ok(ResolvedDisk::new(disk)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh::MeshPayload;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use test_with_tracing::test;
+    use vm_resource::IntoResource;
+    use vm_resource::ResolveResource;
+    use vm_resource::ResourceId;
+    use vmcore::vm_task::SingleDriverBackend;
+
+    /// A disk in the memory of this process.
+    #[derive(MeshPayload)]
+    struct TestDiskHandle {
+        reservations: bool,
+    }
+
+    impl ResourceId<DiskHandleKind> for TestDiskHandle {
+        const ID: &'static str = "test";
+    }
+
+    struct TestResolver;
+
+    impl ResolveResource<DiskHandleKind, TestDiskHandle> for TestResolver {
+        type Output = ResolvedDisk;
+        type Error = anyhow::Error;
+
+        fn resolve(
+            &self,
+            handle: TestDiskHandle,
+            input: ResolveDiskParameters<'_>,
+        ) -> anyhow::Result<ResolvedDisk> {
+            let disk = disklayer_ram::ram_disk(0x10000, input.read_only)?;
+            Ok(match handle.reservations {
+                true => ResolvedDisk::new(disk_prwrap::DiskWithReservations::new(disk))?,
+                false => ResolvedDisk(disk),
+            })
+        }
+    }
+
+    /// The VM can use such a disk, but it would lose its content or its state in a migration.
+    #[async_test]
+    async fn disks_that_cannot_move_are_rejected(driver: DefaultDriver) {
+        let resources = ExternalResources::default();
+        let disks = DetachableDisks::default();
+        let mut resolver = ResourceResolver::new();
+        resolver.add_resolver(TestResolver);
+        resolver.add_async_resolver(DetachableDiskResolver {
+            resources: resources.clone(),
+            disks: disks.clone(),
+            host_resources: HostResources(None),
+        });
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let mut all = Vec::new();
+        for reservations in [false, true] {
+            let handle = MovableDiskHandle {
+                name: format!("scsi0/{}", reservations as u8),
+                state: MovableDiskState::Open {
+                    disk: TestDiskHandle { reservations }.into_resource(),
+                    fallback_id: None,
+                },
+            };
+            let parameters = ResolveDiskParameters {
+                read_only: false,
+                driver_source: &driver_source,
+            };
+            let disk = resolver.resolve(handle.into_resource(), parameters).await;
+            all.push(disk.unwrap().0);
+        }
+        assert!(all[1].pr().is_some());
+        let rejected = resources.rejected();
+        let [(memory, _), (reservations, reason)] = rejected.as_slice() else {
+            panic!("{rejected:?}");
+        };
+        assert_eq!(
+            (memory.as_str(), reservations.as_str()),
+            ("scsi0/0", "scsi0/1")
+        );
+        assert!(reason.contains("reservations"), "{reason}");
+        assert!(resources.names().is_empty() && disks.properties().is_empty());
+    }
+}

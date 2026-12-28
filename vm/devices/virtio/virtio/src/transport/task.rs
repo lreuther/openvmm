@@ -30,6 +30,8 @@ use pci_core::capabilities::msix::MsixInterrupt;
 use std::pin::Pin;
 use std::task::Context;
 use std::task::Poll;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 
 /// Commands sent from the transport to the device task.
 pub enum DeviceCommand {
@@ -42,6 +44,8 @@ pub enum DeviceCommand {
     /// Reinstate negotiated features on the stopped device before sampling its revision.
     RestoreConfig(FailableRpc<Option<VirtioDeviceFeatures>, ConfigRevision>),
     SetSharedMemoryAddress(Option<u64>),
+    /// ChangeDeviceState::enter_migration_phase()
+    EnterMigrationPhase(MigrationPhase, PhaseCompletionReport),
     /// ChangeDeviceState::start() — restart queues with saved states.
     Start(FailableRpc<StartParams, ()>),
     /// ChangeDeviceState::reset() — stop queues, reset device.
@@ -342,6 +346,9 @@ async fn run_device_commands(
                     states
                 })
                 .await;
+            }
+            DeviceCommand::EnterMigrationPhase(phase, report) => {
+                task.device.enter_migration_phase(phase, report);
             }
             DeviceCommand::Start(rpc) => {
                 // Start is used by ChangeDeviceState::start(), which is

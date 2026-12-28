@@ -414,6 +414,7 @@ async fn flat_vmdk_rejects_non_regular_sources(
         OpenDiskOptions {
             read_only: true,
             direct: false,
+            ..Default::default()
         },
     )
     .await
@@ -445,6 +446,7 @@ async fn flat_vmdk_rejects_invalid_sources(
         OpenDiskOptions {
             read_only: true,
             direct: false,
+            ..Default::default()
         },
     )
     .await
@@ -467,6 +469,7 @@ async fn flat_vmdk_rejects_invalid_sources(
         OpenDiskOptions {
             read_only: true,
             direct: false,
+            ..Default::default()
         },
     )
     .await

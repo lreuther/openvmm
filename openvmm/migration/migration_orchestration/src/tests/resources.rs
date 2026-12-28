@@ -249,6 +249,23 @@ async fn source_waits_if_a_resource_cannot_return() {
     runs_on_source(&vm, &mut nodes).await;
 }
 
+/// The time limit of a step must not interrupt this. A second try would believe that the resource
+/// is still open.
+#[async_test]
+async fn closing_again_can_take_long() {
+    let fails = Behavior::FailTimes(Arc::new(AtomicU32::new(1)));
+    let vm = vm_with(3)
+        .resource(Role::Source, 0, Acquire, fails)
+        // This ends the attempt, too.
+        .resource(Role::Source, 1, Release, Behavior::Delay(2 * STEP_LIMIT));
+    let mut nodes = start(&vm);
+    let events = nodes.source.transfer().await;
+    assert!(events.contains(&VmCannotReturn), "{events:?}");
+    assert!(owned_by(&vm, None));
+    nodes.source.resume().await.unwrap();
+    runs_on_source(&vm, &mut nodes).await;
+}
+
 /// As before, but the client gives up.
 #[async_test]
 async fn source_ends_without_its_resources() {
@@ -341,6 +358,30 @@ async fn destination_does_not_report_an_open_resource() {
     assert_eq!(names, [unit_name(2), resource_name(1)], "{error}");
 }
 
+/// The destination repeats the I/O that was in progress when the VM stopped. It can change its
+/// buffer after the memory was sent.
+#[async_test]
+async fn late_io_can_change_its_buffer() {
+    const BUFFER: u64 = 2 * 4096 + 5;
+    for change in [BUFFER, BUFFER + 8] {
+        let gate = Arc::new(Gate::default());
+        let vm = vm_with(2)
+            .with(1, Operation::Save, Behavior::Block(gate.clone()))
+            .with(1, Operation::Save, Behavior::Write(change))
+            .resource(Role::Source, 1, Complete, Behavior::Block(gate.clone()))
+            .resource(Role::Source, 1, Complete, Behavior::Write(BUFFER));
+        let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
+            source.verify_memory_checksums = true;
+        });
+        while nodes.source.events.next().await.unwrap() != FirstMemoryPassDone {}
+        gate.open();
+        let events = nodes.destination.transfer().await;
+        let succeeded = events.last() == Some(&TransferEnded(TransferResult::Succeeded));
+        // The checksums still find another change in the same page.
+        assert_eq!(succeeded, change == BUFFER, "{events:?}");
+    }
+}
+
 #[async_test]
 async fn different_resources_are_not_compatible() {
     let source = vm_with(2);
@@ -395,6 +436,15 @@ fn with_preparation(vm: VmBuilder, on_failure: OnPhaseFailure, behavior: Behavio
     vm
 }
 
+fn without_limit(mut vm: VmBuilder) -> VmBuilder {
+    for (_, contract) in &mut vm.contracts {
+        for phase in &mut contract.phases {
+            phase.limit = Duration::from_secs(1000);
+        }
+    }
+    vm
+}
+
 fn phases(node: &Node, unit: usize) -> Vec<MigrationPhase> {
     let state = node.units.lock();
     let phases = state.phases.iter();
@@ -429,6 +479,27 @@ async fn units_prepare_the_blackout() {
     }
 }
 
+/// As long as a unit is not prepared, the source does not send the same few pages all the time.
+/// It stops the VM as soon as the unit is prepared.
+#[async_test]
+async fn passes_wait_for_the_preparation() {
+    const PREPARATION: Duration = Duration::from_millis(550);
+    let vm = with_preparation(
+        vm_with(0),
+        OnPhaseFailure::Abort,
+        Behavior::Delay(PREPARATION),
+    );
+    let vm = without_limit(vm);
+    let mut nodes = Nodes::start_with(&vm, &vm, |source, _| source.readiness.max_passes = 10);
+    let start = Instant::now();
+    nodes.destination.resume().await.unwrap();
+    assert!(start.elapsed() >= PREPARATION);
+    let timeline = nodes.source.inspect().await;
+    // The second one starts when the unit is prepared.
+    assert_eq!(timeline.matches("memory pass").count(), 2, "{timeline}");
+    nodes.source.transfer().await;
+}
+
 /// The unit decides whether the VM can stop without its preparation.
 #[async_test]
 async fn preparation_that_fails() {
@@ -461,12 +532,7 @@ async fn preparation_that_fails() {
 async fn cancellation_during_the_preparation() {
     let never = Behavior::Block(Arc::new(Gate::default()));
     let vm = with_preparation(vm_with(1), OnPhaseFailure::Continue, never);
-    let mut vm = vm;
-    for (_, contract) in &mut vm.contracts {
-        for phase in &mut contract.phases {
-            phase.limit = Duration::from_secs(1000);
-        }
-    }
+    let vm = without_limit(vm);
     let mut nodes = Nodes::start(&vm);
     while phases(&nodes.source, 1).is_empty() {
         std::thread::yield_now();

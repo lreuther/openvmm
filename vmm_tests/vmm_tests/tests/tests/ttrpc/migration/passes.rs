@@ -12,7 +12,7 @@ use super::*;
 impl Lab {
     /// Prepares the lab: The guest changes its memory, and the source uses memory
     /// passes with the default policy.
-    async fn with_passes(mut self) -> anyhow::Result<Self> {
+    pub(super) async fn with_passes(mut self) -> anyhow::Result<Self> {
         if self.allow_post_copy {
             // Post-copy does not happen, because the passes reach the target, or fail. But
             // the destination receives the memory in another way.

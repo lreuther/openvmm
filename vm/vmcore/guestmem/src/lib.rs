@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 use thiserror::Error;
 use write_log::HeldWrites;
+use write_log::IoKind;
 use write_log::IoWrites;
 use write_log::LockedMemory;
 use write_log::WriteLog;
@@ -1393,6 +1394,7 @@ impl<T: GuestMemoryAccess> DynGuestMemoryAccess for MultiRegionGuestMemoryAccess
 #[inspect(skip)]
 pub struct GuestMemory {
     inner: Arc<GuestMemoryInner>,
+    io_kind: IoKind,
 }
 
 struct GuestMemoryInner<T: ?Sized = dyn DynGuestMemoryAccess> {
@@ -1663,6 +1665,19 @@ pub fn rcu() -> minircu::RcuDomain {
 }
 
 impl GuestMemory {
+    /// Returns the same memory for a user that can stop while its I/O is in progress.
+    ///
+    /// The user guarantees that a migration to another host repeats each such I/O there,
+    /// with the same result. The memory of the VM can then move before this I/O ends.
+    ///
+    /// This only affects locks for an I/O, see [`Self::lock_range`].
+    pub fn for_repeatable_io(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            io_kind: IoKind::Repeatable,
+        }
+    }
+
     /// Returns a new instance using `imp` as the backing.
     ///
     /// `debug_name` is used to specify which guest memory is being accessed in
@@ -1683,6 +1698,7 @@ impl GuestMemory {
         let supports_kernel_lock = imp.supports_kernel_lock();
         let supports_user_lock = imp.supports_user_lock();
         Self {
+            io_kind: IoKind::Once,
             inner: Arc::new(GuestMemoryInner {
                 imp,
                 debug_name,
@@ -1807,6 +1823,7 @@ impl GuestMemory {
 
         Ok(Self {
             inner: Arc::new(inner),
+            io_kind: IoKind::Once,
         })
     }
 
@@ -2718,7 +2735,7 @@ impl GuestMemory {
                 self.probe_page_for_lock(access, true, gpa)?;
             }
             let logs = self.inner.write_logs(access);
-            let mut writes = (!logs.is_empty()).then(|| IoWrites::new(logs));
+            let mut writes = (!logs.is_empty()).then(|| IoWrites::new(logs, self.io_kind));
             for range in paged_range.ranges() {
                 let range = range.map_err(GuestMemoryBackingError::gpn)?;
                 let len = range.len() as usize;

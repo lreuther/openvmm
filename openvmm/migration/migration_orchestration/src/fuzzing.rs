@@ -6,6 +6,7 @@
 use crate::protocol::ControlMessage;
 use crate::protocol::GuestMemoryPages;
 use crate::protocol::MEMORY_CHUNK;
+use crate::protocol::MemoryChecksum;
 use crate::protocol::MemoryContent;
 use crate::protocol::MessageType;
 use crate::protocol::PageRange;
@@ -58,8 +59,11 @@ pub fn decode(data: &[u8]) {
             }
         }
         Ok(MemoryContent::Checksums(checksums)) => {
-            for (range, _) in checksums {
+            for MemoryChecksum { range, ignored, .. } in checksums {
                 assert!(!range.is_empty() && range.len() <= MEMORY_CHUNK);
+                for bytes in ignored {
+                    assert!(bytes.start >= range.start() && bytes.end <= range.end());
+                }
             }
         }
         Ok(MemoryContent::MissingPages(block, pages)) => {

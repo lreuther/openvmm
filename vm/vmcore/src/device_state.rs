@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 use crate::migration::MigrationContract;
+use crate::migration::MigrationPhase;
+use crate::migration::PhaseCompletionReport;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Context;
@@ -58,6 +60,16 @@ pub trait ChangeDeviceState {
     /// The result must not change. The default prevents the migration of the VM.
     fn migration_contract(&self) -> MigrationContract {
         MigrationContract::default()
+    }
+
+    /// Enters a phase of a live migration that the contract of the device names.
+    ///
+    /// The virtual processors can run, and access the device before and after this call. So
+    /// it must not wait. The device reports later that it has reached the goal of the phase.
+    /// A new phase replaces the old one, and drops its report.
+    fn enter_migration_phase(&mut self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        let _ = phase;
+        report.report_success();
     }
 
     /// Starts a device, allowing it to interact with the guest asynchronously.

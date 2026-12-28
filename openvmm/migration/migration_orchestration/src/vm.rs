@@ -19,6 +19,7 @@ use virt::dirty_tracking::Estimate;
 use vmcore::migration::ExternalResource;
 use vmcore::migration::MigrationContract;
 use vmcore::migration::MigrationPhase;
+use vmcore::migration::PendingIoAfterStop;
 use vmcore::migration::PhaseCompletionReport;
 
 /// A VM that takes part in a migration.
@@ -133,8 +134,9 @@ pub trait MemoryChanges: Send + Sync {
     /// Returns the changed pages of a block, which do not count as changed any
     /// more. The caller must read their content only after this.
     fn collect(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError>;
-    /// Prepares the final pass. The VM has stopped, and no other pass is active.
-    fn begin_final(&self) -> Result<(), TrackingError>;
+    /// Prepares the final pass. The VM has stopped, and no other pass is active. The I/O
+    /// that `pending_io` allows can still change its buffers.
+    fn begin_final(&self, pending_io: PendingIoAfterStop) -> Result<(), TrackingError>;
     /// Returns the pages of a block that nobody has collected yet. Only for the
     /// final pass.
     fn collect_final(&self, block: Block) -> Result<Box<dyn CollectedPages + '_>, TrackingError>;

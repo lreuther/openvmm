@@ -6,9 +6,10 @@
 //! Between two passes, the destination writes everything that it has received.
 //! Otherwise, an old copy of a page could replace a newer one.
 
-use super::checksums::checksum;
+use super::checksums::calculate;
+use super::checksums::messages;
+use super::checksums::overlaps;
 use super::memory::STEP;
-use super::memory::chunks;
 use super::memory::memory_error;
 use super::page_service::MissingList;
 use super::page_service::PageService;
@@ -25,7 +26,7 @@ use crate::decision::source::SourceEvent;
 use crate::gate::Gate;
 use crate::protocol::Checksum;
 use crate::protocol::GuestMemoryChecksums;
-use crate::protocol::MAX_CHECKSUMS;
+use crate::protocol::IgnoredBytes;
 use crate::protocol::MessageType;
 use crate::protocol::REQUEST_CHANNEL;
 use crate::protocol::ResidencyMapComplete;
@@ -41,6 +42,7 @@ use crate::vm::PassEstimate;
 use crate::vm::TrackingError;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
+use mesh::CancelContext;
 use migration_transport::Channel;
 use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
@@ -54,13 +56,22 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::ReadinessPolicy;
 use parking_lot::Mutex;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::FinalQuery;
+use vmcore::migration::PendingIoAfterStop;
+
+/// How often the source looks whether a pass is useful, as long as the units are not prepared.
+const PACE: Duration = Duration::from_millis(100);
+/// The longest pause between two passes. Without it, a late change of a limit could leave too
+/// much for the last pass.
+const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// The memory of the source, and everything that sends it.
 ///
@@ -84,6 +95,8 @@ pub struct MemorySource<'a> {
     missing: OnceLock<Missing>,
     switches: TestSwitches,
     started: Gate,
+    /// The next pass must not wait any more.
+    hurry: Gate,
     is_sent: AtomicBool,
     /// The VM can change its memory again.
     vm_returns: AtomicBool,
@@ -159,6 +172,7 @@ impl<'a> MemorySource<'a> {
             missing: OnceLock::new(),
             switches: TestSwitches::from_environment(),
             started: Default::default(),
+            hurry: Default::default(),
             is_sent: AtomicBool::new(false),
             vm_returns: AtomicBool::new(false),
             state: Mutex::new(State {
@@ -235,7 +249,10 @@ impl<'a> MemorySource<'a> {
     /// Sends the memory that has changed. Completes when the destination has written
     /// it, and says how much is left.
     pub async fn pass(&self, paced: bool) -> Result<SourceEvent, MigrationError> {
-        // PHASE 3: a paced pass waits until there are enough changes.
+        if paced {
+            let wait = self.wait_for_changes();
+            self.timeline.time("wait for changes", wait).await?;
+        }
         let start = Instant::now();
         let pass = self.new_pass(PassKind::Changes);
         let (number, expected) = {
@@ -298,8 +315,36 @@ impl<'a> MemorySource<'a> {
         })
     }
 
+    /// Waits until a pass is useful, or until nothing prevents the end of the last one.
+    ///
+    /// The units are not prepared yet. Until then, passes without a pause would only use the
+    /// network and the processors.
+    async fn wait_for_changes(&self) -> Result<(), MigrationError> {
+        self.state.lock().phase = Phase::Starting { ends: false };
+        let start = Instant::now();
+        loop {
+            let mut limit = CancelContext::new().with_timeout(PACE);
+            let hurry = limit.until_cancelled(self.hurry.wait()).await.is_ok();
+            let expected = self.refresh().await?;
+            let mut state = self.state.lock();
+            state.expected = expected;
+            if hurry
+                || start.elapsed() >= MAX_PAUSE
+                || state.readiness.is_paced_pass_useful(&expected)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// All units are prepared, so the next pass can be the last one.
+    pub fn units_prepared(&self) {
+        self.hurry.open();
+    }
+
     /// Ends the running pass. The pages that are not sent belong to the next one.
     pub fn end_pass(&self) {
+        self.hurry.open();
         let mut state = self.state.lock();
         state.readiness.time_expired();
         match &mut state.phase {
@@ -324,9 +369,14 @@ impl<'a> MemorySource<'a> {
     /// Sends everything that nobody has sent yet, after the VM has stopped.
     /// Completes when the destination has written it.
     ///
-    /// If `state_saved` is set, checksums of the memory follow after it has
-    /// opened. Nothing may change the memory from then on.
-    pub async fn final_pass(&self, state_saved: Option<&Gate>) -> Result<(), MigrationError> {
+    /// If `state_saved` is set, checksums of the memory follow after it has completed. Nothing
+    /// may change the memory from then on. The checksums do not contain the bytes that it
+    /// returns.
+    pub async fn final_pass(
+        &self,
+        pending_io: PendingIoAfterStop,
+        state_saved: Option<impl Future<Output = Vec<Range<u64>>>>,
+    ) -> Result<(), MigrationError> {
         self.started.wait().await;
         // Whether the VM never ran during the transfer.
         let only_pass = self.state.lock().number == 0;
@@ -337,7 +387,8 @@ impl<'a> MemorySource<'a> {
         let start = Instant::now();
         let sent = async {
             let changes = self.changes();
-            let prepared = self.walkers().run(move || changes.begin_final()).await;
+            let begin = move || changes.begin_final(pending_io);
+            let prepared = self.walkers().run(begin).await;
             prepared.map_err(|error| self.tracking_failed(error))?;
             let refresh = start.elapsed();
             let result = self.run(&self.new_pass(PassKind::Final)).await?;
@@ -358,9 +409,9 @@ impl<'a> MemorySource<'a> {
             self.session.event(MigrationEventKind::FirstMemoryPassDone);
         }
         if let Some(state_saved) = state_saved {
-            state_saved.wait().await;
+            let ignored = state_saved.await;
             self.timeline
-                .time("send the checksums", self.send_checksums())
+                .time("send the checksums", self.send_checksums(&ignored))
                 .await?;
         }
         self.is_sent.store(true, Ordering::Relaxed);
@@ -372,12 +423,15 @@ impl<'a> MemorySource<'a> {
     ///
     /// All passes before are complete, so the destination cannot confuse their pages with
     /// the current ones.
-    pub async fn send_missing_list(&self) -> Result<SourceEvent, MigrationError> {
+    pub async fn send_missing_list(
+        &self,
+        pending_io: PendingIoAfterStop,
+    ) -> Result<SourceEvent, MigrationError> {
         let start = Instant::now();
         let sent = async {
             let changes = self.changes();
             let prepare = move || {
-                changes.begin_final()?;
+                changes.begin_final(pending_io)?;
                 changes.restore_pages()
             };
             let restore = self.walkers().run(prepare).await;
@@ -453,7 +507,10 @@ impl<'a> MemorySource<'a> {
 
     /// Sends the missing pages in the background. Completes when the destination has
     /// written them. There is no time limit, because the VM can already run there.
-    pub async fn send_missing_pages(&self) -> Result<(), MigrationError> {
+    pub async fn send_missing_pages(
+        &self,
+        ignored: impl Future<Output = Vec<Range<u64>>>,
+    ) -> Result<(), MigrationError> {
         let Missing { list, marker, .. } = self.missing();
         let marker = marker.lock().take().expect("only once");
         // The destination could mistake an earlier page for one of the others.
@@ -469,7 +526,7 @@ impl<'a> MemorySource<'a> {
         if let Err(error) = sent {
             return Err(self.pass_failed(error).await);
         }
-        self.check_late_changes().await;
+        self.check_late_changes(&ignored.await).await;
         Ok(())
     }
 
@@ -615,9 +672,18 @@ impl<'a> MemorySource<'a> {
 
     /// Reports changes of the memory after the final pass, which the destination does
     /// not have. This finds only a part of them.
-    pub async fn check_late_changes(&self) {
+    ///
+    /// The changes of the `ignored` bytes do not matter. The tracking only knows pages, so
+    /// another change in the same page is not found.
+    pub async fn check_late_changes(&self, ignored: &[Range<u64>]) {
         let changes = self.changes();
-        let late = self.walkers().run(move || changes.late_changes()).await;
+        let mut late = self.walkers().run(move || changes.late_changes()).await;
+        late.retain(|range| {
+            let mut pages = range.start_4k_gpn()..range.end_4k_gpn();
+            pages.any(|page| {
+                overlaps(ignored, MemoryRange::from_4k_gpn_range(page..page + 1)).is_empty()
+            })
+        });
         if !late.is_empty() && !self.vm_returns.load(Ordering::Relaxed) {
             tracing::error!(
                 ranges = ?late,
@@ -626,15 +692,18 @@ impl<'a> MemorySource<'a> {
         }
     }
 
-    async fn send_checksums(&self) -> Result<(), MigrationError> {
-        let ranges = self.ram.iter().copied().flat_map(chunks);
-        let ranges = ranges.collect::<Vec<_>>();
-        for ranges in ranges.chunks(MAX_CHECKSUMS) {
+    async fn send_checksums(&self, ignored: &[Range<u64>]) -> Result<(), MigrationError> {
+        for ranges in messages(self.ram, ignored) {
             let mut checksums = Vec::new();
-            for &range in ranges {
-                let checksum = checksum(self.guest_memory, range).await;
+            for (range, ignored) in ranges {
+                let checksum = calculate(self.guest_memory, range, &ignored).await;
+                let ignored = ignored.iter().map(|bytes| IgnoredBytes {
+                    start: (bytes.start - range.start()) as u32,
+                    len: (bytes.end - bytes.start) as u32,
+                });
                 checksums.push(Checksum {
                     range: range.into(),
+                    ignored: ignored.collect(),
                     checksum: checksum.map_err(|error| {
                         let message = "the guest memory cannot be read";
                         memory_error(self.session, message, range, &error)

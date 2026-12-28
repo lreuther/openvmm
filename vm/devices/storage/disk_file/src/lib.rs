@@ -152,6 +152,11 @@ impl FileDisk {
         Ok(self)
     }
 
+    /// Returns the file, for a disk that is based on this one.
+    pub fn file(&self) -> &Arc<fs::File> {
+        &self.file
+    }
+
     pub fn into_inner(self) -> fs::File {
         Arc::try_unwrap(self.file).expect("no outstanding IOs")
     }
@@ -305,6 +310,17 @@ impl DiskIo for FileDisk {
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
         disk_backend::UnmapBehavior::Ignored
     }
+
+    async fn read_storage_size(&self) -> Result<Option<u64>, DiskError> {
+        let file = self.file.clone();
+        let size = unblock(move || {
+            cfg_select! {
+                unix => pal::unix::fs::current_size(&file),
+                _ => file.metadata().map(|metadata| metadata.len()),
+            }
+        });
+        Ok(Some(size.await.map_err(DiskError::Io)?))
+    }
 }
 
 #[cfg(test)]
@@ -353,6 +369,20 @@ mod tests {
     #[async_test]
     async fn sector_range_conformance() {
         storage_tests::sector_range::test_disk_sector_range_conformance(&file_disk()).await;
+    }
+
+    /// Something else changes the size of the file. The disk keeps the size that it had, so only
+    /// this function finds the change.
+    #[async_test]
+    async fn storage_size_is_current() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(DISK_SIZE).unwrap();
+        let disk = FileDisk::open(file.try_clone().unwrap(), false).unwrap();
+        assert_eq!(disk.read_storage_size().await.unwrap(), Some(DISK_SIZE));
+        file.set_len(DISK_SIZE + 100).unwrap();
+        let size = disk.read_storage_size().await.unwrap();
+        assert_eq!(size, Some(DISK_SIZE + 100));
+        assert_eq!(disk.sector_count(), DISK_SIZE / SECTOR_SIZE as u64);
     }
 
     /// Aligned buffers cannot satisfy sector sizes or device alignment

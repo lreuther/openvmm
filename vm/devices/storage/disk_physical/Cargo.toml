@@ -13,6 +13,7 @@ disk_file.workspace = true
 scsi_buffers.workspace = true
 vm_resource.workspace = true
 
+blocking.workspace = true
 inspect.workspace = true
 pal.workspace = true
 thiserror.workspace = true

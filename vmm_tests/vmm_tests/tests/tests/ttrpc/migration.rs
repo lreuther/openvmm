@@ -48,6 +48,7 @@ use petri_artifacts_vmm_test::artifacts;
 use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::net::TcpStream;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -67,6 +68,8 @@ use vmservice::start_migration_request::Role;
 /// The first process of the guest.
 const INIT: &str = r#"#!/bin/busybox sh
 /bin/busybox mount -t devtmpfs dev /dev
+/bin/busybox mkdir -p /sys
+/bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox stty -echo < /dev/console
 /bin/busybox mkdir -p /tmp
 /bin/busybox mount -t tmpfs tmpfs /tmp
@@ -93,8 +96,42 @@ fast_load() {
     while true; do /bin/busybox cat /tmp/data > /tmp/copy; done
 }
 
+# Writes new data to a part of a disk, and checks that it is there. Nothing uses the cache
+# of the guest.
+disk_load() {
+    file=/tmp/disk.$1.$2
+    while true; do
+        /bin/busybox dd if=/dev/urandom of=$file bs=256k count=4 2> /dev/null
+        /bin/busybox dd if=$file of=/dev/$1 bs=1M seek=$2 oflag=direct 2> /dev/null
+        /bin/busybox dd if=/dev/$1 bs=1M skip=$2 count=1 iflag=direct 2> /dev/null |
+            /bin/busybox cmp -s - $file || echo "disk error: $1, part $2"
+        echo "disk done"
+    done
+}
+
+disk_loads() {
+    for disk in $(cd /sys/block; echo [sv]d*); do
+        [ "$(/bin/busybox cat /sys/block/$disk/ro)" = 1 ] && continue
+        for part in 0 1 2 3; do disk_load $disk $part & done
+    done
+}
+
+# Describes all disks. The guest reads the values of a SCSI disk again before.
+disk_info() {
+    for disk in $(cd /sys/block; echo [sv]d*); do
+        path=/sys/block/$disk
+        [ -e $path/device/rescan ] && echo 1 > $path/device/rescan
+        id=$(/bin/busybox cat $path/device/vpd_pg83 $path/serial 2> /dev/null | /bin/busybox md5sum)
+        block=$(/bin/busybox cat $path/queue/physical_block_size)
+        echo "disk $disk $(/bin/busybox cat $path/size) $(/bin/busybox cat $path/ro) $block $id"
+    done
+    echo "disk end"
+}
+
 (while read command; do
     case $command in
+        disk-load) disk_loads ;;
+        disk-info) disk_info ;;
         checksum) echo "checksum $(/bin/busybox md5sum < /tmp/data)" ;;
         write-load) write_load & ;;
         fast-load) fast_load & ;;
@@ -162,12 +199,18 @@ macro_rules! lab_test {
         lab_test!($name, $protocol, $arguments, "");
     };
     ($name:ident, $protocol:expr, $arguments:expr, $switches:expr) => {
+        lab_test!($name, $protocol, $arguments, $switches, |_| Ok(
+            Devices::default()
+        ));
+    };
+    ($name:ident, $protocol:expr, $arguments:expr, $switches:expr, $devices:expr) => {
         petri::multitest!(vec![
             petri::SimpleTest::new_sync(stringify!($name), require, |params, artifacts| {
                 let launch = Launch {
                     protocol: $protocol,
                     arguments: $arguments,
                     switches: $switches,
+                    devices: $devices,
                 };
                 run_test(params, artifacts, launch, $name)
             })
@@ -176,6 +219,7 @@ macro_rules! lab_test {
     };
 }
 
+mod disks;
 mod passes;
 mod post_copy;
 
@@ -186,6 +230,53 @@ struct Launch {
     arguments: &'static [&'static str],
     /// Separated by commas.
     switches: &'static str,
+    /// Creates the devices of the guest with files in a folder that both nodes use.
+    devices: fn(&Path) -> anyhow::Result<Devices>,
+}
+
+/// The devices of a guest, except for its console.
+#[derive(Default, Clone)]
+struct Devices {
+    scsi_disks: Vec<vmservice::ScsiDisk>,
+    /// The names of the ports, and the devices.
+    pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
+}
+
+impl Devices {
+    fn is_empty(&self) -> bool {
+        let Self { scsi_disks, pcie } = self;
+        scsi_disks.is_empty() && pcie.is_empty()
+    }
+
+    fn add_to(&self, config: &mut vmservice::VmConfig) {
+        let Self { scsi_disks, pcie } = self.clone();
+        if !scsi_disks.is_empty() {
+            config.devices_config = Some(vmservice::DevicesConfig {
+                scsi_disks,
+                ..Default::default()
+            });
+        }
+        if !pcie.is_empty() {
+            let ports = pcie.into_iter().map(|(name, device)| {
+                super::pcie_root_port(
+                    name,
+                    false,
+                    Some(super::attachment_device(super::virtio_device(device))),
+                )
+            });
+            config.pcie = Some(vmservice::PcieTopologyConfig {
+                root_complexes: vec![vmservice::PcieRootComplex {
+                    name: "rc0".into(),
+                    end_bus: 255,
+                    low_mmio: 64 << 20,
+                    high_mmio: 1 << 30,
+                    root_ports: ports.collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+    }
 }
 
 fn run_test(
@@ -378,7 +469,8 @@ struct Lab {
     client_options: &'static [&'static str],
     /// The guest can run on the destination before all of its memory has arrived.
     allow_post_copy: bool,
-    _dir: tempfile::TempDir,
+    devices: Devices,
+    dir: tempfile::TempDir,
 }
 
 impl Lab {
@@ -391,6 +483,7 @@ impl Lab {
             protocol,
             arguments,
             switches,
+            devices,
         }: Launch,
     ) -> anyhow::Result<Self> {
         let dir = tempfile::tempdir()?;
@@ -440,7 +533,8 @@ impl Lab {
             options: stop_first(),
             client_options: &["--max-passes", "0"],
             allow_post_copy: false,
-            _dir: dir,
+            devices: devices(dir.path())?,
+            dir,
         };
         lab.boot().await?;
         Ok(lab)
@@ -448,10 +542,17 @@ impl Lab {
 
     /// Creates and starts a guest on the source.
     async fn boot(&self) -> anyhow::Result<()> {
-        let arguments = self.vm_arguments(&self.source);
-        let created = self.command(&self.source, "create-vm", arguments).await?;
-        anyhow::ensure!(created == Verdict::Done);
-        self.attach_console(&self.source).await?;
+        if self.devices.is_empty() {
+            let arguments = self.vm_arguments(&self.source);
+            let created = self.command(&self.source, "create-vm", arguments).await?;
+            anyhow::ensure!(created == Verdict::Done);
+            self.attach_console(&self.source).await?;
+        } else {
+            let source = &self.source.vmm;
+            source.create_vm(self.vm_config(&self.source)).await?;
+            self.attach_console(&self.source).await?;
+            source.resume_vm().await?;
+        }
         self.wait_for_ticks(&self.source, 5).await
     }
 
@@ -530,7 +631,7 @@ impl Lab {
 
     /// The same configuration for a direct call.
     fn vm_config(&self, node: &Node) -> vmservice::VmConfig {
-        vmservice::VmConfig {
+        let mut config = vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: MEMORY_MB,
                 ..Default::default()
@@ -554,7 +655,9 @@ impl Lab {
                 }],
             }),
             ..Default::default()
-        }
+        };
+        self.devices.add_to(&mut config);
+        config
     }
 
     /// Connects to the console of a new VM, as soon as it exists. The output of
@@ -676,7 +779,14 @@ impl Lab {
     /// Creates a VM on the destination that waits for a migration.
     async fn create_destination(&self) -> anyhow::Result<()> {
         let config = self.vm_config(&self.destination);
-        self.destination.vmm.create_destination(config).await?;
+        let disks = match self.devices.is_empty() {
+            true => Vec::new(),
+            false => self.source.vmm.disks().await?,
+        };
+        self.destination
+            .vmm
+            .create_destination(config, disks)
+            .await?;
         self.attach_console(&self.destination).await
     }
 
@@ -1450,7 +1560,10 @@ async fn migration_of_different_vms(lab: Lab) -> anyhow::Result<()> {
         ..Default::default()
     });
     config.serial_config = None;
-    lab.destination.vmm.create_destination(config).await?;
+    lab.destination
+        .vmm
+        .create_destination(config, Vec::new())
+        .await?;
     let connections = lab.connect(false).await?;
     let timeouts = Timeouts::default();
     lab.start(&lab.destination, connections.destination, timeouts)
@@ -1726,7 +1839,10 @@ async fn migration_requests_are_rejected(lab: Lab) -> anyhow::Result<()> {
     config.nested_virt = true;
     config.pcie = Some(Default::default());
     check_rejected(
-        lab.destination.vmm.create_destination(config).await,
+        lab.destination
+            .vmm
+            .create_destination(config, Vec::new())
+            .await,
         Reason::UnsupportedVm,
         &["pcie", "nested_virt"],
     )?;

@@ -30,6 +30,39 @@ pub fn reflink(source: &File, destination: &File) -> io::Result<()> {
     }
 }
 
+/// Returns the size that a file has now.
+///
+/// If another computer has changed the size of a file on a network file system,
+/// [`File::metadata`] can return the old one for a minute.
+pub fn current_size(file: &File) -> io::Result<u64> {
+    cfg_select! {
+        all(target_os = "linux", target_env = "gnu") => {
+            use std::os::fd::AsRawFd;
+
+            // SAFETY: All fields are integers.
+            let mut information: libc::statx = unsafe { std::mem::zeroed() };
+            // SAFETY: The descriptor is live, the path is a valid string, and the kernel only
+            // writes to `information`, and only during the call.
+            let result = unsafe {
+                libc::statx(
+                    file.as_raw_fd(),
+                    c"".as_ptr(),
+                    libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+                    libc::STATX_SIZE,
+                    &mut information,
+                )
+            };
+            if result == 0 {
+                Ok(information.stx_size)
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        // The other C libraries do not have this function.
+        _ => Ok(file.metadata()?.len()),
+    }
+}
+
 /// Finds the next data extent at or after `offset`.
 pub fn seek_data(file: &File, offset: u64) -> io::Result<Option<u64>> {
     seek_sparse(file, offset, libc::SEEK_DATA)
@@ -97,6 +130,16 @@ mod tests {
             Ok(offset) => SparseSeekResult::Offset(offset),
             Err(error) if sparse_seek_is_unsupported(&error) => SparseSeekResult::Unsupported,
             Err(error) => panic!("sparse seek failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn test_current_size_after_a_change() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for size in [0, 5000, 3] {
+            file.as_file().set_len(size).unwrap();
+            let other = File::open(file.path()).unwrap();
+            assert_eq!(current_size(&other).unwrap(), size);
         }
     }
 

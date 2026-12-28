@@ -492,7 +492,10 @@ message FileDisk {
     bool   direct = 2;
     // Create or truncate the backing file to this size in bytes before use.
     // For .vhd and .vmgs files, also write a fixed VHD1 footer.
+    // Not allowed for the destination of a migration, because the source uses the file.
     optional uint64 create_size_bytes = 3;
+    // As in SCSIDisk. Needs a path.
+    bool exclusive_lock = 5;
 }
 
 // Virtual machine guest state storage, equivalent to --vmgs.
@@ -1096,6 +1099,7 @@ message PropertiesVMRequest {
     enum PropertiesType {
         Memory = 0;
         Processor = 1;
+        PROPERTIES_TYPE_DISK = 2;
     }
     repeated PropertiesType types = 1;
 }
@@ -1120,6 +1124,10 @@ message PropertiesVMResponse {
     // Set while a migration attempt exists. The state is Paused while the VM
     // is stopped for the migration.
     optional MigrationStatus migration = 6;
+
+    // Included when PROPERTIES_TYPE_DISK is requested. One entry for each disk that a
+    // migration can move.
+    repeated DiskProperties disks = 7;
 }
 
 message CapabilitiesVMResponse {
@@ -1172,6 +1180,10 @@ message SCSIDisk {
     string host_path = 3;
     DiskType type = 4;
     bool read_only = 5;
+    // Lock the file while the VM uses it, and fail if somebody else uses it. On Linux,
+    // this only excludes others who lock the file, too. Not allowed for a read-only
+    // disk, and for VHDX, VMDK, and dynamic VHD files.
+    bool exclusive_lock = 6;
 }
 
 message VPMEMDisk {
@@ -1439,6 +1451,30 @@ message RemoveVpciDeviceRequest {
 
 // Settings for a VM that is created as the destination of a migration.
 message MigrationDestinationConfig {
+    // What the guest sees of each disk. Read it on the source with PropertiesVM, and
+    // pass it without a change. The destination opens the disks only after RESUME, so
+    // it cannot find out by itself. CreateVM fails if a disk is missing.
+    repeated DiskProperties disks = 1;
+}
+
+// What the guest sees of a disk. Clients must not interpret the values.
+//
+// They do not change during a migration, even if the storage changes its size.
+message DiskProperties {
+    // The place of the disk in the VM, e.g. "scsi0/0". The same on both nodes.
+    string disk_name = 1;
+    // The size that the guest knows.
+    uint64 sector_count = 2;
+    uint32 sector_size = 3;
+    uint32 physical_sector_size = 4;
+    // 16 bytes. Not set if the disk has no ID.
+    optional bytes disk_id = 5;
+    bool read_only = 6;
+    // Whether the disk honors a request to write through its cache.
+    bool force_unit_access = 7;
+    // Whether the guest can release sectors, and in which granularity.
+    bool supports_unmap = 8;
+    uint32 optimal_unmap_sectors = 9;
 }
 
 message MigrationCapabilities {

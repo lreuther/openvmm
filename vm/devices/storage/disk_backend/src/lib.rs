@@ -68,6 +68,7 @@
 //! | `StripedDisk` | `disk_striped` | Striped across multiple disks |
 //! | `CryptDisk` | `disk_crypt` | XTS-AES-256 encryption wrapper |
 //! | `DelayDisk` | `disk_delay` | Injected I/O latency wrapper |
+//! | `DetachableDisk` | `disk_detachable` | Wrapper whose backend a live migration can close |
 //! | `DiskWithReservations` | `disk_prwrap` | In-memory PR emulation wrapper |
 //! | `LayeredDisk` | `disk_layered` | Layered disk with per-sector presence |
 
@@ -279,6 +280,18 @@ pub trait DiskIo: 'static + Send + Sync + Inspect {
     fn wait_resize(&self, sector_count: u64) -> impl Future<Output = u64> + Send {
         let _ = sector_count;
         std::future::pending()
+    }
+
+    /// Reads how many bytes the storage has now, without the use of a cached value.
+    ///
+    /// Most backends read their size only once, so this can be another size than the one of
+    /// [`DiskIo::sector_count`]. It can include data that is not a part of the disk, for
+    /// example the footer of a VHD file.
+    ///
+    /// The default implementation returns `None`, because the backend cannot do this.
+    /// Decorators do not forward this unless they have no storage of their own.
+    fn read_storage_size(&self) -> impl Future<Output = Result<Option<u64>, DiskError>> + Send {
+        ready(Ok(None))
     }
 }
 
@@ -542,6 +555,12 @@ impl Disk {
     pub fn wait_resize(&self, sector_count: u64) -> impl use<'_> + Future<Output = u64> {
         self.0.disk.wait_resize(sector_count)
     }
+
+    /// Reads how many bytes the storage has now, or `None` if the backend cannot do this.
+    /// See [`DiskIo::read_storage_size`].
+    pub async fn read_storage_size(&self) -> Result<Option<u64>, DiskError> {
+        self.0.disk.read_storage_size().await
+    }
 }
 
 /// The behavior of the [`DiskIo::unmap`] operation.
@@ -594,7 +613,12 @@ trait DynDisk: Send + Sync + Inspect {
         &'a self,
         sector_count: u64,
     ) -> Pin<Box<dyn 'a + Send + Future<Output = u64>>>;
+
+    fn read_storage_size(&self) -> StorageSizeFuture<'_>;
 }
+
+type StorageSizeFuture<'a> =
+    Pin<Box<dyn 'a + Send + Future<Output = Result<Option<u64>, DiskError>>>>;
 
 impl<T: DiskIo> DynDisk for T {
     fn disk_type(&self) -> &str {
@@ -644,5 +668,9 @@ impl<T: DiskIo> DynDisk for T {
         sector_count: u64,
     ) -> Pin<Box<dyn 'a + Send + Future<Output = u64>>> {
         Box::pin(DiskIo::wait_resize(self, sector_count))
+    }
+
+    fn read_storage_size(&self) -> StorageSizeFuture<'_> {
+        Box::pin(DiskIo::read_storage_size(self))
     }
 }

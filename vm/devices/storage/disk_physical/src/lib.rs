@@ -124,6 +124,12 @@ impl DiskIo for PhysicalDisk {
     fn unmap_behavior(&self) -> disk_backend::UnmapBehavior {
         self.file.unmap_behavior()
     }
+
+    async fn read_storage_size(&self) -> Result<Option<u64>, DiskError> {
+        let file = self.file.file().clone();
+        let geometry = blocking::unblock(move || geometry::query_disk_geometry(&file)).await;
+        Ok(Some(geometry.map_err(DiskError::Io)?.disk_size))
+    }
 }
 
 #[cfg(test)]

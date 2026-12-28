@@ -1,0 +1,34 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "disk_detachable"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+disk_backend.workspace = true
+disk_backend_resources.workspace = true
+guestmem.workspace = true
+scsi_buffers.workspace = true
+vmcore.workspace = true
+
+inspect.workspace = true
+pal_async.workspace = true
+
+anyhow.workspace = true
+async-trait.workspace = true
+blocking.workspace = true
+event-listener.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+slab.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+storage_tests.workspace = true
+test_with_tracing.workspace = true
+
+[lints]
+workspace = true

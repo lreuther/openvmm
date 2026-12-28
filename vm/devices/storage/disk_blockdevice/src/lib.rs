@@ -713,6 +713,16 @@ impl DiskIo for BlockDevice {
         }
     }
 
+    async fn read_storage_size(&self) -> Result<Option<u64>, DiskError> {
+        let file = self.file.clone();
+        let is_file = matches!(self.device_type, DeviceType::File { .. });
+        let size = unblock(move || match is_file {
+            true => pal::unix::fs::current_size(&file),
+            false => ioctl::query_block_device_size_in_bytes(&file),
+        });
+        Ok(Some(size.await.map_err(DiskError::Io)?))
+    }
+
     async fn unmap(
         &self,
         sector_offset: u64,

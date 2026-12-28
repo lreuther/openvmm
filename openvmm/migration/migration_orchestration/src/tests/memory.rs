@@ -26,6 +26,7 @@ use std::thread::ThreadId;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::Estimate;
 use virt::dirty_tracking::FinalQuery;
+use vmcore::migration::PendingIoAfterStop;
 
 /// The largest number of pages in a message.
 const GROUP: usize = 512;
@@ -352,7 +353,7 @@ impl MemoryChanges for Changes {
         self.pages(block, false)
     }
 
-    fn begin_final(&self) -> Result<(), TrackingError> {
+    fn begin_final(&self, _: PendingIoAfterStop) -> Result<(), TrackingError> {
         // The last refresh did not lead to a pass.
         let mut state = self.0.state();
         state.threads.pop();

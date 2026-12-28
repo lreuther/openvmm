@@ -3,11 +3,12 @@
 
 //! Receives the guest memory.
 
-use super::checksums::checksum;
+use super::checksums::calculate;
 use super::received_pages::ReceivedPages;
 use crate::clock::HostTime;
 use crate::protocol::MEMORY_CHANNEL;
 use crate::protocol::MEMORY_CHUNK;
+use crate::protocol::MemoryChecksum;
 use crate::protocol::MemoryContent;
 use crate::protocol::decode_memory;
 use crate::session::Session;
@@ -74,9 +75,14 @@ impl MemoryDestination<'_> {
                     }
                 }
                 MemoryContent::Checksums(checksums) => {
-                    for (range, source) in checksums {
+                    for checksum in checksums {
+                        let MemoryChecksum {
+                            range,
+                            checksum: source,
+                            ignored,
+                        } = checksum;
                         check(&range)?;
-                        let destination = checksum(self.guest_memory, range).await;
+                        let destination = calculate(self.guest_memory, range, &ignored).await;
                         let destination = destination.map_err(|error| {
                             let message = "the guest memory cannot be read";
                             memory_error(session, message, range, &error)

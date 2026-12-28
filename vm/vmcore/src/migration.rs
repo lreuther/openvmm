@@ -12,8 +12,11 @@
 
 #![forbid(unsafe_code)]
 
+mod limit;
 mod resource;
 
+pub use limit::QueueRequestLimit;
+pub use limit::RequestLimit;
 pub use resource::BorrowedResource;
 pub use resource::ExpectedContent;
 pub use resource::ExternalResource;

@@ -32,6 +32,8 @@ use std::sync::Arc;
 use std::task::Poll;
 use vmcore::interrupt::Interrupt;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 
@@ -478,6 +480,13 @@ impl VirtioTransportCore {
             self.device_sender
                 .send(DeviceCommand::Start(Rpc::detached(params)));
         }
+    }
+
+    /// `ChangeDeviceState::enter_migration_phase()` implementation. Without a device, the
+    /// report is dropped.
+    pub fn enter_migration_phase(&self, phase: MigrationPhase, report: PhaseCompletionReport) {
+        let command = DeviceCommand::EnterMigrationPhase(phase, report);
+        self.device_sender.send(command);
     }
 
     /// `ChangeDeviceState::stop()` implementation.

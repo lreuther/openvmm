@@ -161,16 +161,29 @@ impl Readiness {
         self.limits.insert("the time limit is reached");
     }
 
+    /// Returns how many pages of a pass would be sent.
+    fn pages(&self, next: &PassEstimate) -> u64 {
+        let ranges = next.hypervisor.ranges + next.hypervisor.blocks * BLOCK_RANGES;
+        let density = self.rates.map_or(RANGE_PAGES as f64, |rates| rates.density);
+        let changed = next.hypervisor.pages;
+        let changed = changed.unwrap_or((ranges as f64 * density).ceil() as u64);
+        self.pages
+            .min(changed + next.marked_pages + next.held_pages)
+    }
+
+    /// Whether a pass that only has to keep the rest small is useful now.
+    pub fn is_paced_pass_useful(&self, next: &PassEstimate) -> bool {
+        self.rates.is_some_and(|rates| {
+            let time = (self.pages(next) * PAGE_SIZE) as f64 / rates.bytes_per_second;
+            time >= self.policy.target_transfer.as_secs_f64() / 2.0
+        })
+    }
+
     pub fn pass_done(&mut self, report: &PassReport) -> Assessment {
         self.measure(report);
         let hypervisor = report.next.hypervisor;
         let ranges = hypervisor.ranges + hypervisor.blocks * BLOCK_RANGES;
-        let density = self.rates.map_or(RANGE_PAGES as f64, |rates| rates.density);
-        let changed = hypervisor
-            .pages
-            .unwrap_or((ranges as f64 * density).ceil() as u64);
-        let other = report.next.marked_pages + report.next.held_pages;
-        let rest = self.pages.min(changed + other);
+        let rest = self.pages(&report.next);
 
         if !report.paced {
             self.passes += 1;
@@ -448,6 +461,23 @@ mod tests {
         // The changes cannot be larger than the RAM.
         report.next.marked_pages = 100 * GIB;
         assert_eq!(readiness.pass_done(&report).rest, 4 * GIB);
+    }
+
+    /// The rest must stay small until all units are prepared.
+    #[test]
+    fn paced_pass_starts_at_half_of_the_target() {
+        let log = tracking(FinalQuery::Ranges, false);
+        let mut readiness = Readiness::new(policy(), log, 4, 4 * GIB);
+        // Nobody knows the throughput yet.
+        assert!(!readiness.is_paced_pass_useful(&exact(4 * GIB / 4096)));
+        readiness.pass_done(&pass(4 * GIB / 4096, exact(1000)));
+        // 100 ms are 4/10 GiB.
+        let half = 4 * GIB / 10 / 4096;
+        assert!(!readiness.is_paced_pass_useful(&exact(half - 1000)));
+        assert!(readiness.is_paced_pass_useful(&exact(half + 1000)));
+        let mut marked = exact(0);
+        marked.marked_pages = half + 1000;
+        assert!(readiness.is_paced_pass_useful(&marked));
     }
 
     #[test]

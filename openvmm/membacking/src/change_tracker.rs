@@ -37,6 +37,7 @@ use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::DirtyTrackingError;
 use virt::dirty_tracking::Estimate;
 use virt::dirty_tracking::RefreshDetail;
+use vmcore::migration::PendingIoAfterStop;
 
 /// The largest number of ranges in a group.
 const MAX_GROUP_RANGES: usize = 512;
@@ -215,13 +216,20 @@ impl ChangeTracker {
 
     /// Prepares the final pass. Nobody writes the RAM any more: all VPs and devices
     /// have stopped, and all other passes have ended.
-    pub fn begin_final(&self) -> Result<PassEstimate, ChangeTrackingError> {
+    ///
+    /// The only exception is the I/O that `pending_io` allows. It can change its buffers
+    /// during and after the pass, and the destination repeats it.
+    pub fn begin_final(
+        &self,
+        pending_io: PendingIoAfterStop,
+    ) -> Result<PassEstimate, ChangeTrackingError> {
         if self.collected.load(Ordering::Acquire) != 0 {
             return Err(ChangeTrackingError::ActivePass);
         }
-        // PHASE 3: accept the I/O of devices that stop with requests in progress.
-        // The destination repeats these requests.
-        let active_io = self.write_log.active_io();
+        let mut active_io = self.write_log.active_io();
+        if pending_io == PendingIoAfterStop::None {
+            active_io += self.write_log.repeatable_io();
+        }
         if active_io != 0 {
             return Err(ChangeTrackingError::ActiveIo(active_io));
         }
@@ -505,7 +513,7 @@ mod tests {
     }
 
     fn final_pass(tracker: &ChangeTracker) -> BTreeSet<usize> {
-        tracker.begin_final().unwrap();
+        tracker.begin_final(PendingIoAfterStop::None).unwrap();
         send(tracker, ChangeTracker::collect_final, usize::MAX)
     }
 
@@ -543,7 +551,7 @@ mod tests {
             Err(ChangeTrackingError::FinalPass)
         ));
         assert!(matches!(
-            tracker.begin_final(),
+            tracker.begin_final(PendingIoAfterStop::None),
             Err(ChangeTrackingError::FinalPass)
         ));
     }
@@ -596,35 +604,64 @@ mod tests {
         let block = Block::containing(0);
         let collected = tracker.collect(block).unwrap();
         assert!(matches!(
-            tracker.begin_final(),
+            tracker.begin_final(PendingIoAfterStop::None),
             Err(ChangeTrackingError::ActivePass)
         ));
         drop(collected);
 
         let gpns = [20];
         let range = PagedRange::new(0, 4096, &gpns).unwrap();
-        let io = test
-            .memory
-            .lock_range(AccessType::Write, range, AnyRange)
-            .unwrap();
-        assert!(matches!(
-            tracker.begin_final(),
-            Err(ChangeTrackingError::ActiveIo(1))
-        ));
-        drop(io);
+        let lock = |memory: &GuestMemory| {
+            let locked = memory.lock_range(AccessType::Write, range, AnyRange);
+            drop(locked.unwrap());
+        };
+        lock(&test.memory);
+        let repeatable = test.memory.for_repeatable_io();
+        lock(&repeatable);
+        // Whether an I/O can be repeated depends on its device.
+        for (memory, pending_io) in [
+            (&test.memory, PendingIoAfterStop::None),
+            (&test.memory, PendingIoAfterStop::RepeatedAfterRestore),
+            (&repeatable, PendingIoAfterStop::None),
+        ] {
+            let io = memory.lock_range(AccessType::Write, range, AnyRange);
+            let _io = io.unwrap();
+            assert!(matches!(
+                tracker.begin_final(pending_io),
+                Err(ChangeTrackingError::ActiveIo(1))
+            ));
+        }
 
         // Nobody knows whether a page changed that is locked for a long time.
         let locked = test.memory.lock_kernel_gpns(AccessType::Write, &[21]);
         let _locked = locked.unwrap();
         test.manager.untracked_access().record("test");
         assert!(matches!(
-            tracker.begin_final(),
+            tracker.begin_final(PendingIoAfterStop::None),
             Err(ChangeTrackingError::Untracked(users)) if users == ["test"]
         ));
         assert!(matches!(
             test.tracking.start(),
             Err(ChangeTrackingError::Untracked(_))
         ));
+    }
+
+    /// The destination repeats this I/O, so its result does not matter.
+    #[async_test]
+    async fn final_pass_does_not_wait_for_repeatable_io() {
+        let test = Test::new().await;
+        let tracker = test.tracking.start().unwrap();
+        pass(&tracker);
+        let memory = test.memory.for_repeatable_io();
+        let gpns = [20];
+        let range = PagedRange::new(0, 4096, &gpns).unwrap();
+        let io = memory.lock_range(AccessType::Write, range, AnyRange);
+        let pending_io = PendingIoAfterStop::RepeatedAfterRestore;
+        tracker.begin_final(pending_io).unwrap();
+        drop(io);
+        // It still counts as a change of the memory.
+        let changed = MemoryRange::from_4k_gpn_range(20..21);
+        assert_eq!(tracker.late_changes(16), [changed]);
     }
 
     #[async_test]

@@ -17,6 +17,7 @@ use guestmem::page_bitmap::Block;
 use guestmem::page_bitmap::PageBitmap;
 use memory_range::MemoryRange;
 use mesh::payload::Protobuf;
+use std::ops::Range;
 use thiserror::Error;
 
 /// The bytes in front of the header.
@@ -72,7 +73,7 @@ impl PageRange {
     }
 }
 
-/// The checksums in one message.
+/// The checksums in one message, together with their [`IgnoredBytes`].
 pub const MAX_CHECKSUMS: usize = 256;
 
 /// The header of [`MessageType::GUEST_MEMORY_CHECKSUMS`], which has no raw
@@ -84,13 +85,37 @@ pub struct GuestMemoryChecksums {
     pub checksums: Vec<Checksum>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Protobuf)]
+#[derive(Debug, Clone, PartialEq, Eq, Protobuf)]
 #[mesh(package = "openvmm.migration")]
 pub struct Checksum {
     #[mesh(1)]
     pub range: PageRange,
     #[mesh(2)]
     pub checksum: u64,
+    /// The checksum does not contain these bytes.
+    #[mesh(3)]
+    pub ignored: Vec<IgnoredBytes>,
+}
+
+/// Bytes that can be different, because an I/O that the destination will repeat has them as its
+/// buffer.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Protobuf)]
+#[mesh(package = "openvmm.migration")]
+pub struct IgnoredBytes {
+    /// Relative to the range of the checksum.
+    #[mesh(1)]
+    pub start: u32,
+    #[mesh(2)]
+    pub len: u32,
+}
+
+/// A decoded [`Checksum`].
+#[derive(Debug)]
+pub struct MemoryChecksum {
+    pub range: MemoryRange,
+    pub checksum: u64,
+    /// Addresses in this range.
+    pub ignored: Vec<Range<u64>>,
 }
 
 /// The header of [`MessageType::RESIDENCY_MAP_BLOCK`]. It lists the missing pages of a
@@ -159,7 +184,7 @@ pub const MAX_REQUEST_RANGES: usize = MAX_RANGES;
 #[derive(Debug)]
 pub enum MemoryContent<'a> {
     Pages(Vec<(MemoryRange, &'a [u8])>),
-    Checksums(Vec<(MemoryRange, u64)>),
+    Checksums(Vec<MemoryChecksum>),
     /// The missing pages of a block. At least one.
     MissingPages(Block, PageBitmap),
     MapComplete(ResidencyMapComplete),
@@ -188,6 +213,8 @@ pub enum InvalidContent {
     Range { first: u64, count: u64 },
     #[error("the range {0} is too large for one checksum")]
     ChecksumRange(MemoryRange),
+    #[error("a checksum ignores bytes outside of its range {0}")]
+    IgnoredBytes(MemoryRange),
     #[error("a message has {actual} bytes of guest memory instead of {expected}")]
     ContentSize { expected: u64, actual: usize },
     #[error("the block at {0} GiB does not exist")]
@@ -238,10 +265,21 @@ pub fn decode_memory(data: &[u8]) -> Result<MemoryContent<'_>, InvalidContent> {
         let (header, _) = decode_header::<GuestMemoryChecksums>(checksums, data)?;
         let ranges = header.checksums.iter().map(|checksum| {
             let range = checksum.range.memory()?;
-            match range.len() > MEMORY_CHUNK {
-                true => Err(InvalidContent::ChecksumRange(range)),
-                false => Ok((range, checksum.checksum)),
+            if range.len() > MEMORY_CHUNK {
+                return Err(InvalidContent::ChecksumRange(range));
             }
+            let ignored = checksum.ignored.iter().map(|&IgnoredBytes { start, len }| {
+                // Neither of them can overflow 64 bits.
+                let [start, len] = [start, len].map(u64::from);
+                let inside = start + len <= range.len();
+                inside.then(|| range.start() + start..range.start() + start + len)
+            });
+            let ignored = ignored.collect::<Option<Vec<_>>>();
+            Ok(MemoryChecksum {
+                range,
+                checksum: checksum.checksum,
+                ignored: ignored.ok_or(InvalidContent::IgnoredBytes(range))?,
+            })
         });
         return Ok(MemoryContent::Checksums(ranges.collect::<Result<_, _>>()?));
     }
@@ -417,14 +455,35 @@ mod tests {
                 count: 1,
             },
             checksum: u64::MAX,
+            ignored: Vec::new(),
         };
-        let checksums = vec![checksum; MAX_CHECKSUMS];
-        let header = GuestMemoryChecksums { checksums };
-        let data = encode_header(MessageType::GUEST_MEMORY_CHECKSUMS, header);
-        let MemoryContent::Checksums(checksums) = decode_memory(&data).unwrap() else {
-            panic!("unexpected content");
+        let ignored = Checksum {
+            range: PageRange {
+                first: 0,
+                count: 512,
+            },
+            checksum: u64::MAX,
+            ignored: vec![
+                IgnoredBytes {
+                    start: 0,
+                    len: MEMORY_CHUNK as u32,
+                };
+                MAX_CHECKSUMS - 1
+            ],
         };
-        assert_eq!(checksums.len(), MAX_CHECKSUMS);
+        for (checksums, ignored) in [
+            (vec![checksum; MAX_CHECKSUMS], 0),
+            (vec![ignored], MAX_CHECKSUMS - 1),
+        ] {
+            let count = checksums.len();
+            let header = GuestMemoryChecksums { checksums };
+            let data = encode_header(MessageType::GUEST_MEMORY_CHECKSUMS, header);
+            let MemoryContent::Checksums(checksums) = decode_memory(&data).unwrap() else {
+                panic!("unexpected content");
+            };
+            assert_eq!(checksums.len(), count);
+            assert_eq!(checksums[0].ignored.len(), ignored);
+        }
         let range = MemoryRange::from_4k_gpn_range(page..page + 1);
         let data = encode_request(&[range; MAX_REQUEST_RANGES]);
         assert_eq!(decode_request(&data).unwrap(), [range; MAX_REQUEST_RANGES]);
@@ -516,9 +575,12 @@ mod tests {
         let mut truncated = memory(&[(1, 1)], 0);
         truncated.pop();
         let state = encode_header(MessageType::STATE_UNIT_DATA, StateUnitData {});
-        let checksums = |first, count| {
-            let range = PageRange { first, count };
-            let checksums = vec![Checksum { range, checksum: 0 }];
+        let checksums = |first, count, start, len| {
+            let checksums = vec![Checksum {
+                range: PageRange { first, count },
+                checksum: 0,
+                ignored: vec![IgnoredBytes { start, len }],
+            }];
             let header = GuestMemoryChecksums { checksums };
             encode_header(MessageType::GUEST_MEMORY_CHECKSUMS, header)
         };
@@ -543,10 +605,18 @@ mod tests {
                 memory(&[(1 << 51, 1 << 51)], 1),
                 "2251799813685248 pages at page 0x8000000000000 do not exist",
             ),
-            (checksums(3, 0), "0 pages at page 0x3 do not exist"),
+            (checksums(3, 0, 0, 0), "0 pages at page 0x3 do not exist"),
             (
-                checksums(1, 513),
+                checksums(1, 513, 0, 0),
                 "the range 0x1000-0x202000 is too large for one checksum",
+            ),
+            (
+                checksums(1, 1, 4095, 2),
+                "a checksum ignores bytes outside of its range 0x1000-0x2000",
+            ),
+            (
+                checksums(1, 1, u32::MAX, u32::MAX),
+                "a checksum ignores bytes outside of its range 0x1000-0x2000",
             ),
             (
                 memory(&[(0, 1), (4, 2)], 2),

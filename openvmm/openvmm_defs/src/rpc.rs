@@ -4,6 +4,7 @@
 //! RPC types for communicating with the VM worker.
 
 use crate::config::DeviceVtl;
+use disk_backend_resources::DiskProperties;
 use guid::Guid;
 use mesh::CancelContext;
 use mesh::MeshPayload;
@@ -28,6 +29,9 @@ pub enum VmRpc {
     ResizeRam(FailableRpc<(u32, u64), ()>),
     /// Queries per-node configured, requested and actually plugged RAM.
     QueryMemory(FailableRpc<(), Vec<NodeMemoryState>>),
+    /// Queries the names of the disks that a migration can move, and what the guest sees
+    /// of them.
+    QueryDisks(Rpc<(), Vec<(String, DiskProperties)>>),
     Nmi(Rpc<u32, ()>),
     AddVmbusDevice(FailableRpc<(DeviceVtl, Resource<VmbusDeviceHandleKind>), ()>),
     ConnectHvsock(FailableRpc<(CancelContext, Guid, DeviceVtl), unix_socket::UnixStream>),

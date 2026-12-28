@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod disk;
+pub mod file_lock;
 pub mod hypervisor;
 pub mod shared_memory;
 pub mod snapshot;

@@ -63,6 +63,8 @@ use virtio::transport::VirtioPciDevice;
 use virtio_resources::blk::VirtioBlkOptions;
 use vmcore::device_state::ChangeDeviceState;
 use vmcore::interrupt::Interrupt;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::vm_task::SingleDriverBackend;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmcore::vm_task::thread::ThreadDriverBackend;
@@ -1123,6 +1125,63 @@ async fn stop_drains_one_accepted_write_exactly_once(driver: DefaultDriver) {
     assert_eq!(harness.read_status(status_gpa), VIRTIO_BLK_S_OK);
     assert_eq!(write_calls.load(Ordering::SeqCst), 1);
     assert_eq!(read_used_idx(&harness.mem, USED_ADDR), 1);
+}
+
+/// The device stops faster if fewer requests are in progress.
+#[async_test]
+async fn preparation_limits_the_requests(driver: DefaultDriver) {
+    let write_calls = Arc::new(AtomicUsize::new(0));
+    let (release, released) = async_channel::unbounded();
+    let disk = HookDisk::new(64 * 1024, 512)
+        .with_async_hook({
+            let write_calls = write_calls.clone();
+            move |_| {
+                write_calls.fetch_add(1, Ordering::SeqCst);
+                let released = released.clone();
+                async move {
+                    released.recv().await.unwrap();
+                    Ok(())
+                }
+            }
+        })
+        .into_disk();
+    let mut harness = TestHarness::new(&driver, disk, false);
+    harness.enable().await;
+    let complete = async |harness: &mut TestHarness| {
+        release.send(()).await.unwrap();
+        harness.wait_for_used().await;
+    };
+    for i in 0..8 {
+        harness.post_write_request(i * 3, 0, &[0; 512]);
+    }
+    while write_calls.load(Ordering::SeqCst) != 8 {
+        PolledTimer::new(&driver)
+            .sleep(Duration::from_millis(1))
+            .await;
+    }
+
+    let (report, completion) = PhaseCompletionReport::new();
+    let phase = MigrationPhase::PrepareForBlackout;
+    harness.device.enter_migration_phase(phase, report);
+    let mut prepared = pin!(completion.wait());
+    let mut is_prepared = || {
+        let mut context = Context::from_waker(Waker::noop());
+        prepared.as_mut().poll(&mut context).is_ready()
+    };
+    for i in 8..10 {
+        harness.post_write_request(i * 3, 0, &[0; 512]);
+    }
+    for _ in 0..4 {
+        assert!(!is_prepared());
+        complete(&mut harness).await;
+    }
+    assert!(is_prepared());
+    assert_eq!(write_calls.load(Ordering::SeqCst), 8);
+
+    for _ in 0..6 {
+        complete(&mut harness).await;
+    }
+    assert_eq!(write_calls.load(Ordering::SeqCst), 10);
 }
 
 #[async_test]

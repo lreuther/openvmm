@@ -591,6 +591,7 @@ async fn make_disk_resource(
             openvmm_helpers::disk::OpenDiskOptions {
                 read_only: false,
                 direct,
+                ..Default::default()
             },
         )
         .await

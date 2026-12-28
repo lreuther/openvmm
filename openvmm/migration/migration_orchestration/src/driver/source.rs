@@ -76,6 +76,7 @@ use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
 use std::time::Duration;
 use std::time::Instant;
+use vmcore::migration::PendingIoAfterStop;
 
 /// Runs the source until the attempt has ended.
 ///
@@ -154,6 +155,11 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         false => Preparation::Done,
     };
     let mut core = Source::new(participants, policy.max_passes != 0, preparation);
+    let repeats = PendingIoAfterStop::RepeatedAfterRestore;
+    let pending_io = match units.iter().any(|unit| unit.contract.pending_io == repeats) {
+        true => repeats,
+        false => PendingIoAfterStop::None,
+    };
     let mut unit_tasks = UnitTasks::new();
     for (index, unit) in units.into_iter().enumerate() {
         unit_tasks.start(tasks.run(index, unit, {
@@ -387,6 +393,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.prepare_allowed.open();
                     operations.start(async {
                         tasks.all_prepared().await;
+                        memory.units_prepared();
                         Ok(Completed::Event(SourceEvent::Prepared))
                     });
                 }
@@ -401,16 +408,22 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.units_stopped.open();
                     match post_copy {
                         true => operations.start(async {
-                            Ok(Completed::Event(memory.send_missing_list().await?))
+                            let sent = memory.send_missing_list(pending_io);
+                            Ok(Completed::Event(sent.await?))
                         }),
                         false => operations.start(async {
                             let verify = request.verify_memory_checksums;
+                            let saved = async {
+                                tasks.state_saved.wait().await;
+                                tasks.changed_by_pending_io().await
+                            };
                             memory
-                                .final_pass(verify.then_some(&tasks.state_saved))
+                                .final_pass(pending_io, verify.then_some(saved))
                                 .await?;
                             tasks.all_sent().await;
                             // All units have saved their state.
-                            memory.check_late_changes().await;
+                            let ignored = tasks.changed_by_pending_io().await;
+                            memory.check_late_changes(&ignored).await;
                             Ok(Completed::Transferred)
                         }),
                     }
@@ -419,7 +432,8 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     let pages = memory.missing_pages().pages;
                     session.post_copy_started(pages, memory.missing_pages_query());
                     operations.start(async {
-                        memory.send_missing_pages().await?;
+                        let ignored = tasks.changed_by_pending_io();
+                        memory.send_missing_pages(ignored).await?;
                         Ok(Completed::Nothing)
                     });
                     operations.start(async {
