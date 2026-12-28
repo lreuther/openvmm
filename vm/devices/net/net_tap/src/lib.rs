@@ -406,6 +406,10 @@ impl Queue for TapQueue {
     ) -> Result<usize, TxError> {
         self.poll_tx_done(done)
     }
+
+    fn send_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        self.transmit_host_frame(frame)
+    }
 }
 
 /// Compute and write the IPv4 header checksum in place.

@@ -7,10 +7,12 @@
 //! completes all of them, including the packets that the interface drops.
 
 use crate::TapQueue;
+use crate::VirtioNetHdr;
 use crate::build_vnet_hdr;
 use crate::fixup_gso_pseudo_header;
 use crate::fixup_ipv4_header_checksum;
 use crate::fixup_ipv6_payload_length;
+use anyhow::Context as _;
 use net_backend::BufferAccess;
 use net_backend::TxError;
 use net_backend::TxId;
@@ -101,6 +103,23 @@ impl TapQueue {
         }
         let completed_synchronously = true;
         Ok((completed_synchronously, n))
+    }
+
+    /// Implements `send_host_frame`.
+    pub(crate) fn transmit_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        let tap = self.tap.as_mut().context("the TAP interface is closed")?;
+        // The frame needs nothing from the kernel.
+        let header = VirtioNetHdr::default();
+        let bufs = [
+            std::io::IoSlice::new(header.as_bytes()),
+            std::io::IoSlice::new(frame),
+        ];
+        match tap.write_vectored(&bufs) {
+            Ok(_) => Ok(()),
+            // The frame is lost, because the buffer is full.
+            Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(()),
+            Err(err) => Err(err).context("cannot write to the TAP interface"),
+        }
     }
 
     /// Implements `tx_poll`.

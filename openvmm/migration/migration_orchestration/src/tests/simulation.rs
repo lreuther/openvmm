@@ -576,6 +576,10 @@ impl ExternalResource for SimulatedResource {
         })
     }
 
+    fn caches_writes(&self) -> bool {
+        true
+    }
+
     async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {
         self.run(ResourceOperation::Flush).await
     }

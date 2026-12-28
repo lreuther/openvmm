@@ -101,6 +101,7 @@ use vmbus_ring as ring;
 use vmbus_ring::OutgoingPacketType;
 use vmbus_ring::RingMem;
 use vmbus_ring::gparange::MultiPagedRangeBuf;
+use vmcore::migration::MigrationContract;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -1478,6 +1479,12 @@ impl VmbusDevice for Nic {
 
     fn supports_save_restore(&mut self) -> Option<&mut dyn SaveRestoreVmbusDevice> {
         Some(self)
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        // The guest gets back all buffers of packets that are not complete. The backends that
+        // can migrate only change the guest memory while a worker runs.
+        MigrationContract::saved()
     }
 }
 

@@ -12,6 +12,8 @@ use mesh::rpc::FailableRpc;
 use mesh_worker::WorkerId;
 use vm_resource::Resource;
 use vm_resource::kind::DiskHandleKind;
+use vm_resource::kind::NetEndpointHandleKind;
+use vm_resource::kind::SerialBackendHandle;
 use vmm_core_defs::HaltReason;
 
 /// File descriptor (Unix) or section handle (Windows) for file-backed guest RAM.
@@ -84,6 +86,10 @@ pub enum HostResourceRequest {
 pub enum HostResource {
     /// The backend of a disk.
     Disk(Resource<DiskHandleKind>),
+    /// The backend of a network adapter.
+    NetworkEndpoint(Resource<NetEndpointHandleKind>),
+    /// The backend of a serial port.
+    Serial(Resource<SerialBackendHandle>),
 }
 
 /// Launch parameters for the VM worker.

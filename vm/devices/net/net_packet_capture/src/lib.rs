@@ -566,6 +566,10 @@ impl Queue for PacketCaptureQueue {
         self.current_mut().tx_poll(pool, done)
     }
 
+    fn send_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        self.current_mut().send_host_frame(frame)
+    }
+
     fn supports_quiesce(&mut self) -> Option<&mut dyn QueueQuiesce> {
         self.current_mut().supports_quiesce()
     }

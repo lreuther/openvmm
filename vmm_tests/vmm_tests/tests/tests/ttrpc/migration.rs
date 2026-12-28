@@ -56,7 +56,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
-use unix_socket::UnixStream;
+use unix_socket::UnixListener;
 use vmservice::MigrationErrorReason as Reason;
 use vmservice::MigrationEventKind as Event;
 use vmservice::MigrationFinalizeAction as Action;
@@ -129,8 +129,39 @@ disk_info() {
     echo "disk end"
 }
 
+# Uses all network adapters. The last byte of its address is the number of an adapter. The guest
+# knows the address of the host, so it has no reason to send anything.
+net_up() {
+    /bin/busybox mkdir -p /proc
+    /bin/busybox mount -t proc proc /proc
+    echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+    for path in /sys/class/net/eth*; do
+        dev=${path##*/}
+        i=$(/bin/busybox cut -d: -f6 $path/address)
+        i=${i#0}
+        /bin/busybox ip link set $dev up
+        /bin/busybox ip addr add 10.0.$i.2/24 dev $dev
+        /bin/busybox arp -i $dev -s 10.0.$i.1 02:00:00:00:00:01
+        # A single server would refuse connections if all adapters start at the same time.
+        /bin/busybox nc -lk -s 10.0.$i.2 -p 5000 -e /bin/busybox cat &
+    done
+    echo "net up"
+}
+
+# Writes to the second serial port all the time, as soon as somebody is connected.
+second_port() {
+    exec > /dev/ttyS1
+    /bin/busybox stty clocal < /dev/ttyS1
+    while true; do
+        echo "second port"
+        /bin/busybox sleep 0.05
+    done
+}
+
 (while read command; do
     case $command in
+        second-port) second_port & ;;
+        net-up) net_up ;;
         disk-load) disk_loads ;;
         disk-info) disk_info ;;
         checksum) echo "checksum $(/bin/busybox md5sum < /tmp/data)" ;;
@@ -247,8 +278,10 @@ macro_rules! lab_test {
 }
 
 mod disks;
+mod network;
 mod passes;
 mod post_copy;
+mod serial;
 mod uefi;
 
 /// How the OpenVMM processes of a test run.
@@ -269,6 +302,9 @@ struct Devices {
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
     vmgs: Option<PathBuf>,
+    network: Option<Arc<network::Network>>,
+    /// A serial port whose socket OpenVMM creates.
+    second_port: bool,
 }
 
 impl Devices {
@@ -277,16 +313,39 @@ impl Devices {
             scsi_disks,
             pcie,
             vmgs,
+            network,
+            second_port,
         } = self;
-        scsi_disks.is_empty() && pcie.is_empty() && vmgs.is_none()
+        scsi_disks.is_empty()
+            && pcie.is_empty()
+            && vmgs.is_none()
+            && network.is_none()
+            && !second_port
     }
 
-    fn add_to(&self, config: &mut vmservice::VmConfig) {
+    /// Adds the devices to the configuration of a VM on a node.
+    fn add_to(&self, config: &mut vmservice::VmConfig, node: &Node) {
         let Self {
             scsi_disks,
-            pcie,
+            mut pcie,
             vmgs,
+            network,
+            second_port,
         } = self.clone();
+        if second_port {
+            let ports = &mut config.serial_config.get_or_insert_default().ports;
+            ports.push(vmservice::serial_config::Config {
+                port: 1,
+                socket_path: node.second_port().display().to_string(),
+                connect: false,
+            });
+        }
+        let mut nic_config = Vec::new();
+        if network.is_some() {
+            let (adapters, on_port) = network::adapters(node.computer);
+            nic_config = adapters;
+            pcie.push(on_port);
+        }
         if let Some(path) = vmgs {
             // It stores its state in the file.
             config.guest_watchdog = true;
@@ -300,9 +359,10 @@ impl Devices {
                 ..Default::default()
             });
         }
-        if !scsi_disks.is_empty() {
+        if !scsi_disks.is_empty() || !nic_config.is_empty() {
             config.devices_config = Some(vmservice::DevicesConfig {
                 scsi_disks,
+                nic_config,
                 ..Default::default()
             });
         }
@@ -338,8 +398,16 @@ fn run_test(
     let log_source = params.log_source;
     let run = || {
         DefaultPool::run_with(async |driver| {
-            let test =
-                async { test(Lab::new(log_source, &driver, &artifacts, launch).await?).await };
+            let test = async {
+                let lab = Lab::new(log_source, &driver, &artifacts, launch).await;
+                if let Err(error) = &lab
+                    && let Some(error) = error.downcast_ref::<network::NoNetwork>()
+                {
+                    tracing::warn!(%error, "skips the test");
+                    return Ok(());
+                }
+                test(lab?).await
+            };
             mesh::CancelContext::new()
                 .with_timeout(TEST_TIMEOUT)
                 .until_cancelled(test)
@@ -363,8 +431,8 @@ fn run_test(
 #[derive(Default)]
 struct Console {
     text: Arc<Mutex<String>>,
-    /// The input for the guest, and the tasks for both directions.
-    connection: Mutex<Option<(mesh::Sender<String>, [Task<()>; 2])>>,
+    /// The input for the guest, and the task that serves the console.
+    connection: Mutex<Option<(mesh::Sender<String>, Task<()>)>>,
 }
 
 impl Console {
@@ -397,6 +465,8 @@ fn ticks(text: &str) -> anyhow::Result<Vec<u64>> {
 /// An OpenVMM process.
 struct Node {
     name: &'static str,
+    /// The first name, which does not change when the nodes swap their roles.
+    computer: &'static str,
     child: TestChild,
     _stderr: Task<anyhow::Result<()>>,
     endpoint: Endpoint,
@@ -579,6 +649,8 @@ impl Lab {
                 }
             }
         };
+        let prefix = devices.network.as_ref().map(|network| network.prefix());
+        let prefix = prefix.unwrap_or_default();
         let launch = async |name: &'static str| {
             let endpoint = Endpoint {
                 rpc: dir.path().join(format!("{name}.sock")),
@@ -595,11 +667,13 @@ impl Lab {
                     transport: "auto",
                     arguments,
                     environment: &[("OPENVMM_MIGRATION_TEST", switches)],
+                    prefix: &prefix,
                 },
             )
             .await?;
             anyhow::Ok(Node {
                 name,
+                computer: name,
                 child,
                 _stderr: stderr,
                 vmm: Vmm::new(driver, &endpoint),
@@ -625,15 +699,14 @@ impl Lab {
 
     /// Creates and starts a guest on the source.
     async fn boot(&self) -> anyhow::Result<()> {
+        self.open_console(&self.source)?;
         if self.devices.is_empty() {
             let arguments = self.vm_arguments(&self.source);
             let created = self.command(&self.source, "create-vm", arguments).await?;
             anyhow::ensure!(created == Verdict::Done);
-            self.attach_console(&self.source).await?;
         } else {
             let source = &self.source.vmm;
             source.create_vm(self.vm_config(&self.source)).await?;
-            self.attach_console(&self.source).await?;
             source.resume_vm().await?;
         }
         self.wait_for_ticks(&self.source, 5).await
@@ -707,6 +780,7 @@ impl Lab {
         ]
         .into_iter()
         .flat_map(|(name, value)| [name.into(), value])
+        .chain(["--serial-connect".into()])
         .collect()
     }
 
@@ -750,43 +824,53 @@ impl Lab {
                 ports: vec![vmservice::serial_config::Config {
                     port: 0,
                     socket_path: node.serial_path().display().to_string(),
-                    connect: false,
+                    connect: true,
                 }],
             }),
             ..Default::default()
         };
-        self.devices.add_to(&mut config);
+        self.devices.add_to(&mut config, node);
         config
     }
 
-    /// Connects to the console of a new VM, as soon as it exists. The output of
-    /// the guest before that is lost.
-    async fn attach_console(&self, node: &Node) -> anyhow::Result<()> {
+    /// Opens the console of a node, before its VM exists. OpenVMM connects to it as soon as the VM
+    /// can run there, and again if the VM returns, so no output is lost.
+    fn open_console(&self, node: &Node) -> anyhow::Result<()> {
         let path = node.serial_path();
-        let stream = self
-            .poll("console", || Ok(UnixStream::connect(&path).ok()))
-            .await?;
-        let (mut output, mut input) = PolledSocket::new(&self.driver, stream)?.split();
+        let _ = std::fs::remove_file(&path);
+        let mut listener = PolledSocket::new(&self.driver, UnixListener::bind(&path)?)?;
         let text = node.console.text.clone();
         text.lock().clear();
         let log = self.log_source.log_file(&format!("guest-{}", node.name))?;
-        let output = self.driver.spawn("console output", async move {
-            let mut data = [0; 4096];
-            while let Ok(len @ 1..) = output.read(&mut data).await {
-                let new = String::from_utf8_lossy(&data[..len]);
-                log.write_entry(new.trim_end());
-                text.lock().push_str(&new);
-            }
-        });
         let (send, mut commands) = mesh::channel::<String>();
-        let input = self.driver.spawn("console input", async move {
-            while let Ok(command) = commands.recv().await {
-                if input.write_all(command.as_bytes()).await.is_err() {
+        let driver = self.driver.clone();
+        let task = self.driver.spawn("console", async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = PolledSocket::new(&driver, stream) else {
                     break;
-                }
+                };
+                let (mut output, mut input) = stream.split();
+                let read = async {
+                    let mut data = [0; 4096];
+                    while let Ok(len @ 1..) = output.read(&mut data).await {
+                        let new = String::from_utf8_lossy(&data[..len]);
+                        log.write_entry(new.trim_end());
+                        text.lock().push_str(&new);
+                    }
+                };
+                let write = async {
+                    while let Ok(command) = commands.recv().await {
+                        if input.write_all(command.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    // The other direction can still have data.
+                    std::future::pending::<()>().await
+                };
+                futures::future::select(std::pin::pin!(read), std::pin::pin!(write)).await;
             }
         });
-        *node.console.connection.lock() = Some((send, [output, input]));
+        *node.console.connection.lock() = Some((send, task));
         Ok(())
     }
 
@@ -882,11 +966,12 @@ impl Lab {
             true => Vec::new(),
             false => self.source.vmm.disks().await?,
         };
+        self.open_console(&self.destination)?;
         self.destination
             .vmm
             .create_destination(config, disks)
             .await?;
-        self.attach_console(&self.destination).await
+        Ok(())
     }
 
     /// Establishes the connections of an attempt, for the source and for the
@@ -1018,7 +1103,7 @@ impl Lab {
         let disturb = async {
             let relay = relay.await?;
             // Before the guest prints something.
-            self.attach_console(&self.destination).await?;
+            self.open_console(&self.destination)?;
             self.wait_until_stalled(&relay).await?;
             disturb(&relay).await
         };
@@ -1303,7 +1388,7 @@ async fn migration_client_asks_operator(lab: Lab) -> anyhow::Result<()> {
         let client = std::pin::pin!(lab.destination_command(&address_send));
         let stalled = std::pin::pin!(async {
             let relay = relay.await?;
-            lab.attach_console(&lab.destination).await?;
+            lab.open_console(&lab.destination)?;
             lab.wait_until_stalled(&relay).await?;
             anyhow::Ok(relay)
         });
@@ -1674,7 +1759,7 @@ async fn migration_of_different_vms(lab: Lab) -> anyhow::Result<()> {
                 Outcome::Failed,
                 Reason::Incompatible,
                 MigrationNode::Destination,
-                &["processors", "guest memory", "serial ports"],
+                &["processors", "guest memory", "serial ports", "serial/0"],
             )
             .await?;
         let [processors, ..] = error.items.as_slice() else {
@@ -1997,6 +2082,7 @@ async fn migration_of_restored_vm(lab: Lab) -> anyhow::Result<()> {
     let config = lab.vm_config(node);
     let mut with_file = config.clone();
     with_file.memory_config.as_mut().unwrap().backing_file_path = Some(path("memory"));
+    lab.open_console(node)?;
     node.vmm.create_vm(with_file).await?;
     node.vmm.resume_vm().await?;
     let save = vmservice::SaveVmRequest {

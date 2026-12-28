@@ -343,7 +343,7 @@ async fn migration_disk_requirements(lab: Lab) -> anyhow::Result<()> {
         file.create_size_bytes = Some(DISK_SIZE);
     }
     let mut config_creates = config.clone();
-    creates.add_to(&mut config_creates);
+    creates.add_to(&mut config_creates, &lab.destination);
     let error = create(&config_creates, disks.clone()).await;
     check_rejected(error, Reason::UnsupportedVm, &["pcie/port0"])?;
 

@@ -61,3 +61,18 @@ pub struct NullSerialBackendHandle;
 impl ResourceId<SerialBackendHandle> for NullSerialBackendHandle {
     const ID: &'static str = "null";
 }
+
+/// Handle to the backend of a serial port that a migration can move.
+///
+/// Whoever resolves this opens the backend again with the settings of the VM.
+#[derive(MeshPayload)]
+pub struct MovableSerialHandle {
+    /// Identifies the port on both nodes, for example `serial/0`.
+    pub name: String,
+    /// The backend. `None` if the port moves to this node later.
+    pub backend: Option<Resource<SerialBackendHandle>>,
+}
+
+impl ResourceId<SerialBackendHandle> for MovableSerialHandle {
+    const ID: &'static str = "movable";
+}

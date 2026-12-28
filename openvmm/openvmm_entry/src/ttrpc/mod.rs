@@ -1693,10 +1693,9 @@ impl VmService {
             let pc = ports
                 .get_mut(port.port as usize)
                 .context("invalid serial port")?;
-            let (serial_fn, action) = open_socket_backend(port.connect);
-            *pc = Some(serial_fn(port.socket_path.as_ref()).with_context(|| {
-                format!("failed to {} serial socket: {}", action, port.socket_path)
-            })?);
+            let name = host_resources::serial_name(port.port);
+            let open = || open_serial(port.socket_path.as_ref(), port.connect);
+            *pc = Some(new_resources.serial(name, open)?);
         }
         let any_serial_configured = ports.iter().any(|port| port.is_some());
         let com1_configured = ports[0].is_some();
@@ -2039,7 +2038,7 @@ impl VmService {
                 } else {
                     None
                 };
-                match parse_nic_config(nic, recv, &registry)? {
+                match parse_nic_config(nic, recv, &registry, Some(&mut new_resources))? {
                     NicDevice::Vmbus(resource) => {
                         config.vmbus_devices.push((DeviceVtl::Vtl0, resource));
                     }
@@ -2121,7 +2120,8 @@ impl VmService {
             vmbus.vsock_path = Some(hvsocket_config.path);
         }
 
-        new_resources.ensure_complete()?;
+        let blockers = new_resources.complete()?;
+        let migration_settings = migration::with_blockers(migration_settings, blockers);
 
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -2821,7 +2821,8 @@ impl VmService {
                              configure it at VM creation time"
                         );
                     }
-                    let NicDevice::Vmbus(resource) = parse_nic_config(nic, None, &self.registry)?
+                    let NicDevice::Vmbus(resource) =
+                        parse_nic_config(nic, None, &self.registry, None)?
                     else {
                         anyhow::bail!(
                             "adding a virtio NIC via ModifyResource is not supported; \
@@ -3180,37 +3181,25 @@ enum NicDevice {
     },
 }
 
+/// The VM cannot migrate after the change of a device, so only a new VM has `new_resources`.
 fn parse_nic_config(
     nic: vmservice::NicConfig,
     recv: Option<mesh::Receiver<ConsommeRequest>>,
     registry: &ResourceRegistry,
+    new_resources: Option<&mut NewResources>,
 ) -> anyhow::Result<NicDevice> {
-    use self::vmservice::nic_config::Backend;
-    #[cfg(not(target_os = "linux"))]
-    let _ = registry;
     let frontend = vmservice::NicFrontend::from_i32(nic.frontend)
         .with_context(|| format!("unknown NIC frontend {}", nic.frontend))?;
-    let endpoint = match nic.backend.context("missing backend")? {
-        #[cfg(windows)]
-        Backend::LegacyPortId(port_id) => net_backend_resources::dio::WindowsDirectIoHandle {
-            switch_port_id: net_backend_resources::dio::SwitchPortId {
-                switch: nic.legacy_switch_id.parse().context("invalid switch ID")?,
-                port: port_id.parse().context("invalid port ID")?,
-            },
+    let endpoint = match host_resources::nic_backend(&nic).context("missing backend")? {
+        vmservice::nic_backend::Kind::Consomme(consomme) => {
+            build_consomme_handle(consomme, recv)?.into_resource()
         }
-        .into_resource(),
-        #[cfg(windows)]
-        Backend::Dio(dio) => net_backend_resources::dio::WindowsDirectIoHandle {
-            switch_port_id: net_backend_resources::dio::SwitchPortId {
-                switch: dio.switch_id.parse().context("invalid switch ID")?,
-                port: dio.port_id.parse().context("invalid port ID")?,
-            },
+        kind => {
+            let name = host_resources::net_name(&nic.nic_id);
+            let new_resource = new_resources.map(|resources| (name, resources));
+            let backend = vmservice::NicBackend { kind: Some(kind) };
+            build_nic_backend(backend, registry, new_resource)?
         }
-        .into_resource(),
-        #[cfg(target_os = "linux")]
-        Backend::Tap(tap) => build_tap_backend(tap, registry)?,
-        Backend::Consomme(consomme) => build_consomme_handle(consomme, recv)?.into_resource(),
-        _ => anyhow::bail!("unsupported backend"),
     };
     let instance_id = nic.nic_id.parse().context("invalid instance ID")?;
     let mac_address = nic
@@ -3577,6 +3566,13 @@ async fn build_pcie_topology(
                 let device = build_virtio_blk(disk, registry, Some((name, new_resources)));
                 VirtioPciDeviceHandle(device.await?).into_resource()
             }
+            Some(Kind::Virtio(vmservice::VirtioDevice {
+                kind: Some(Virtio::Net(nic)),
+            })) => {
+                let name = host_resources::pcie_name(&port_name);
+                let device = build_virtio_net(nic, registry, Some((name, new_resources)))?;
+                VirtioPciDeviceHandle(device).into_resource()
+            }
             _ => build_pci_device(device, registry, iommufds).await?,
         };
         devices.push(PcieDeviceConfig {
@@ -3874,25 +3870,7 @@ async fn build_virtio_device(
     let vmservice::VirtioDevice { kind } = device;
     Ok(match kind.context("missing virtio device kind")? {
         Kind::Blk(disk) => build_virtio_blk(disk, registry, None).await?,
-        Kind::Net(vmservice::VirtioNet {
-            max_queues,
-            backend,
-            mac_address,
-            enable_rx_gso,
-        }) => {
-            let endpoint = build_nic_backend(backend.context("missing net backend")?, registry)?;
-            virtio_resources::net::VirtioNetHandle {
-                max_queues: max_queues
-                    .map(|q| q.try_into().context("max_queues out of range"))
-                    .transpose()?,
-                enable_rx_gso,
-                mac_address: mac_address
-                    .parse::<MacAddress>()
-                    .context("invalid mac address")?,
-                endpoint,
-            }
-            .into_resource()
-        }
+        Kind::Net(nic) => build_virtio_net(nic, registry, None)?,
         Kind::Rng(vmservice::VirtioRng {}) => {
             virtio_resources::rng::VirtioRngHandle.into_resource()
         }
@@ -3924,6 +3902,33 @@ async fn build_virtio_device(
         Kind::Fs(config) => build_virtio_fs(config, registry)?.into_resource(),
         Kind::Pmem(config) => build_virtio_pmem(config, registry)?.into_resource(),
     })
+}
+
+/// `new_resource` contains the name of the adapter if a migration can move it.
+fn build_virtio_net(
+    nic: vmservice::VirtioNet,
+    registry: &ResourceRegistry,
+    new_resource: Option<(String, &mut NewResources)>,
+) -> anyhow::Result<Resource<VirtioDeviceHandle>> {
+    let vmservice::VirtioNet {
+        max_queues,
+        backend,
+        mac_address,
+        enable_rx_gso,
+    } = nic;
+    let backend = backend.context("missing net backend")?;
+    let endpoint = build_nic_backend(backend, registry, new_resource)?;
+    Ok(virtio_resources::net::VirtioNetHandle {
+        max_queues: max_queues
+            .map(|q| q.try_into().context("max_queues out of range"))
+            .transpose()?,
+        enable_rx_gso,
+        mac_address: mac_address
+            .parse::<MacAddress>()
+            .context("invalid mac address")?,
+        endpoint,
+    }
+    .into_resource())
 }
 
 /// `new_resource` contains the name of the disk if a migration can move it.
@@ -4257,24 +4262,31 @@ fn build_consomme_handle(
 fn build_nic_backend(
     backend: vmservice::NicBackend,
     registry: &ResourceRegistry,
+    new_resource: Option<(String, &mut NewResources)>,
 ) -> anyhow::Result<Resource<NetEndpointHandleKind>> {
     use vmservice::nic_backend::Kind;
-    #[cfg(not(target_os = "linux"))]
-    let _ = registry;
+    let _ = (registry, &new_resource);
     let vmservice::NicBackend { kind } = backend;
     Ok(match kind.context("missing network backend")? {
         Kind::Consomme(consomme) => build_consomme_handle(consomme, None)?.into_resource(),
         #[cfg(target_os = "linux")]
-        Kind::Tap(tap) => build_tap_backend(tap, registry)?,
-        #[cfg(windows)]
-        Kind::Dio(vmservice::DioBackend { switch_id, port_id }) => {
-            net_backend_resources::dio::WindowsDirectIoHandle {
-                switch_port_id: net_backend_resources::dio::SwitchPortId {
-                    switch: switch_id.parse().context("invalid switch ID")?,
-                    port: port_id.parse().context("invalid port ID")?,
-                },
+        Kind::Tap(tap) => {
+            // Nobody can open a registered device again.
+            let by_name = matches!(tap.source, Some(vmservice::tap_backend::Source::Name(_)));
+            let tap = build_tap_backend(tap, registry)?;
+            match new_resource.filter(|_| by_name) {
+                Some((name, resources)) => resources.tap(name, tap)?,
+                None => tap.into_resource(),
             }
-            .into_resource()
+        }
+        #[cfg(windows)]
+        Kind::Dio(port) => {
+            let switch_port_id = host_resources::switch_port(&port)?;
+            let port = net_backend_resources::dio::WindowsDirectIoHandle { switch_port_id };
+            match new_resource {
+                Some((name, resources)) => resources.switch_port(name, port),
+                None => port.into_resource(),
+            }
         }
         _ => anyhow::bail!("unsupported network backend"),
     })
@@ -4287,7 +4299,7 @@ fn build_nic_backend(
 fn build_tap_backend(
     tap: vmservice::TapBackend,
     registry: &ResourceRegistry,
-) -> anyhow::Result<Resource<NetEndpointHandleKind>> {
+) -> anyhow::Result<net_backend_resources::tap::TapHandle> {
     use vmservice::tap_backend::Source;
     let fd = match tap.source.context("missing tap source")? {
         Source::Name(name) => net_tap::tap::open_tap(&name)
@@ -4296,7 +4308,12 @@ fn build_tap_backend(
             .resolve(&fd_name)
             .with_context(|| format!("failed to resolve tap fd '{fd_name}'"))?,
     };
-    Ok(net_backend_resources::tap::TapHandle { fd }.into_resource())
+    Ok(net_backend_resources::tap::TapHandle { fd })
+}
+
+fn open_serial(path: &Path, connect: bool) -> anyhow::Result<Resource<SerialBackendHandle>> {
+    let (serial_fn, action) = open_socket_backend(connect);
+    serial_fn(path).with_context(|| format!("failed to {action} serial socket: {}", path.display()))
 }
 
 /// Builds a serial backend resource from the proto `SerialBackend`.
@@ -4308,11 +4325,7 @@ fn build_serial_backend(
         vmservice::serial_backend::Kind::Relay(vmservice::SerialRelay {
             socket_path,
             connect,
-        }) => {
-            let (serial_fn, action) = open_socket_backend(connect);
-            serial_fn(socket_path.as_ref())
-                .with_context(|| format!("failed to {action} serial socket: {socket_path}"))
-        }
+        }) => open_serial(socket_path.as_ref(), connect),
         vmservice::serial_backend::Kind::File(vmservice::SerialFile { path, append }) => {
             anyhow::ensure!(!path.is_empty(), "serial file path must not be empty");
             file_serial(path.as_ref(), append)

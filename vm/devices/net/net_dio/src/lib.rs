@@ -44,6 +44,13 @@ impl DioEndpoint {
             nic: Arc::new(Mutex::new(Some(nic))),
         }
     }
+
+    /// Returns an endpoint without a port, which sends and receives nothing.
+    pub fn disconnected() -> Self {
+        Self {
+            nic: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 impl InspectMut for DioEndpoint {
@@ -207,6 +214,13 @@ impl Queue for DioQueue {
     ) -> Result<usize, TxError> {
         Ok(0)
     }
+
+    fn send_host_frame(&mut self, frame: &[u8]) -> anyhow::Result<()> {
+        let nic = self.nic.as_mut().context("the NIC is disconnected")?;
+        // Does nothing if all buffers are in use.
+        nic.write_with(frame.len(), |buf| buf.copy_from_slice(frame));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -219,9 +233,7 @@ mod tests {
     #[async_test]
     async fn disconnected_queue_can_stop_and_restart(driver: DefaultDriver) {
         // Model the disconnected NIC state left by a receive error.
-        let mut endpoint = DioEndpoint {
-            nic: Arc::new(Mutex::new(None)),
-        };
+        let mut endpoint = DioEndpoint::disconnected();
         for _ in 0..2 {
             let mut queues = Vec::new();
             endpoint

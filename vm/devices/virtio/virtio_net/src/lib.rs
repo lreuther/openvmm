@@ -60,6 +60,7 @@ use virtio::in_order::InOrderCompletion;
 use virtio::queue::QueueCompletion;
 use virtio::queue::QueueState;
 use virtio::spec::VirtioDeviceFeatures;
+use vmcore::migration::MigrationContract;
 use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use zerocopy::FromBytes;
@@ -537,6 +538,12 @@ impl VirtioDevice for Device {
 
     async fn reset(&mut self) {
         self.pairs.fill_with(|| QueuePairState::Empty);
+    }
+
+    fn migration_contract(&self) -> MigrationContract {
+        // The driver of the guest gets its buffers again after a restore. The backends that can
+        // migrate only change the guest memory while a queue runs.
+        MigrationContract::saved()
     }
 
     fn supports_save_restore(&self) -> bool {

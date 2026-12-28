@@ -287,7 +287,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
             "disks",
         ),
         (
-            !nic_config.is_empty(),
+            !nic_config.is_empty() && !accepts_devices,
             "devices_config.nic_config",
             "network adapters",
         ),
@@ -333,6 +333,7 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
     }
     if accepts_devices {
         error.items.extend(unsupported_pcie(config));
+        error.items.extend(unsupported_adapters(config));
     }
     if !error.items.is_empty() {
         return Err(error);
@@ -355,7 +356,66 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
     })
 }
 
-/// Returns the parts of the PCIe topology that cannot migrate.
+/// Adds what is only known after the creation of the VM.
+pub(super) fn with_blockers(
+    settings: Result<VmSettings, MigrationError>,
+    blockers: Vec<Item>,
+) -> Result<VmSettings, MigrationError> {
+    if blockers.is_empty() {
+        return settings;
+    }
+    let mut error = match settings {
+        Err(error) => error,
+        Ok(_) => rejected(Reason::UnsupportedVm, "the VM cannot migrate"),
+    };
+    error.items.extend(blockers);
+    Err(error)
+}
+
+/// Returns the network adapters that cannot migrate.
+fn unsupported_adapters(config: &vmservice::VmConfig) -> Vec<Item> {
+    use vmservice::nic_backend::Kind;
+    use vmservice::tap_backend::Source;
+    let mut items = Vec::new();
+    for (name, backend) in host_resources::network_adapters(config) {
+        let text = match backend {
+            Some(Kind::Dio(_)) => continue,
+            Some(Kind::Tap(tap)) => match tap.source {
+                Some(Source::Name(_)) => continue,
+                // OpenVMM cannot open it again.
+                _ => "a TAP device that the client has opened",
+            },
+            Some(Kind::Consomme(_)) => {
+                "a user-mode network, because its connections belong to this node"
+            }
+            None => "a missing backend",
+        };
+        items.push(Item::new(name, format_args!("not supported: {text}")));
+    }
+    // These have no PCIe port, but use the virtual PCI bus.
+    if cfg!(not(target_os = "linux")) && !config.disable_vmbus {
+        let adapters = config.devices_config.iter().flat_map(|c| &c.nic_config);
+        let adapters = adapters.filter(|n| n.frontend == vmservice::NicFrontend::Virtio as i32);
+        items.extend(adapters.map(|nic| {
+            let text = "not supported: a virtio adapter that has no PCIe port";
+            Item::new(host_resources::net_name(&nic.nic_id), text)
+        }));
+    }
+    items
+}
+
+fn is_network_adapter(device: &vmservice::PcieDeviceKind) -> bool {
+    use vmservice::pcie_device_kind::Kind;
+    use vmservice::virtio_device::Kind as Virtio;
+    matches!(
+        device.kind,
+        Some(Kind::Virtio(vmservice::VirtioDevice {
+            kind: Some(Virtio::Net(_))
+        }))
+    )
+}
+
+/// Returns the parts of the PCIe topology that cannot migrate, except for its network adapters.
 fn unsupported_pcie(config: &vmservice::VmConfig) -> Vec<Item> {
     use vmservice::file_disk::Source;
     let mut items = Vec::new();
@@ -379,6 +439,7 @@ fn unsupported_pcie(config: &vmservice::VmConfig) -> Vec<Item> {
     }
     for (port, device) in host_resources::pcie_devices(config) {
         let text = match host_resources::file_disk(device) {
+            None if is_network_adapter(device) => continue,
             None => "this device, or its backend",
             Some((_, file)) => match &file.source {
                 Some(Source::Path(_)) => continue,

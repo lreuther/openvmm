@@ -9,12 +9,16 @@ rust-version.workspace = true
 [dependencies]
 inspect.workspace = true
 vm_resource.workspace = true
+vmcore.workspace = true
 
 mesh.workspace = true
 
+anyhow.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 pal_async.workspace = true
 parking_lot.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 test_with_tracing.workspace = true

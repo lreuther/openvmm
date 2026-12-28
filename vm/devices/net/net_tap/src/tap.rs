@@ -50,6 +50,8 @@ pub enum Error {
     TapNameConversion(#[source] std::ffi::NulError),
     #[error("TAP interface does not have IFF_VNET_HDR set")]
     NoVnetHdr,
+    #[error("TAP interface did not exist, or it is not persistent")]
+    NotPersistent,
     #[error("TAP interface has unexpected vnet header size {actual}, expected {expected}")]
     WrongVnetHdrSize { expected: usize, actual: usize },
 }
@@ -93,6 +95,36 @@ pub fn open_tap(name: &str) -> Result<OwnedFd, Error> {
     Ok(fd)
 }
 
+/// Opens a TAP interface that exists independently of its users, for example as a port of a
+/// bridge.
+///
+/// [`open_tap`] creates an interface that does not exist. This and each other interface that is
+/// not persistent disappears when it is closed, with its place in the network.
+pub fn open_persistent_tap(name: &str) -> Result<OwnedFd, Error> {
+    let fd = open_tap(name)?;
+    match is_persistent(&fd)? {
+        true => Ok(fd),
+        false => Err(Error::NotPersistent),
+    }
+}
+
+/// Returns whether a TAP interface still exists when it is closed.
+pub fn is_persistent(fd: &OwnedFd) -> Result<bool, Error> {
+    Ok(flags(fd)? & gen_if_tun::IFF_PERSIST != 0)
+}
+
+fn flags(fd: &impl AsRawFd) -> Result<u32, Error> {
+    let mut ifreq = gen_if::ifreq::new_zeroed();
+    // SAFETY: calling the ioctl with a valid fd and zeroed ifreq.
+    unsafe {
+        tun_get_iff(fd.as_raw_fd(), &mut ifreq)
+            .map_err(|_e| Error::GetTapAttributes(io::Error::last_os_error()))?;
+    };
+    // SAFETY: the ifr_ifru union was populated by the TUNGETIFF ioctl,
+    // which writes the interface flags into ifru_flags.
+    Ok(unsafe { ifreq.ifr_ifru.ifru_flags } as u16 as u32)
+}
+
 /// Structure corresponding to a TAP interface.
 ///
 /// Wraps a validated TAP fd with `IFF_VNET_HDR` and the correct vnet header
@@ -114,15 +146,7 @@ impl Tap {
         let tap: File = fd.into();
 
         // Verify IFF_VNET_HDR is set.
-        let mut ifreq = gen_if::ifreq::new_zeroed();
-        // SAFETY: calling the ioctl with a valid fd and zeroed ifreq.
-        unsafe {
-            tun_get_iff(tap.as_raw_fd(), &mut ifreq)
-                .map_err(|_e| Error::GetTapAttributes(io::Error::last_os_error()))?;
-        };
-        // SAFETY: the ifr_ifru union was populated by the TUNGETIFF ioctl,
-        // which writes the interface flags into ifru_flags.
-        if unsafe { ifreq.ifr_ifru.ifru_flags } as u32 & gen_if_tun::IFF_VNET_HDR == 0 {
+        if flags(&tap)? & gen_if_tun::IFF_VNET_HDR == 0 {
             return Err(Error::NoVnetHdr);
         }
 

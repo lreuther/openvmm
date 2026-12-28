@@ -18,16 +18,35 @@ use disk_detachable::OpenDisk;
 use futures::FutureExt;
 use mesh::rpc::RpcSend;
 use migration_orchestration::TestSwitches;
+use net_backend::DisconnectableEndpoint;
+use net_backend::Endpoint;
+use net_backend::EndpointProperties;
+use net_backend::migration::EndpointMigration;
+use net_backend::migration::OpenEndpoint;
+use net_backend::resolve::ResolveEndpointParams;
+use net_backend::resolve::ResolvedEndpoint;
+use net_backend_resources::mac_address::MacAddress;
+use net_backend_resources::migration::MovableEndpointHandle;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
 use pal_async::task::Task;
+use serial_core::migration::MovableSerial;
+use serial_core::migration::OpenSerial;
+use serial_core::resources::MovableSerialHandle;
+use serial_core::resources::ResolveSerialBackendParams;
+use serial_core::resources::ResolvedSerialBackend;
+use serial_core::resources::SerialBackend;
 use std::sync::Arc;
 use std::time::Duration;
 use vm_resource::AsyncResolveResource;
+use vm_resource::CanResolveTo;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
+use vm_resource::kind::NetEndpointHandleKind;
+use vm_resource::kind::SerialBackendHandle;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::ResourceRegistration;
+use vmcore::vm_task::VmTaskDriver;
 use vmcore::vm_task::VmTaskDriverSource;
 use vmgs::Vmgs;
 use vmgs_broker::VmgsClient;
@@ -151,8 +170,9 @@ struct Opener {
 #[async_trait]
 impl OpenDisk for Opener {
     async fn open(&self) -> anyhow::Result<Disk> {
-        // This is an error if other resources exist.
-        let HostResource::Disk(disk) = self.host_resources.open(&self.name).await?;
+        let HostResource::Disk(disk) = self.host_resources.open(&self.name).await? else {
+            anyhow::bail!("{} is not a disk", self.name);
+        };
         let parameters = ResolveDiskParameters {
             read_only: self.read_only,
             driver_source: &self.driver_source,
@@ -217,6 +237,135 @@ impl AsyncResolveResource<DiskHandleKind, MovableDiskHandle> for DetachableDiskR
             }
         };
         Ok(ResolvedDisk::new(disk)?)
+    }
+}
+
+/// Creates the network endpoints that a migration can close.
+pub struct MovableEndpointResolver {
+    pub resources: ExternalResources,
+    pub host_resources: HostResources,
+    pub driver_source: VmTaskDriverSource,
+}
+
+/// Opens the backend of a network adapter with the help of the other process.
+struct EndpointOpener {
+    name: String,
+    mac_address: MacAddress,
+    host_resources: HostResources,
+    resolver: ResourceResolver,
+}
+
+#[async_trait]
+impl OpenEndpoint for EndpointOpener {
+    async fn open(&self) -> anyhow::Result<Box<dyn Endpoint>> {
+        let resource = self.host_resources.open(&self.name).await?;
+        let HostResource::NetworkEndpoint(endpoint) = resource else {
+            anyhow::bail!("{} is not the backend of a network adapter", self.name);
+        };
+        let parameters = ResolveEndpointParams {
+            mac_address: self.mac_address,
+        };
+        Ok(self.resolver.resolve(endpoint, parameters).await?.0)
+    }
+}
+
+#[async_trait]
+impl AsyncResolveResource<NetEndpointHandleKind, MovableEndpointHandle>
+    for MovableEndpointResolver
+{
+    type Output = ResolvedEndpoint;
+    type Error = anyhow::Error;
+
+    async fn resolve(
+        &self,
+        resolver: &ResourceResolver,
+        handle: MovableEndpointHandle,
+        input: <NetEndpointHandleKind as CanResolveTo<ResolvedEndpoint>>::Input<'_>,
+    ) -> anyhow::Result<ResolvedEndpoint> {
+        let MovableEndpointHandle {
+            name,
+            backend,
+            used_by_migration_source,
+        } = handle;
+        let mac_address = input.mac_address;
+        let ResolvedEndpoint(mut backend) = resolver.resolve(backend, input).await?;
+        let migration = EndpointMigration {
+            name: name.clone(),
+            mac_address,
+            opener: Box::new(EndpointOpener {
+                name,
+                mac_address,
+                host_resources: self.host_resources.clone(),
+                resolver: resolver.clone(),
+            }),
+            driver: self.driver_source.simple(),
+            resources: &self.resources,
+        };
+        let endpoint = match used_by_migration_source {
+            true => {
+                let properties = EndpointProperties::new(&*backend);
+                backend.stop().await;
+                drop(backend);
+                DisconnectableEndpoint::new_moving(migration, properties)
+            }
+            false => DisconnectableEndpoint::new_movable(migration, backend),
+        };
+        Ok(endpoint.into())
+    }
+}
+
+/// Creates the backends of serial ports that a migration can close.
+pub struct MovableSerialResolver {
+    pub resources: ExternalResources,
+    pub host_resources: HostResources,
+    pub driver_source: VmTaskDriverSource,
+}
+
+/// Opens the backend of a serial port with the help of the other process.
+struct SerialOpener {
+    name: String,
+    host_resources: HostResources,
+    resolver: ResourceResolver,
+    driver: VmTaskDriver,
+}
+
+#[async_trait]
+impl OpenSerial for SerialOpener {
+    async fn open(&self) -> anyhow::Result<Box<dyn SerialBackend>> {
+        let HostResource::Serial(serial) = self.host_resources.open(&self.name).await? else {
+            anyhow::bail!("{} is not a serial port", self.name);
+        };
+        let parameters = ResolveSerialBackendParams {
+            driver: Box::new(self.driver.clone()),
+            _async_trait_workaround: &(),
+        };
+        Ok(self.resolver.resolve(serial, parameters).await?.0)
+    }
+}
+
+#[async_trait]
+impl AsyncResolveResource<SerialBackendHandle, MovableSerialHandle> for MovableSerialResolver {
+    type Output = ResolvedSerialBackend;
+    type Error = anyhow::Error;
+
+    async fn resolve(
+        &self,
+        resolver: &ResourceResolver,
+        handle: MovableSerialHandle,
+        input: ResolveSerialBackendParams<'_>,
+    ) -> anyhow::Result<ResolvedSerialBackend> {
+        let MovableSerialHandle { name, backend } = handle;
+        let backend = match backend {
+            Some(backend) => Some(resolver.resolve(backend, input).await?.0),
+            None => None,
+        };
+        let opener = SerialOpener {
+            name: name.clone(),
+            host_resources: self.host_resources.clone(),
+            resolver: resolver.clone(),
+            driver: self.driver_source.simple(),
+        };
+        Ok(MovableSerial::new(name, backend, Box::new(opener), &self.resources).into())
     }
 }
 

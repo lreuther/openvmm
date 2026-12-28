@@ -151,6 +151,32 @@ pub mod consomme {
     }
 }
 
+/// A backend that a live migration closes on one node, and opens on the other one.
+pub mod migration {
+    use mesh::MeshPayload;
+    use vm_resource::Resource;
+    use vm_resource::ResourceId;
+    use vm_resource::kind::NetEndpointHandleKind;
+
+    /// Handle to a network endpoint that a migration can move.
+    ///
+    /// Whoever resolves this opens the backend again with the settings of the VM.
+    #[derive(MeshPayload)]
+    pub struct MovableEndpointHandle {
+        /// Identifies the adapter on both nodes, for example `pcie/net0`.
+        pub name: String,
+        /// The backend.
+        pub backend: Resource<NetEndpointHandleKind>,
+        /// The adapter moves to this node later. This only reads the properties of the backend,
+        /// and closes it.
+        pub used_by_migration_source: bool,
+    }
+
+    impl ResourceId<NetEndpointHandleKind> for MovableEndpointHandle {
+        const ID: &'static str = "movable";
+    }
+}
+
 /// Windows vmswitch DirectIO backend.
 pub mod dio {
     use guid::Guid;
@@ -159,7 +185,7 @@ pub mod dio {
     use vm_resource::kind::NetEndpointHandleKind;
 
     /// A Hyper-V networking switch port ID.
-    #[derive(Copy, Clone, MeshPayload)]
+    #[derive(Debug, Copy, Clone, MeshPayload)]
     pub struct SwitchPortId {
         /// The switch ID.
         pub switch: Guid,
@@ -176,6 +202,15 @@ pub mod dio {
 
     impl ResourceId<NetEndpointHandleKind> for WindowsDirectIoHandle {
         const ID: &'static str = "dio";
+    }
+
+    /// Handle to a DirectIO network endpoint without a port. It has the same properties as one
+    /// with a port.
+    #[derive(MeshPayload)]
+    pub struct DisconnectedDirectIoHandle;
+
+    impl ResourceId<NetEndpointHandleKind> for DisconnectedDirectIoHandle {
+        const ID: &'static str = "dio-disconnected";
     }
 }
 

@@ -110,8 +110,9 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("ioapic_routing", "platform", NoAccess, CanWait),
     ("keyboard_input_handle", "keyboard", NoAccess, CanWait),
     ("mouse_input_handle", "mouse", NoAccess, CanWait),
-    ("net_endpoint_handle", "consomme", Logged, CanWait),
     ("net_endpoint_handle", "dio", Logged, CanWait),
+    ("net_endpoint_handle", "dio-disconnected", NoAccess, CanWait),
+    ("net_endpoint_handle", "movable", Logged, CanWait),
     ("net_endpoint_handle", "null", Logged, CanWait),
     ("net_endpoint_handle", "tap", Logged, CanWait),
     ("nvstore", "ephemeral", NoAccess, CanWait),
@@ -123,6 +124,7 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("scsi_device", "emulated_dvd", Logged, CanWait),
     ("serial_handle", "disconnected", NoAccess, CanWait),
     ("serial_handle", "file", NoAccess, CanWait),
+    ("serial_handle", "movable", NoAccess, CanWait),
     ("serial_handle", "null", NoAccess, CanWait),
     ("serial_handle", "socket", NoAccess, CanWait),
     ("serial_handle", "windows_named_pipe", NoAccess, CanWait),
@@ -138,6 +140,7 @@ const OTHER_PROCESS: &str = "another process writes the guest memory";
 const ASSIGNED: &str = "an assigned device writes the guest memory";
 const NOT_RAM: &str = "the guest writes memory of the device, which is not transferred";
 const NOT_OPENED_AGAIN: &str = "a migration cannot open a disk of this type again";
+const CONNECTIONS: &str = "the connections of a user-mode network belong to this node";
 const RAM_CHANGES: &str = "the RAM of the VM can change its size";
 const VTL2: &str = "a part of a VM with VTL2, which has its own page table";
 const NOT_TESTED: &str = "not tested";
@@ -181,6 +184,7 @@ const REJECTED: &[(&str, &str, &str)] = &[
     ("hypervisor", "hvf", "it cannot report changed memory"),
     ("i440bx_adjust_gpa_range", "platform", GENERATION_1),
     ("isa_dma_controller_handle", "genericIsaDma", GENERATION_1),
+    ("net_endpoint_handle", "consomme", CONNECTIONS),
     ("pci_device_handle", "cxl_test", FOR_TESTS),
     ("pci_device_handle", "nvme_fault", FOR_TESTS),
     ("pci_device_handle", "vfio", ASSIGNED),

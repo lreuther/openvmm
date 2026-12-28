@@ -20,6 +20,8 @@ use self::device_removal::can_run_during_device_removal;
 use self::device_removal::wait_for_vpci_eject;
 use super::external_resources::DetachableDiskResolver;
 use super::external_resources::HostResources;
+use super::external_resources::MovableEndpointResolver;
+use super::external_resources::MovableSerialResolver;
 use super::external_resources::VmgsBroker;
 use super::external_resources::start_vmgs_broker;
 use crate::emuplat;
@@ -164,6 +166,9 @@ use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
 use vmcore::migration::ExternalResource as _;
 use vmcore::migration::ExternalResources;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationNode;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::migration::ResourceRegistration;
 use vmcore::save_restore::SavedStateRoot;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -944,6 +949,8 @@ pub(crate) struct LoadedVm {
     state_units: StateUnits,
     inner: LoadedVmInner,
     running: bool,
+    /// The node of a migration on which the VM has stayed paused since then.
+    paused_on: Option<MigrationNode>,
 }
 
 struct DynamicVpciDeviceEntry {
@@ -1695,6 +1702,16 @@ impl InitializedVm {
             resources: external_resources.clone(),
             disks: detachable_disks.clone(),
             host_resources: host_resources.clone(),
+        });
+        resolver.add_async_resolver(MovableEndpointResolver {
+            resources: external_resources.clone(),
+            host_resources: host_resources.clone(),
+            driver_source: driver_source.clone(),
+        });
+        resolver.add_async_resolver(MovableSerialResolver {
+            resources: external_resources.clone(),
+            host_resources: host_resources.clone(),
+            driver_source: driver_source.clone(),
         });
 
         // Expose the partition reference time source, if available.
@@ -3358,6 +3375,7 @@ impl InitializedVm {
         let mut this = LoadedVm {
             state_units,
             running: false,
+            paused_on: None,
             inner: LoadedVmInner {
                 driver_source,
                 resolver,
@@ -3894,6 +3912,15 @@ impl LoadedVm {
         }
         self.state_units.start().await;
         self.running = true;
+        if let Some(node) = self.paused_on.take() {
+            // The migration could not tell this, e.g. to a network adapter that announces its
+            // address.
+            for mut resource in self.inner.external_resources.borrow_all() {
+                let (report, _) = PhaseCompletionReport::new();
+                let phase = MigrationPhase::VmResumed { node };
+                resource.enter_migration_phase(phase, report).await;
+            }
+        }
         true
     }
 
