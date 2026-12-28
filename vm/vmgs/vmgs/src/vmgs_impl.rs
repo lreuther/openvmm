@@ -1704,8 +1704,8 @@ fn initialize_file_metadata(
         }
 
         // The file must entirely fit in the available space.
-        let file_allocation_end_block = file_entry.offset + file_entry.allocation_size;
-        if file_allocation_end_block > block_capacity {
+        let file_allocation_end_block = file_entry.offset.checked_add(file_entry.allocation_size);
+        if file_allocation_end_block.is_none_or(|end| end > block_capacity) {
             return Err(Error::CorruptFormat(String::from(
                 "Invalid file allocation end block",
             )));
@@ -2635,6 +2635,29 @@ mod tests {
         assert!(fcbs[&FileId(2)].allocated_blocks.get() == 5);
         assert!(fcbs[&FileId(3)].block_offset == 3);
         assert!(fcbs[&FileId(3)].allocated_blocks.get() == 3);
+    }
+
+    /// The size of a file decides how much memory a read needs.
+    #[test]
+    fn test_file_beyond_the_end_of_the_disk() {
+        const CAPACITY: u32 = 1000;
+        const OFFSET: u32 = VMGS_MIN_FILE_BLOCK_OFFSET;
+        for (allocation_size, is_valid) in [
+            (CAPACITY - OFFSET, true),
+            (CAPACITY - OFFSET + 1, false),
+            (u32::MAX - OFFSET, false),
+            // The end does not fit into 32 bits.
+            (u32::MAX - OFFSET + 1, false),
+            (u32::MAX, false),
+        ] {
+            let mut file_table = VmgsFileTable::new_zeroed();
+            let entry = &mut file_table.entries[FileId::BIOS_NVRAM];
+            entry.offset = OFFSET;
+            entry.allocation_size = allocation_size;
+            entry.valid_data_size = block_count_to_byte_count(allocation_size);
+            let result = initialize_file_metadata(&file_table, VMGS_VERSION_3_0, CAPACITY);
+            assert_eq!(result.is_ok(), is_valid, "{allocation_size:#x}");
+        }
     }
 
     #[test]
