@@ -334,6 +334,15 @@ pub mod ioapic {
         /// Sets the MSI parameters to use when virtual interrupt line `irq` is
         /// asserted.
         fn set_route(&self, irq: u8, request: Option<(u64, u32)>);
+        /// Returns whether a level-triggered interrupt with this vector waits for a virtual
+        /// processor, or whether a processor still handles it. Only valid while no processor
+        /// runs.
+        ///
+        /// Returns `true` if this is not known.
+        fn is_level_pending(&self, vector: u8) -> bool {
+            let _ = vector;
+            true
+        }
     }
 
     impl Debug for dyn IoApicRouting {

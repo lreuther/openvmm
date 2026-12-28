@@ -208,6 +208,11 @@ impl chipset_resources::ioapic::IoApicRouting for IoApicRoutingInner {
         }
         self.hv_routing.assert_irq(irq);
     }
+
+    fn is_level_pending(&self, vector: u8) -> bool {
+        // The remapper can change the vector.
+        self.state.lock().remap.is_some() || self.hv_routing.is_level_pending(vector)
+    }
 }
 
 impl RetranslateInterrupts for IoApicRoutingInner {

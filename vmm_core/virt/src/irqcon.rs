@@ -40,7 +40,7 @@ pub fn hv_interrupt_control(interrupt: ApicInterrupt) -> hvdef::HvInterruptContr
 /// level-triggered interrupt request unless the request has been registered
 /// as a route on one of the IO-APIC IRQs.
 ///
-/// `irq` must be less than [`IRQ_LINES`] for both methods; callers (the
+/// `irq` must be less than [`IRQ_LINES`] for all methods; callers (the
 /// IO-APIC device) guarantee this, and implementations may panic otherwise.
 pub trait IoApicRouting: Send + Sync {
     /// Sets the associated interrupt request for the given irq.
@@ -48,6 +48,15 @@ pub trait IoApicRouting: Send + Sync {
 
     /// Asserts the given irq, using the route established by `set_irq_route`.
     fn assert_irq(&self, irq: u8);
+
+    /// Returns whether a level-triggered interrupt with this vector waits for a virtual
+    /// processor, or whether a processor still handles it. Only valid while no processor runs.
+    ///
+    /// Returns `true` if this is not known.
+    fn is_level_pending(&self, vector: u8) -> bool {
+        let _ = vector;
+        true
+    }
 }
 
 /// Trait for controlling interrupt states on a GICv3 interrupt controller.

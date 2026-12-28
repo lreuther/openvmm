@@ -19,6 +19,10 @@ impl<T: ?Sized + virt::irqcon::IoApicRouting> chipset_resources::ioapic::IoApicR
                 .and_then(|(address, data)| vmcore::msi::MsiMessage { address, data }.decode_x86()),
         )
     }
+
+    fn is_level_pending(&self, vector: u8) -> bool {
+        self.0.is_level_pending(vector)
+    }
 }
 
 pub struct RawIoApicRouting<T: ?Sized>(pub Arc<T>);
@@ -32,5 +36,9 @@ impl<T: ?Sized + chipset_resources::ioapic::IoApicRouting> chipset_resources::io
 
     fn set_route(&self, index: u8, request: Option<(u64, u32)>) {
         self.0.set_route(index, request);
+    }
+
+    fn is_level_pending(&self, vector: u8) -> bool {
+        self.0.is_level_pending(vector)
     }
 }

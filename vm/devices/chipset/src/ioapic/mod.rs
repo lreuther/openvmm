@@ -366,7 +366,20 @@ impl HandleEoi for IoApicDevice {
 }
 
 impl ChangeDeviceState for IoApicDevice {
-    fn start(&mut self) {}
+    fn start(&mut self) {
+        // The state of the local APICs can miss something that this device knows: a hypervisor
+        // can still have to report the end of an interrupt when the VM stops, which is not a
+        // part of a saved state. And a device can assert its line before the state of the local
+        // APICs is restored. No further interrupt would arrive then, so assert the line again.
+        for (n, irq) in self.irqs.iter_mut().enumerate() {
+            if irq.redirection.remote_irr()
+                && !self.routing.is_level_pending(irq.redirection.vector())
+            {
+                irq.redirection.set_remote_irr(false);
+                irq.evaluate(self.routing.as_ref(), &mut self.stats, n as u8, false);
+            }
+        }
+    }
 
     async fn stop(&mut self) {}
 
@@ -503,7 +516,10 @@ mod save_restore {
         use chipset_resources::ioapic::IoApicRouting;
         use parking_lot::Mutex;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
         use test_with_tracing::test;
+        use vmcore::device_state::ChangeDeviceState;
 
         const ENTRY_COUNT: u8 = 2;
         const IRQ: u8 = 1;
@@ -512,6 +528,7 @@ mod save_restore {
         #[derive(Clone, Default)]
         struct RecordingRouting {
             assertions: Arc<Mutex<Vec<u8>>>,
+            pending: Arc<AtomicBool>,
         }
 
         impl IoApicRouting for RecordingRouting {
@@ -520,6 +537,11 @@ mod save_restore {
             }
 
             fn set_route(&self, _irq: u8, _request: Option<(u64, u32)>) {}
+
+            fn is_level_pending(&self, vector: u8) -> bool {
+                assert_eq!(vector, VECTOR);
+                self.pending.load(Ordering::Relaxed)
+            }
         }
 
         fn device() -> (IoApicDevice, RecordingRouting) {
@@ -604,6 +626,37 @@ mod save_restore {
             restored.set_irq(IRQ.into(), false);
             restored.handle_eoi(VECTOR.into());
             assert_eq!(*routing.assertions.lock(), [IRQ]);
+        }
+
+        #[test]
+        fn start_continues_after_a_lost_end_of_interrupt() {
+            for (pending, high) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (mut source, _) = device();
+                set_entry(&mut source, true, false);
+                source.set_irq(IRQ.into(), true);
+                let state = source.save().expect("save succeeds");
+
+                let (mut restored, routing) = device();
+                restored.restore(state).expect("restore succeeds");
+                restored.set_irq(IRQ.into(), high);
+                routing.pending.store(pending, Ordering::Relaxed);
+                restored.start();
+                // The guest still has to handle the first interrupt, or the device needs
+                // another one, or nothing at all.
+                let expected: &[u8] = if !pending && high { &[IRQ] } else { &[] };
+                assert_eq!(*routing.assertions.lock(), expected);
+
+                if pending {
+                    restored.handle_eoi(VECTOR.into());
+                    routing.pending.store(false, Ordering::Relaxed);
+                }
+                // The device needs the guest again.
+                let before = routing.assertions.lock().len();
+                restored.set_irq(IRQ.into(), false);
+                restored.handle_eoi(VECTOR.into());
+                restored.set_irq(IRQ.into(), true);
+                assert_eq!(routing.assertions.lock().len(), before + 1);
+            }
         }
 
         #[test]
