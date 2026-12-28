@@ -3132,6 +3132,7 @@ async fn run_control_inner(
             guest_ram: shared_memory.map(GuestRamSource::MapShared),
             rpc: rpc_recv,
             notify: notify_send,
+            host_resources: None,
         };
         vm_host
             .launch_worker(VM_WORKER, params)

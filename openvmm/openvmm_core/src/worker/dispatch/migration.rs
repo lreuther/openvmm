@@ -39,6 +39,8 @@ use tracing::Instrument as _;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::RefreshDetail;
 use vm_resource::ResourceName;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
 use vmcore::save_restore::SavedStateBlob;
 
 /// How long a VM that stops waits for its migration. A node that still reacts
@@ -122,6 +124,17 @@ impl migration_orchestration::UnitControl for MigratedUnit {
 
     fn start(&mut self) -> BoxFuture<'_, Result<(), UnitError>> {
         Box::pin(async { self.0.start().await.map_err(failed) })
+    }
+
+    fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) -> BoxFuture<'_, Result<(), UnitError>> {
+        Box::pin(async move {
+            let entered = self.0.enter_migration_phase(phase, report);
+            entered.await.map_err(failed)
+        })
     }
 }
 
@@ -337,6 +350,7 @@ fn hand_over(
         contract: unit.info().contract.clone(),
         control: Box::new(MigratedUnit(unit)),
     });
+    let resources = vm.inner.external_resources.borrow_all().into_iter();
     let ram = ram(vm);
     let tracking = vm
         .inner
@@ -347,6 +361,7 @@ fn hand_over(
         guest_memory: vm.inner.gm.clone(),
         processors: vm.inner.processor_topology.vp_count(),
         units: units.collect(),
+        resources: resources.map(|r| Box::new(r) as _).collect(),
         running: vm.running,
         memory_tracking: Arc::new(MemoryTracking {
             changes: tracking,

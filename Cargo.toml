@@ -799,6 +799,10 @@ opt-level = 3
 [profile.dev.package.generator]
 opt-level = 3
 
+# Its tests explore all orders of events in a migration, which takes too long otherwise.
+[profile.dev.package.migration_orchestration]
+opt-level = 1
+
 # memcpy needs to be optimized heavily regardless of the build profile
 [profile.dev.package.fast_memcpy]
 opt-level = 3

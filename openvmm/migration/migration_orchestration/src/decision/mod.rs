@@ -17,6 +17,21 @@ pub mod readiness;
 mod search;
 pub mod source;
 
+/// How many tasks take part in the migration.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub struct Participants {
+    /// The state units of the VM.
+    pub units: usize,
+    /// The external resources, for example its disks.
+    pub resources: usize,
+}
+
+impl Participants {
+    fn count(self) -> usize {
+        self.units + self.resources
+    }
+}
+
 /// How the transfer ended.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Outcome {

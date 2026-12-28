@@ -242,11 +242,16 @@ impl Session {
         self.event(MigrationEventKind::TransferEnded(result));
     }
 
+    /// Sends no further reports.
+    pub fn disconnect_controller(&self) {
+        *self.reporter.reports.lock() = None;
+    }
+
     /// Reports the last event. A controller that stops the VM waits for the end
     /// of the channel.
     pub fn attempt_ended(&self, kind: MigrationEventKind) {
         self.event(kind);
-        *self.reporter.reports.lock() = None;
+        self.disconnect_controller();
     }
 
     /// Completes when the controller knows that the processors can start.

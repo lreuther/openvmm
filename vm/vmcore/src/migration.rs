@@ -5,14 +5,33 @@
 //!
 //! Each state unit has a [`MigrationContract`], which describes how it behaves. It is data,
 //! so that a migration can check all units before it affects the VM.
+//!
+//! Everything outside of the VM that only one node can use at a time is an
+//! [`ExternalResource`], for example a disk. The migration closes it on one node and opens it
+//! on the other one, without help of the device that uses it.
 
 #![forbid(unsafe_code)]
 
+mod resource;
+
+pub use resource::BorrowedResource;
+pub use resource::ExpectedContent;
+pub use resource::ExternalResource;
+pub use resource::ExternalResources;
+pub use resource::FingerprintTooLong;
+pub use resource::MAX_FINGERPRINT;
+pub use resource::ResourceFingerprint;
+pub use resource::ResourceProperties;
+pub use resource::ResourceRegistration;
+
 use inspect::Inspect;
+use mesh::MeshPayload;
+use mesh::error::RemoteError;
 use std::time::Duration;
+use thiserror::Error;
 
 /// A point in time of a migration that a device or an external resource can react to.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, MeshPayload)]
 pub enum MigrationPhase {
     /// Only on the source. The VM runs, but stops soon. Reduce the work that is left when
     /// it stops. The guest continues, possibly slower.
@@ -27,12 +46,62 @@ pub enum MigrationPhase {
 }
 
 /// A node of a migration.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, MeshPayload)]
 pub enum MigrationNode {
     /// The VM ran here before the migration.
     Source,
     /// The VM moves to this node.
     Destination,
+}
+
+/// Reports once whether a device or an external resource has reached the goal of a
+/// [`MigrationPhase`].
+///
+/// A new phase replaces the old one. The device then drops the old report.
+#[derive(Debug, MeshPayload)]
+pub struct PhaseCompletionReport(mesh::OneshotSender<Result<(), RemoteError>>);
+
+/// The other side of a [`PhaseCompletionReport`].
+#[derive(Debug)]
+pub struct PhaseCompletion(mesh::OneshotReceiver<Result<(), RemoteError>>);
+
+/// Why the goal of a [`MigrationPhase`] was not reached.
+#[derive(Debug, Error)]
+pub enum PhaseFailure {
+    /// The device or the resource reported an error.
+    #[error(transparent)]
+    Failed(RemoteError),
+    /// A new phase has replaced this one, or the device is gone.
+    #[error("the phase has ended without a result")]
+    Replaced,
+}
+
+impl PhaseCompletionReport {
+    /// Returns both sides of a report for a single phase.
+    pub fn new() -> (Self, PhaseCompletion) {
+        let (send, recv) = mesh::oneshot();
+        (Self(send), PhaseCompletion(recv))
+    }
+
+    /// The goal of the phase is reached.
+    pub fn report_success(self) {
+        self.0.send(Ok(()));
+    }
+
+    /// The goal of the phase will not be reached.
+    pub fn report_failure(self, error: impl Into<Box<dyn std::error::Error + Send + Sync>>) {
+        self.0.send(Err(RemoteError::new(error)));
+    }
+}
+
+impl PhaseCompletion {
+    /// Waits for the report.
+    pub async fn wait(self) -> Result<(), PhaseFailure> {
+        match self.0.await {
+            Ok(result) => result.map_err(PhaseFailure::Failed),
+            Err(_) => Err(PhaseFailure::Replaced),
+        }
+    }
 }
 
 /// How a state unit behaves in a migration.

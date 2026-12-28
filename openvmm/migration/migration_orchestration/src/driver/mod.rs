@@ -76,14 +76,9 @@ impl<'a> UnitTasks<'a> {
         self.0.push(Box::pin(task));
     }
 
-    /// Runs the tasks until all have ended.
-    async fn ended(&mut self) {
-        while self.0.next().await.is_some() {}
-    }
-
     /// Runs the tasks. Never returns.
     async fn run(&mut self) -> std::convert::Infallible {
-        self.ended().await;
+        while self.0.next().await.is_some() {}
         std::future::pending().await
     }
 }

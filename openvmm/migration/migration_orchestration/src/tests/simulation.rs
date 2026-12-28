@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! A VM that consists of memory and simulated state units.
+//! A VM that consists of memory, simulated state units, and simulated external resources.
 
 use super::memory::TestMemory;
 use crate::Owner;
@@ -23,9 +23,18 @@ use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use parking_lot::Mutex;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+use vmcore::migration::ExpectedContent;
+use vmcore::migration::ExternalResource;
 use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
+use vmcore::migration::ResourceFingerprint;
+use vmcore::migration::ResourceProperties;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum Operation {
@@ -33,12 +42,28 @@ pub enum Operation {
     Save,
     Restore,
     Start,
+    /// The report about a phase. Only [`Behavior::Fail`], [`Behavior::Delay`], and
+    /// [`Behavior::Block`] have an effect.
+    Phase(MigrationPhase),
 }
 
-/// What a unit does in addition to an operation.
+/// An operation of an external resource.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum ResourceOperation {
+    Track,
+    Read,
+    Flush,
+    Complete,
+    Release,
+    Acquire,
+}
+
+/// What a unit or a resource does in addition to an operation.
 #[derive(Debug, Clone)]
 pub enum Behavior {
     Fail,
+    /// Fails as long as the number is not 0, and decreases it.
+    FailTimes(Arc<AtomicU32>),
     /// Performs the operation later.
     Delay(Duration),
     /// Performs the operation when the test allows it.
@@ -56,6 +81,16 @@ pub struct State {
     pub restored: Vec<bool>,
     /// All completed operations.
     pub log: Vec<(usize, Operation)>,
+    /// The external resources that are open on this node.
+    pub open: Vec<bool>,
+    /// All completed operations of the external resources.
+    pub resource_log: Vec<(usize, ResourceOperation)>,
+    /// The phases that the units and the resources entered.
+    pub phases: Vec<(String, MigrationPhase)>,
+    /// The attempt does not use the resources any more.
+    pub resources_dropped: usize,
+    /// A resource tracks its I/O, although no attempt needs this any more.
+    pub still_tracks_io: bool,
     /// The owner controls the units again.
     pub returned: bool,
     /// Why the VM cannot run on the destination.
@@ -80,6 +115,9 @@ pub struct VmBuilder {
     pub behaviors: Vec<(usize, Operation, Behavior)>,
     /// The units whose contract does not follow from their state.
     pub contracts: Vec<(usize, MigrationContract)>,
+    /// The external resources. All clones of the builder refer to the same ones.
+    pub storage: Arc<Storage>,
+    pub resource_behaviors: Vec<(Role, usize, ResourceOperation, Behavior)>,
     /// The guest changes its power state before the VM can stop.
     pub halts: bool,
     pub ram: Vec<MemoryRange>,
@@ -95,6 +133,8 @@ impl Default for VmBuilder {
             running: true,
             behaviors: Vec::new(),
             contracts: Vec::new(),
+            storage: Storage::new(0),
+            resource_behaviors: Vec::new(),
             halts: false,
             ram: vec![MemoryRange::new(0..4 * 4096)],
             closable: false,
@@ -102,8 +142,60 @@ impl Default for VmBuilder {
     }
 }
 
+/// What both nodes can use, but not at the same time.
+#[derive(Debug, Default)]
+pub struct Storage(Mutex<Vec<Stored>>);
+
+#[derive(Debug, Clone, Default)]
+pub struct Stored {
+    /// The node that uses it.
+    pub owner: Option<Role>,
+    /// How often an owner has changed it.
+    pub version: u8,
+    pub size: u64,
+}
+
+impl Storage {
+    /// The source uses all of the resources.
+    pub fn new(resources: usize) -> Arc<Self> {
+        let stored = Stored {
+            owner: Some(Role::Source),
+            ..Default::default()
+        };
+        Arc::new(Self(Mutex::new(vec![stored; resources])))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
+    }
+
+    pub fn owners(&self) -> Vec<Option<Role>> {
+        self.0.lock().iter().map(|stored| stored.owner).collect()
+    }
+
+    pub fn change(&self, index: usize, change: impl FnOnce(&mut Stored)) {
+        change(&mut self.0.lock()[index]);
+    }
+}
+
+pub fn resource_name(index: usize) -> String {
+    format!("resource {index:03}")
+}
+
+struct SimulatedResource {
+    index: usize,
+    name: String,
+    role: Role,
+    storage: Arc<Storage>,
+    behaviors: Vec<(ResourceOperation, Behavior)>,
+    state: Arc<Mutex<State>>,
+    tracks_io: bool,
+}
+
 struct SimulatedUnit {
     index: usize,
+    /// The report about a phase whose goal is not reached.
+    pending_phase: Option<PhaseCompletionReport>,
     dependencies: Vec<usize>,
     dependents: Vec<usize>,
     behaviors: Vec<(Operation, Behavior)>,
@@ -156,8 +248,30 @@ impl VmBuilder {
         let state = Arc::new(Mutex::new(State {
             running: vec![running; count],
             restored: vec![false; count],
+            open: vec![role == Role::Source; self.storage.len()],
             ..Default::default()
         }));
+        // The orchestration must not depend on the order.
+        let resources = (0..self.storage.len()).map(|index| {
+            let behaviors = self.resource_behaviors.iter();
+            let behaviors =
+                behaviors.filter(|(node, resource, ..)| *node == role && *resource == index);
+            Box::new(SimulatedResource {
+                index,
+                name: resource_name(index),
+                role,
+                storage: self.storage.clone(),
+                behaviors: behaviors
+                    .map(|(_, _, operation, behavior)| (*operation, behavior.clone()))
+                    .collect(),
+                state: state.clone(),
+                tracks_io: false,
+            }) as Box<dyn ExternalResource>
+        });
+        let mut resources = resources.collect::<Vec<_>>();
+        if role == Role::Destination {
+            resources.reverse();
+        }
         let units = self
             .units
             .iter()
@@ -177,6 +291,7 @@ impl VmBuilder {
                     contract: self.contract(index),
                     control: Box::new(SimulatedUnit {
                         index,
+                        pending_phase: None,
                         dependencies: dependencies.clone(),
                         dependents,
                         behaviors: behaviors.collect(),
@@ -191,6 +306,7 @@ impl VmBuilder {
             guest_memory: memory.guest_memory().clone(),
             processors: 1,
             units,
+            resources,
             running,
             memory_tracking: Arc::new(memory.clone()),
             closable_memory: memory.take_closable().ok_or_else(|| {
@@ -239,7 +355,12 @@ impl VmBuilder {
                         assert!(!running.contains(&true), "the VM still runs");
                         rpc.complete(if halts { Err(guest_error()) } else { Ok(()) });
                     }
-                    Ok(OwnerRequest::UnitsReturned) => state.lock().returned = true,
+                    Ok(OwnerRequest::UnitsReturned) => {
+                        let mut state = state.lock();
+                        assert_eq!(state.resources_dropped, state.open.len());
+                        assert!(!state.still_tracks_io);
+                        state.returned = true;
+                    }
                     Ok(OwnerRequest::Unusable(error)) => state.lock().unusable = Some(error),
                     Err(_) => attempt_ended = true,
                 }
@@ -263,6 +384,7 @@ impl SimulatedUnit {
             match behavior {
                 _ if *at != operation => {}
                 Behavior::Fail => result = Err(UnitError::Failed("not supported".into())),
+                Behavior::FailTimes(_) => unreachable!("only for resources"),
                 Behavior::Delay(delay) => {
                     CancelContext::new().with_timeout(*delay).cancelled().await;
                 }
@@ -304,8 +426,10 @@ impl SimulatedUnit {
                 for &dependency in &self.dependencies {
                     assert!(state.running[dependency], "{index} depends on {dependency}");
                 }
+                assert!(!state.open.contains(&false), "a unit needs all resources");
                 state.running[index] = true;
             }
+            Operation::Phase(_) => unreachable!("not a request with a result"),
         }
         state.log.push((index, operation));
         result
@@ -337,5 +461,150 @@ impl UnitControl for SimulatedUnit {
 
     fn start(&mut self) -> BoxFuture<'_, Result<(), UnitError>> {
         self.run(Operation::Start).boxed()
+    }
+
+    fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) -> BoxFuture<'_, Result<(), UnitError>> {
+        let name = unit_name(self.index);
+        self.state.lock().phases.push((name, phase));
+        // The new phase replaces the old one.
+        self.pending_phase = None;
+        let behavior = self.behaviors.iter();
+        let mut behavior = behavior.filter(|(at, _)| *at == Operation::Phase(phase));
+        match behavior.next().map(|(_, behavior)| behavior.clone()) {
+            Some(Behavior::Fail) => report.report_failure("not supported"),
+            Some(Behavior::Delay(delay)) => {
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    report.report_success();
+                });
+            }
+            // The unit never reaches the goal.
+            Some(Behavior::Block(_)) => self.pending_phase = Some(report),
+            _ => report.report_success(),
+        }
+        std::future::ready(Ok(())).boxed()
+    }
+}
+
+impl SimulatedResource {
+    async fn run(&mut self, operation: ResourceOperation) -> anyhow::Result<()> {
+        for (at, behavior) in &self.behaviors {
+            match behavior {
+                _ if *at != operation => {}
+                Behavior::Fail => anyhow::bail!("not supported"),
+                Behavior::FailTimes(times) => {
+                    let less = |times: u32| times.checked_sub(1);
+                    let failed = times.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less);
+                    anyhow::ensure!(failed.is_err(), "not available");
+                }
+                Behavior::Delay(delay) => {
+                    CancelContext::new().with_timeout(*delay).cancelled().await;
+                }
+                Behavior::Block(gate) => gate.wait().await,
+                Behavior::Write(_) | Behavior::Read(..) => unreachable!("only for units"),
+            }
+        }
+        let mut state = self.state.lock();
+        assert!(!state.returned, "nobody else uses the resources");
+        let stopped = !state.running.contains(&true);
+        let index = self.index;
+        let mut storage = self.storage.0.lock();
+        let owner = &mut storage[index].owner;
+        match operation {
+            ResourceOperation::Read | ResourceOperation::Flush => {}
+            ResourceOperation::Track => {}
+            ResourceOperation::Complete => {
+                assert!(stopped, "a unit can still start new I/O");
+                assert!(self.tracks_io, "the resource does not know all I/O");
+            }
+            ResourceOperation::Release => {
+                assert!(stopped, "a unit needs the resource");
+                assert_eq!(owner.take(), Some(self.role));
+                storage[index].version += 1;
+                state.open[index] = false;
+            }
+            ResourceOperation::Acquire => {
+                assert!(stopped);
+                assert_eq!(owner.replace(self.role), None, "both nodes use {index}");
+                state.open[index] = true;
+            }
+        }
+        state.resource_log.push((index, operation));
+        Ok(())
+    }
+}
+
+impl Drop for SimulatedResource {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        state.resources_dropped += 1;
+        // The resources of a VM that ends disappear with it.
+        state.still_tracks_io |= self.tracks_io;
+    }
+}
+
+#[async_trait::async_trait]
+impl ExternalResource for SimulatedResource {
+    fn resource_name(&self) -> &str {
+        &self.name
+    }
+
+    async fn set_io_tracking(&mut self, enabled: bool) -> anyhow::Result<()> {
+        if !enabled {
+            self.tracks_io = false;
+            return Ok(());
+        }
+        // The first limit can end this.
+        self.tracks_io = true;
+        self.run(ResourceOperation::Track).await
+    }
+
+    async fn read_properties(&mut self) -> anyhow::Result<ResourceProperties> {
+        self.run(ResourceOperation::Read).await?;
+        let size = self.storage.0.lock()[self.index].size;
+        Ok(ResourceProperties {
+            fixed: vec![("index".into(), self.index.to_string())],
+            storage_size: self.state.lock().open[self.index].then_some(size),
+        })
+    }
+
+    async fn flush_cached_writes(&mut self) -> anyhow::Result<()> {
+        self.run(ResourceOperation::Flush).await
+    }
+
+    async fn complete_pending_io(&mut self) -> Vec<Range<u64>> {
+        let completed = self.run(ResourceOperation::Complete).await;
+        completed.expect("this cannot fail");
+        Vec::new()
+    }
+
+    async fn release_ownership(&mut self) -> ResourceFingerprint {
+        let released = self.run(ResourceOperation::Release).await;
+        released.expect("this cannot fail");
+        let version = self.storage.0.lock()[self.index].version;
+        ResourceFingerprint::new(vec![version]).unwrap()
+    }
+
+    async fn acquire_ownership(&mut self, expected: &ExpectedContent) -> anyhow::Result<()> {
+        let version = self.storage.0.lock()[self.index].version;
+        let expected = match expected {
+            ExpectedContent::Exactly(fingerprint) => fingerprint.as_bytes() == [version],
+            ExpectedContent::AtLeast(fingerprint) => *fingerprint.as_bytes() <= [version][..],
+        };
+        anyhow::ensure!(expected, "it was changed");
+        self.run(ResourceOperation::Acquire).await
+    }
+
+    async fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) {
+        self.state.lock().phases.push((self.name.clone(), phase));
+        report.report_success();
     }
 }

@@ -20,6 +20,9 @@ use parking_lot::Mutex;
 use std::pin::pin;
 use std::sync::Arc;
 use test_with_tracing::test;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::PhaseCompletionReport;
+use vmcore::migration::PhaseFailure;
 use vmcore::save_restore::RestoreError;
 use vmcore::save_restore::SaveError;
 use vmcore::save_restore::SavedStateBlob;
@@ -61,6 +64,8 @@ struct SimulatedUnit {
     name: &'static str,
     fault: Option<(Operation, Fault)>,
     log: Log,
+    /// The report about a phase whose goal is not reached.
+    phase: Option<PhaseCompletionReport>,
 }
 
 impl SimulatedUnit {
@@ -101,6 +106,18 @@ impl StateUnit for SimulatedUnit {
             .await
             .map_err(RestoreError::Other)
     }
+
+    async fn enter_migration_phase(
+        &mut self,
+        phase: MigrationPhase,
+        report: PhaseCompletionReport,
+    ) {
+        self.phase = None;
+        match phase {
+            MigrationPhase::PrepareForBlackout => self.phase = Some(report),
+            _ => report.report_success(),
+        }
+    }
 }
 
 impl InspectMut for SimulatedUnit {
@@ -129,6 +146,7 @@ impl TestVm {
             name,
             fault,
             log: log.clone(),
+            phase: None,
         };
         let bus = units
             .add("bus")
@@ -324,6 +342,29 @@ async fn a_unit_that_blocks_does_not_block_others(driver: DefaultDriver) {
         device.stop().await.unwrap();
         session.end().unwrap();
     }
+}
+
+/// A unit that does not reach the goal of a phase still handles all requests.
+#[async_test]
+async fn a_new_phase_replaces_the_old_one(driver: DefaultDriver) {
+    let mut vm = TestVm::new(&driver);
+    vm.units.start().await;
+    let (session, mut bus, mut device) = vm.session();
+    let (report, prepared) = PhaseCompletionReport::new();
+    let phase = MigrationPhase::PrepareForBlackout;
+    device.enter_migration_phase(phase, report).await.unwrap();
+    let mut prepared = pin!(prepared.wait());
+    assert!(prepared.as_mut().now_or_never().is_none());
+    device.stop().await.unwrap();
+    assert!(prepared.as_mut().now_or_never().is_none());
+
+    let (report, ended) = PhaseCompletionReport::new();
+    let phase = MigrationPhase::MigrationEnded;
+    device.enter_migration_phase(phase, report).await.unwrap();
+    ended.wait().await.unwrap();
+    assert!(matches!(prepared.await, Err(PhaseFailure::Replaced)));
+    bus.stop().await.unwrap();
+    session.end().unwrap();
 }
 
 #[async_test]

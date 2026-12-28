@@ -53,6 +53,10 @@ impl Gate {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        self.0.lock().open
+    }
+
     /// Waits until the gate is open.
     pub async fn wait(&self) {
         struct Waiter<'a>(&'a Gate, Option<u64>);
@@ -71,6 +75,13 @@ impl Gate {
 /// Returns `count` closed gates.
 pub fn gates(count: usize) -> Vec<Gate> {
     std::iter::repeat_with(Gate::default).take(count).collect()
+}
+
+/// Waits until all gates are open.
+pub async fn all_open(gates: &[Gate]) {
+    for gate in gates {
+        gate.wait().await;
+    }
 }
 
 #[cfg(test)]

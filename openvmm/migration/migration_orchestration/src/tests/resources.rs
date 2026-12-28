@@ -1,0 +1,492 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! External resources, which only one node may use at a time, and the preparation for the
+//! blackout.
+//!
+//! The simulation checks in each operation that a resource is open on one node at most, and
+//! that no unit runs without its resources.
+
+use super::simulation::Behavior;
+use super::simulation::Operation;
+use super::simulation::ResourceOperation;
+use super::simulation::ResourceOperation::*;
+use super::simulation::Storage;
+use super::simulation::VmBuilder;
+use super::simulation::resource_name;
+use super::simulation::unit_name;
+use super::*;
+use crate::gate::Gate;
+use std::sync::atomic::AtomicU32;
+use test_with_tracing::test;
+use vmcore::migration::MigrationContract;
+use vmcore::migration::MigrationNode;
+use vmcore::migration::MigrationPhase;
+use vmcore::migration::OnPhaseFailure;
+use vmcore::migration::PhaseContract;
+
+const STEP_LIMIT: Duration = Duration::from_millis(300);
+
+fn vm_with(resources: usize) -> VmBuilder {
+    VmBuilder {
+        storage: Storage::new(resources),
+        ..Default::default()
+    }
+}
+
+/// A VM with many units, which depend on each other.
+fn complex_vm(resources: usize) -> VmBuilder {
+    let units = (0..40).map(|unit| match unit {
+        0 => vec![],
+        39 => (0..39).collect(),
+        _ => vec![unit / 2],
+    });
+    VmBuilder {
+        units: units.collect(),
+        ..vm_with(resources)
+    }
+}
+
+impl VmBuilder {
+    fn resource(
+        mut self,
+        role: Role,
+        resource: usize,
+        operation: ResourceOperation,
+        behavior: Behavior,
+    ) -> Self {
+        let behavior = (role, resource, operation, behavior);
+        self.resource_behaviors.push(behavior);
+        self
+    }
+}
+
+fn start(vm: &VmBuilder) -> Nodes {
+    Nodes::start_with(vm, vm, |source, destination| {
+        for request in [source, destination] {
+            request.step_timeout = Some(STEP_LIMIT);
+        }
+    })
+}
+
+fn owned_by(vm: &VmBuilder, role: Option<Role>) -> bool {
+    vm.storage.owners().iter().all(|&owner| owner == role)
+}
+
+fn item_names(error: &MigrationError) -> Vec<String> {
+    error.items.iter().map(|item| item.name.clone()).collect()
+}
+
+/// Returns why the VM cannot run on the destination.
+async fn unusable(destination: &Node) -> MigrationError {
+    loop {
+        destination.returned().await;
+        if let Some(error) = destination.units.lock().unusable.clone() {
+            return error;
+        }
+    }
+}
+
+/// The VM must run on the source, with all of its resources.
+async fn runs_on_source(vm: &VmBuilder, nodes: &mut Nodes) {
+    nodes.source.events().await;
+    assert_eq!(nodes.source.returned().await, Some(vm.running));
+    assert!(owned_by(vm, Some(Role::Source)));
+}
+
+#[async_test]
+async fn resources_move_with_the_vm() {
+    for (vm, early) in [
+        (vm_with(1), true),
+        (complex_vm(crate::protocol::MAX_RESOURCES), false),
+        (
+            VmBuilder {
+                running: false,
+                ..vm_with(2)
+            },
+            true,
+        ),
+    ] {
+        let mut nodes = Nodes::start(&vm);
+        if !early {
+            nodes.destination.transfer().await;
+            assert!(owned_by(&vm, None), "the client has not decided yet");
+        }
+        nodes.destination.resume().await.unwrap();
+        nodes.destination.events().await;
+        assert!(owned_by(&vm, Some(Role::Destination)));
+        assert_eq!(nodes.destination.returned().await, Some(vm.running));
+
+        // A resource learns that the VM runs, e.g. to announce its address.
+        let mut expected = vec![MigrationPhase::MigrationEnded];
+        if vm.running {
+            let node = MigrationNode::Destination;
+            expected.insert(0, MigrationPhase::VmResumed { node });
+        }
+        let phases = std::mem::take(&mut nodes.destination.units.lock().phases);
+        for index in 0..vm.storage.len() {
+            let name = resource_name(index);
+            let phases = phases.iter().filter(|(of, _)| *of == name);
+            assert!(phases.map(|(_, phase)| phase).eq(&expected), "{name}");
+        }
+        assert!(nodes.source.units.lock().phases.is_empty());
+    }
+}
+
+/// The client can continue the VM on the source if it did not run on the destination.
+#[async_test]
+async fn resources_return_after_a_success() {
+    let vm = vm_with(3);
+    let mut nodes = Nodes::start(&vm);
+    nodes.destination.transfer().await;
+    nodes.source.transfer().await;
+    drop(nodes.destination.owner.take());
+    nodes.destination.events().await;
+    nodes.source.resume().await.unwrap();
+    runs_on_source(&vm, &mut nodes).await;
+    let phases = &nodes.source.units.lock().phases;
+    let node = MigrationNode::Source;
+    for phase in [
+        MigrationPhase::VmResumed { node },
+        MigrationPhase::MigrationEnded,
+    ] {
+        assert_eq!(phases.iter().filter(|(_, p)| *p == phase).count(), 3);
+    }
+}
+
+/// Each failure on the source ends the attempt, and names the resource.
+#[async_test]
+async fn failure_on_the_source() {
+    let once = || Behavior::FailTimes(Arc::new(AtomicU32::new(1)));
+    let never = || Behavior::Block(Arc::new(Gate::default()));
+    for (operation, behavior) in [
+        // The first one is a part of the preparation, and has no effect.
+        (Flush, Behavior::FailTimes(Arc::new(AtomicU32::new(2)))),
+        (Flush, never()),
+        // The guest gets the results of this I/O later, on this node.
+        (Complete, never()),
+    ] {
+        let vm = vm_with(3).resource(Role::Source, 1, operation, behavior.clone());
+        let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
+            source.step_timeout = Some(STEP_LIMIT);
+            // The preparation does not wait as long as the blackout.
+            source.readiness.max_passes = 0;
+        });
+        let error = nodes.source.error().await;
+        assert_eq!(error.reason, MigrationErrorReason::ReleaseFailed);
+        assert_eq!(item_names(&error), [resource_name(1)], "{behavior:?}");
+        runs_on_source(&vm, &mut nodes).await;
+        unusable(&nodes.destination).await;
+    }
+    // Before the nodes are connected. The I/O of a device can need too much time.
+    for (operation, behavior) in [(Read, once()), (Track, never())] {
+        let vm = vm_with(3).resource(Role::Source, 1, operation, behavior);
+        let mut nodes = start(&vm);
+        let error = nodes.source.error().await;
+        assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
+        assert_eq!(item_names(&error), [resource_name(1)]);
+        runs_on_source(&vm, &mut nodes).await;
+    }
+}
+
+/// The size of a disk must not change while it moves.
+#[async_test]
+async fn changed_resource_ends_the_attempt() {
+    let gate = Arc::new(Gate::default());
+    let vm = vm_with(2).with(0, Operation::Save, Behavior::Block(gate.clone()));
+    let vm = vm.resource(Role::Source, 1, Complete, Behavior::Block(gate.clone()));
+    let mut nodes = Nodes::start(&vm);
+    while !matches!(nodes.source.events.next().await, Some(BlackoutStarted)) {}
+    vm.storage.change(1, |stored| stored.size = 1000);
+    gate.open();
+    let error = nodes.source.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::ReleaseFailed);
+    assert_eq!(item_names(&error), [resource_name(1)]);
+    assert!(error.to_string().contains("1000"), "{error}");
+    runs_on_source(&vm, &mut nodes).await;
+}
+
+/// The guest must not run on any node if a part of its resources is missing.
+#[async_test]
+async fn source_waits_if_a_resource_cannot_return() {
+    let fails = Arc::new(AtomicU32::new(2));
+    // One resource is closed, and then another one fails.
+    let gate = Arc::new(Gate::default());
+    let vm = vm_with(3)
+        .resource(Role::Source, 0, Acquire, Behavior::FailTimes(fails.clone()))
+        .resource(Role::Source, 1, Release, Behavior::Block(gate.clone()));
+    let mut nodes = Nodes::start(&vm);
+    while vm.storage.owners()[0].is_some() {
+        std::thread::yield_now();
+    }
+    nodes.source.cancel.cancel();
+    while !nodes.source.inspect().await.contains("Recovering") {
+        std::thread::yield_now();
+    }
+    gate.open();
+    let events = nodes.source.transfer().await;
+    let [
+        ..,
+        VmCannotReturn,
+        TransferEnded(TransferResult::Ended(error)),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    // The reason of the attempt stays, but the client also learns what is missing.
+    assert_eq!(error.reason, MigrationErrorReason::Cancelled);
+    assert!(item_names(error).contains(&resource_name(0)), "{error}");
+    assert!(owned_by(&vm, None), "all of them are closed again");
+    assert_eq!(nodes.source.returned().await, None);
+
+    // The client repairs the resource.
+    let error = nodes.source.resume().await.unwrap_err();
+    assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
+    assert_eq!(item_names(&error), [resource_name(0)]);
+    assert!(owned_by(&vm, None));
+    assert_eq!(fails.load(Ordering::Relaxed), 0);
+    nodes.source.resume().await.unwrap();
+    runs_on_source(&vm, &mut nodes).await;
+}
+
+/// As before, but the client gives up.
+#[async_test]
+async fn source_ends_without_its_resources() {
+    let vm = vm_with(2).resource(Role::Source, 0, Acquire, Behavior::Fail);
+    let mut nodes = Nodes::start(&vm);
+    nodes.source.transfer().await;
+    nodes.destination.transfer().await;
+    nodes.source.resume().await.unwrap_err();
+    drop(nodes.source.owner.take());
+    nodes.source.events().await;
+    assert_eq!(nodes.source.units.lock().running, [false; 3]);
+    assert!(owned_by(&vm, None));
+}
+
+/// A resource that cannot be opened leaves the decision to the client.
+#[async_test]
+async fn destination_cannot_open_a_resource() {
+    for behavior in [Behavior::Fail, Behavior::Block(Arc::new(Gate::default()))] {
+        let vm = vm_with(3).resource(Role::Destination, 1, Acquire, behavior);
+        let mut nodes = start(&vm);
+        nodes.source.transfer().await;
+        nodes.destination.transfer().await;
+        let error = nodes.destination.resume().await.unwrap_err();
+        assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
+        assert_eq!(item_names(&error), [resource_name(1)]);
+        // Now, the source can use them again.
+        assert!(owned_by(&vm, None));
+        assert!(!nodes.destination.can_start.load(Ordering::Relaxed));
+        nodes.source.resume().await.unwrap();
+        runs_on_source(&vm, &mut nodes).await;
+    }
+}
+
+/// The destination reports a failure only when the source can use the resources.
+#[async_test]
+async fn destination_closes_its_resources_before_the_report() {
+    let delay = Behavior::Delay(Duration::from_millis(50));
+    let vm = vm_with(3)
+        .with(1, Operation::Start, Behavior::Fail)
+        // For example a write that a device has repeated.
+        .resource(Role::Destination, 2, Complete, delay);
+    let mut nodes = start(&vm);
+    nodes.source.transfer().await;
+    nodes.destination.transfer().await;
+    nodes.destination.resume().await.unwrap_err();
+    assert!(owned_by(&vm, None));
+    nodes.destination.events().await;
+    nodes.source.resume().await.unwrap_err();
+}
+
+/// The VM ends directly after a success. The attempt still closes the resources, so it must know
+/// the I/O that the units leave.
+#[async_test]
+async fn vm_ends_before_the_attempt() {
+    let vm = vm_with(2);
+    let mut nodes = start(&vm);
+    nodes.source.transfer().await;
+    nodes.destination.transfer().await;
+    // The attempt waits for an acknowledgement of its last message.
+    for connection in 0..2 {
+        nodes.faults.pause(connection);
+    }
+    let destination = &nodes.destination;
+    let resume = destination.client.call(Call::Resume, ());
+    let ended = (resource_name(1), MigrationPhase::MigrationEnded);
+    while !destination.units.lock().phases.contains(&ended) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(nodes.destination.owner.take());
+    resume.await.unwrap().unwrap_err();
+    nodes.destination.events().await;
+    assert!(owned_by(&vm, None));
+}
+
+/// If the I/O of the destination does not end, only the end of its process can end it.
+#[async_test]
+async fn destination_does_not_report_an_open_resource() {
+    let never = Behavior::Block(Arc::new(Gate::default()));
+    let vm = vm_with(2)
+        .with(2, Operation::Start, Behavior::Fail)
+        .resource(Role::Destination, 1, Complete, never);
+    let mut nodes = start(&vm);
+    nodes.destination.transfer().await;
+    // The controller waits for the end of the worker.
+    let resume = nodes.destination.client.call(Call::Resume, ());
+    assert!(resume.await.is_err());
+    assert_eq!(nodes.destination.events().await, []);
+    let error = unusable(&nodes.destination).await;
+    let names = item_names(&error);
+    assert_eq!(names, [unit_name(2), resource_name(1)], "{error}");
+}
+
+#[async_test]
+async fn different_resources_are_not_compatible() {
+    let source = vm_with(2);
+    let destination = vm_with(3);
+    let mut nodes = Nodes::start(&source);
+    nodes.source.transfer().await;
+    let mut nodes = Nodes::start_with(&source, &destination, |_, _| {});
+    let error = nodes.source.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::Incompatible);
+    assert_eq!(item_names(&error), [resource_name(2)]);
+}
+
+/// A failure at any time leaves each resource on one node at most, and the client can always
+/// continue the VM on one of them.
+#[async_test]
+async fn cancellation_at_any_time() {
+    let mut delay = Duration::ZERO;
+    loop {
+        let mut nodes = Nodes::start(&vm_with(4));
+        std::thread::sleep(delay);
+        nodes.destination.cancel.cancel();
+        let events = nodes.destination.transfer().await;
+        let succeeded = events.last() == Some(&TransferEnded(TransferResult::Succeeded));
+        if succeeded {
+            nodes.destination.resume().await.unwrap();
+            break;
+        }
+        let events = nodes.source.transfer().await;
+        if events.contains(&OwnershipTransferReady) {
+            nodes.source.resume().await.unwrap();
+        }
+        nodes.source.events().await;
+        assert_eq!(nodes.source.returned().await, Some(true));
+        delay += Duration::from_micros(200);
+    }
+}
+
+fn with_preparation(vm: VmBuilder, on_failure: OnPhaseFailure, behavior: Behavior) -> VmBuilder {
+    let phase = MigrationPhase::PrepareForBlackout;
+    let phases = [phase, MigrationPhase::MigrationEnded];
+    let phases = phases.map(|phase| PhaseContract {
+        phase,
+        limit: Duration::from_millis(100),
+        on_failure,
+    });
+    let contract = MigrationContract {
+        phases: phases.into(),
+        ..vm.contract(1)
+    };
+    let mut vm = vm.with(1, Operation::Phase(phase), behavior);
+    vm.contracts.push((1, contract));
+    vm
+}
+
+fn phases(node: &Node, unit: usize) -> Vec<MigrationPhase> {
+    let state = node.units.lock();
+    let phases = state.phases.iter();
+    let phases = phases.filter(|(name, _)| *name == unit_name(unit));
+    phases.map(|&(_, phase)| phase).collect()
+}
+
+/// Only units with the phase in their contract learn of it, and only if the VM runs.
+#[async_test]
+async fn units_prepare_the_blackout() {
+    for running in [true, false] {
+        for max_passes in [0, 2] {
+            let delay = Behavior::Delay(Duration::from_millis(20));
+            let vm = VmBuilder {
+                running,
+                ..vm_with(1)
+            };
+            let vm = with_preparation(vm, OnPhaseFailure::Abort, delay);
+            let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
+                source.readiness.max_passes = max_passes;
+            });
+            nodes.destination.resume().await.unwrap();
+            nodes.source.transfer().await;
+            let expected = [MigrationPhase::PrepareForBlackout];
+            assert_eq!(phases(&nodes.source, 1), expected[..usize::from(running)]);
+            assert_eq!(phases(&nodes.source, 0), []);
+            // No effect of the preparation moves to the destination.
+            nodes.destination.events().await;
+            let expected = [MigrationPhase::MigrationEnded];
+            assert_eq!(phases(&nodes.destination, 1), expected);
+        }
+    }
+}
+
+/// The unit decides whether the VM can stop without its preparation.
+#[async_test]
+async fn preparation_that_fails() {
+    let never = || Behavior::Block(Arc::new(Gate::default()));
+    for behavior in [Behavior::Fail, never()] {
+        let vm = with_preparation(vm_with(1), OnPhaseFailure::Continue, behavior.clone());
+        let nodes = Nodes::start(&vm);
+        nodes.destination.resume().await.unwrap();
+
+        let vm = with_preparation(vm_with(1), OnPhaseFailure::Abort, behavior.clone());
+        let mut nodes = Nodes::start(&vm);
+        let events = nodes.source.transfer().await;
+        let Some(TransferEnded(TransferResult::Ended(error))) = events.last() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(error.reason, MigrationErrorReason::PreparationTimeout);
+        assert_eq!(item_names(error), [unit_name(1)]);
+        assert!(!events.contains(&BlackoutStarted), "the VM never stopped");
+        runs_on_source(&vm, &mut nodes).await;
+        // The unit undoes what it did.
+        let expected = [
+            MigrationPhase::PrepareForBlackout,
+            MigrationPhase::MigrationEnded,
+        ];
+        assert_eq!(phases(&nodes.source, 1), expected);
+    }
+}
+
+#[async_test]
+async fn cancellation_during_the_preparation() {
+    let never = Behavior::Block(Arc::new(Gate::default()));
+    let vm = with_preparation(vm_with(1), OnPhaseFailure::Continue, never);
+    let mut vm = vm;
+    for (_, contract) in &mut vm.contracts {
+        for phase in &mut contract.phases {
+            phase.limit = Duration::from_secs(1000);
+        }
+    }
+    let mut nodes = Nodes::start(&vm);
+    while phases(&nodes.source, 1).is_empty() {
+        std::thread::yield_now();
+    }
+    nodes.source.cancel.cancel();
+    let error = nodes.source.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::Cancelled);
+    runs_on_source(&vm, &mut nodes).await;
+}
+
+/// A client can find out which resource needs so much time.
+#[async_test]
+async fn inspect_shows_the_resources() {
+    let gate = Arc::new(Gate::default());
+    let vm = vm_with(1).resource(Role::Source, 0, Complete, Behavior::Block(gate.clone()));
+    let nodes = Nodes::start(&vm);
+    let expected = format!("{}: \"finish the I/O of\"", resource_name(0));
+    while !nodes.source.inspect().await.contains(&expected) {
+        std::thread::yield_now();
+    }
+    gate.open();
+    nodes.destination.resume().await.unwrap();
+}

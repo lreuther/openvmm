@@ -114,7 +114,8 @@ fn code(reason: Reason) -> Code {
         | Reason::PeerTimeout
         | Reason::GuestInitiated
         | Reason::GuestMemoryAccess
-        | Reason::NotConverged => Code::Aborted,
+        | Reason::NotConverged
+        | Reason::PreparationTimeout => Code::Aborted,
         Reason::ResourceUnavailable
         | Reason::RestoreFailed
         | Reason::DeviceSetupFailed
@@ -600,6 +601,9 @@ pub(super) struct Attempt {
     vm_is_gone: bool,
     /// The VM could not run on this node.
     resume_failed: bool,
+    /// The VM cannot continue on the source, although the source was not ready for the
+    /// ownership transfer.
+    cannot_return: bool,
     /// The worker did not stop. This process is not usable any more.
     stop_error: Option<MigrationError>,
     /// Set if the VM can run on the destination before all of its memory has arrived.
@@ -633,6 +637,7 @@ impl Attempt {
             ended_by: None,
             vm_is_gone: false,
             resume_failed: false,
+            cannot_return: false,
             stop_error: None,
             post_copy_start: None,
             waiters: BTreeMap::new(),
@@ -986,6 +991,11 @@ impl Attempt {
                 self.status.ownership_transfer_ready = true;
                 Kind::OwnershipTransferReady
             }
+            // The end of the transfer follows, and describes the reason.
+            MigrationEventKind::VmCannotReturn => {
+                self.cannot_return = true;
+                return None;
+            }
             MigrationEventKind::TransferEnded(result) => {
                 self.transfer_ended_with(result, time);
                 return None;
@@ -1062,8 +1072,8 @@ impl Attempt {
             self.set_error(error);
         }
         self.status.result = outcome as i32;
-        let waits =
-            error.is_none() || self.role == Role::Source && self.status.ownership_transfer_ready;
+        let decided_by_client = self.status.ownership_transfer_ready || self.cannot_return;
+        let waits = error.is_none() || self.role == Role::Source && decided_by_client;
         if waits {
             self.status.phase = match self.resuming {
                 true => Phase::Finalizing,
@@ -1738,16 +1748,29 @@ mod tests {
         assert!(before.check_accepts(Action::Resume).is_err());
 
         let after = source_waits(ended(Reason::ConnectionLost, None));
-        assert_eq!(after.phase(), Phase::AwaitingFinalize);
-        for attempt in [&before, &after] {
+        // The VM cannot continue without its external resources, so the client decides.
+        let cannot_return = attempt(
+            Role::Source,
+            [
+                update(Event::SetupDone),
+                update(Event::BlackoutStarted),
+                update(Event::VmCannotReturn),
+                ended(Reason::ConnectionLost, None),
+            ],
+        );
+        assert!(!cannot_return.status.ownership_transfer_ready);
+        for attempt in [&after, &cannot_return] {
+            assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
+            attempt.check_accepts(Action::Resume).unwrap();
+            attempt.check_accepts(Action::Stop).unwrap();
+        }
+        for attempt in [&before, &after, &cannot_return] {
             assert_eq!(attempt.status.result(), Outcome::Failed);
             assert_eq!(
                 reason(attempt),
                 Some(vmservice::MigrationErrorReason::ConnectionLost)
             );
         }
-        after.check_accepts(Action::Resume).unwrap();
-        after.check_accepts(Action::Stop).unwrap();
     }
 
     #[test]

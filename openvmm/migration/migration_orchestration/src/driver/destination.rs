@@ -13,6 +13,7 @@ use super::link::link;
 use crate::clock::ClockComparison;
 use crate::clock::HostTime;
 use crate::decision::Outcome;
+use crate::decision::Participants;
 use crate::decision::destination::Destination;
 use crate::decision::destination::DestinationAction;
 use crate::decision::destination::DestinationEvent;
@@ -76,6 +77,8 @@ use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
 use std::time::Duration;
+use vmcore::migration::MAX_FINGERPRINT;
+use vmcore::migration::ResourceFingerprint;
 
 /// How long the operations of the units can take after a failure. Afterwards,
 /// the VM ends anyway.
@@ -110,6 +113,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         ram,
         guest_memory,
         units,
+        resources,
         closable_memory,
         ..
     } = vm;
@@ -128,7 +132,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         timeline: Timeline::default(),
         clocks: Default::default(),
         guest_memory: guest_memory.clone(),
-        description,
+        description: Mutex::new(description),
         ram,
         verify_pages: request.verify_received_pages,
         post_copy,
@@ -139,20 +143,32 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         comparison: Default::default(),
         required_features: Default::default(),
         positions: Default::default(),
+        resource_positions: Default::default(),
         channels: Default::default(),
         handover: Default::default(),
         blackout: Default::default(),
         error: Default::default(),
+        still_open: Default::default(),
     };
-    let mut core = Destination::new(units.len());
     let (reports, mut unit_reports) = mesh::channel();
-    let names = units.iter().map(|unit| unit.name.clone()).collect();
-    let tasks = DestinationTasks::new(&destination.session, &destination.timeline, reports, names);
+    let session = &destination.session;
+    let timeline = &destination.timeline;
+    let tasks = DestinationTasks::new(session, timeline, reports, &units, resources);
+    let participants = Participants {
+        units: units.len(),
+        resources: tasks.resources(),
+    };
+    let mut core = Destination::new(participants);
     let mut units = Some(units);
     let mut unit_tasks = UnitTasks::new();
     let mut limits = Limits::new(&destination.session);
     let mut operations = Operations::new();
-    operations.start(destination.connect(request.migration_id, request.backend, guest_memory));
+    operations.start(async {
+        destination.description.lock().resources = tasks.describe_resources().await?;
+        destination
+            .connect(request.migration_id, request.backend, guest_memory)
+            .await
+    });
     let mut outbox = None;
     let mut transferred = false;
     let mut vm_is_gone = false;
@@ -181,6 +197,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 Report::UnitTimeout(error) => {
                     destination.unit_failed(error, DestinationEvent::UnitTimeout)
+                }
+                Report::ResourcesReopened | Report::ReopenFailed(_) => {
+                    unreachable!("only the source does this")
                 }
             },
             // The last page can arrive directly before the connection is lost.
@@ -223,6 +242,12 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     continue;
                 }
                 Ok(OwnerEvent::Resume(rpc)) => {
+                    if core.is_closing() && resume.is_none() {
+                        // The client could not know the failure. It learns the reason as if the
+                        // request had arrived earlier.
+                        resume = Some(rpc);
+                        continue;
+                    }
                     if !core.accepts_resume() {
                         rpc.complete(Err(not_waiting(Role::Destination)));
                         continue;
@@ -332,6 +357,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 }
                 DestinationAction::Abort => {
                     operations.clear();
+                    limits.setup_done();
                     outbox = None;
                     let error = destination.error.get();
                     // Whatever the reason is, the source must not continue the VM.
@@ -387,9 +413,21 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                         let unit = units[index].take().expect("each unit is matched once");
                         unit_tasks.start(tasks.run(index, unit, position, channel));
                     }
+                    for index in 0..participants.resources {
+                        unit_tasks.start(tasks.run_resource(index));
+                    }
                 }
                 DestinationAction::AllowRestore => tasks.memory_complete.open(),
-                DestinationAction::SourceIsReady => tasks.source_ready.open(),
+                DestinationAction::SourceIsReady => {
+                    let fingerprints =
+                        std::mem::take(&mut destination.handover.lock().fingerprints);
+                    let positions = destination.resource_positions.lock().clone();
+                    for (index, fingerprint) in positions.into_iter().zip(fingerprints) {
+                        let fingerprint = ResourceFingerprint::new(fingerprint);
+                        tasks.set_fingerprint(index, fingerprint.expect("checked before"));
+                    }
+                    tasks.source_ready.open();
+                }
                 DestinationAction::AllowAttach => tasks.resumed.open(),
                 DestinationAction::ReportProcessorsCanStart => operations.start(async {
                     destination.session.processors_can_start().await?;
@@ -420,8 +458,14 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     tracing::warn!(pages, requested, "the missing pages will not arrive");
                     gave_up = Some(receiver.give_up());
                 }
-                DestinationAction::Finish(outcome) => destination.finish(outcome),
+                DestinationAction::Finish(outcome) => {
+                    if destination.still_open.lock().is_empty() {
+                        destination.finish(outcome);
+                    }
+                }
                 DestinationAction::Complete => {
+                    tasks.migration_ended.open();
+                    let tasks = &tasks;
                     let sent = outbox.as_ref().map(|outbox| outbox.settled());
                     let receiver = page_receiver.as_ref();
                     let limit = match receiver.is_some_and(|r| r.missing_at_start() != 0) {
@@ -434,10 +478,16 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                             let mut limit = CancelContext::new().with_timeout(limit);
                             let _ = limit.until_cancelled(sent).await;
                         }
+                        let mut limit = CancelContext::new().with_timeout(UNITS_TIMEOUT);
+                        if limit.until_cancelled(tasks.all_left()).await.is_err() {
+                            tracing::error!("a part of the VM does not notice the end");
+                        }
                         Ok(Completed::Event(DestinationEvent::Completed))
                     });
                 }
                 DestinationAction::End => {
+                    // Until now, the VM could end, and this node had to close all of them.
+                    tasks.give_back_resources().await;
                     drop((operations, unit_tasks));
                     drop(tasks);
                     // All pages are present.
@@ -449,29 +499,54 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     session.close().await;
                     return;
                 }
-                DestinationAction::EndWorker => {
+                DestinationAction::Close => {
                     tasks.end();
-                    if let Some(gave_up) = gave_up.take() {
-                        // Until then, a unit can wait for a page.
-                        let ended = CancelContext::new()
-                            .with_timeout(GIVE_UP_TIMEOUT)
-                            .until_cancelled(gave_up)
-                            .await;
-                        if ended.is_err() {
-                            tracing::error!("accesses to lost guest memory do not end");
+                    let gave_up = gave_up.take();
+                    // Without this, no task did start.
+                    let tasks_exist = units.is_none();
+                    let tasks = &tasks;
+                    let still_open = &destination.still_open;
+                    operations.start(async move {
+                        if let Some(gave_up) = gave_up {
+                            // Until then, a unit can wait for a page.
+                            let ended = CancelContext::new()
+                                .with_timeout(GIVE_UP_TIMEOUT)
+                                .until_cancelled(gave_up)
+                                .await;
+                            if ended.is_err() {
+                                tracing::error!("accesses to lost guest memory do not end");
+                            }
                         }
-                    }
-                    let ended = CancelContext::new()
-                        .with_timeout(UNITS_TIMEOUT)
-                        .until_cancelled(unit_tasks.ended())
-                        .await;
-                    if ended.is_err() {
-                        tracing::error!("a state unit does not answer any more");
+                        if tasks_exist {
+                            let ended = CancelContext::new()
+                                .with_timeout(UNITS_TIMEOUT)
+                                .until_cancelled(tasks.all_returned())
+                                .await;
+                            if ended.is_err() {
+                                tracing::error!("a state unit does not answer any more");
+                            }
+                            *still_open.lock() = tasks.close_resources(ended.is_ok()).await;
+                        }
+                        Ok(Completed::Event(DestinationEvent::Closed))
+                    });
+                }
+                DestinationAction::EndWorker => {
+                    let mut error = destination.error.get();
+                    let still_open = std::mem::take(&mut *destination.still_open.lock());
+                    if !still_open.is_empty() {
+                        // The other node must not use them. The controller learns of the end of
+                        // the attempt only from the end of the worker.
+                        session.disconnect_controller();
+                        drop(resume.take());
+                        error.items.extend(still_open);
+                        tracing::error!(
+                            error = &error as &dyn std::error::Error,
+                            "external resources can still be in use"
+                        );
                     }
                     session.attempt_ended(MigrationEventKind::WorkerEnds {
                         processors_ran: tasks.processors_ran(),
                     });
-                    let error = destination.error.get();
                     if core.result() == Some(Outcome::Succeeded) {
                         // The controller learns of any other failure from the
                         // result of the transfer.
@@ -536,7 +611,8 @@ struct DestinationIo {
     timeline: Timeline,
     clocks: Mutex<ClockComparison>,
     guest_memory: GuestMemory,
-    description: VmDescription,
+    /// Contains the external resources before the nodes are connected.
+    description: Mutex<VmDescription>,
     ram: Vec<MemoryRange>,
     verify_pages: bool,
     /// Whether the VM can run before all of its memory has arrived.
@@ -552,11 +628,15 @@ struct DestinationIo {
     required_features: Mutex<Vec<u32>>,
     /// The position of each unit of the source in the units of this node.
     positions: Mutex<Vec<usize>>,
+    /// The position of each external resource of the source in the ones of this node.
+    resource_positions: Mutex<Vec<usize>>,
     channels: Mutex<Option<DataChannels>>,
     /// What the source said about the VM when it was ready.
     handover: Mutex<OwnershipTransferReady>,
     blackout: Mutex<Option<BlackoutTime>>,
     error: FirstError,
+    /// The external resources that could not be closed after a failure.
+    still_open: Mutex<Vec<MigrationErrorItem>>,
 }
 
 impl DestinationIo {
@@ -645,10 +725,14 @@ impl DestinationIo {
                 (FromSource::Offer { complete }, error)
             }
             ControlMessage::Description(description) => {
-                let comparison = description.compare(&self.description, &self.post_copy);
-                let positions = description.match_units(&self.description);
-                let equal = comparison.differences.is_empty() && positions.is_some();
+                let own = self.description.lock();
+                let comparison = description.compare(&own, &self.post_copy);
+                let positions = description.match_units(&own);
+                let resources = description.match_resources(&own);
+                let equal =
+                    comparison.differences.is_empty() && positions.is_some() && resources.is_some();
                 *self.positions.lock() = positions.unwrap_or_default();
+                *self.resource_positions.lock() = resources.unwrap_or_default();
                 let error = (!equal).then(|| different_vms(comparison.clone()));
                 *self.comparison.lock() = comparison;
                 *self.required_features.lock() = description.required_features;
@@ -665,12 +749,21 @@ impl DestinationIo {
                     return invalid(format!("the required feature {feature} is not selected"));
                 }
                 let post_copy = required.contains(&POST_COPY);
-                if channels != data_channels(self.description.units.len(), post_copy) {
+                if channels != data_channels(self.description.lock().units.len(), post_copy) {
                     return invalid(format!("{} channels do not match", channels.len()));
                 }
                 (FromSource::Selection, None)
             }
             ControlMessage::OwnershipTransferReady(handover) => {
+                let expected = self.resource_positions.lock().len();
+                let fingerprints = &handover.fingerprints;
+                if fingerprints.len() != expected {
+                    let count = fingerprints.len();
+                    return invalid(format!("{count} fingerprints for {expected} resources"));
+                }
+                if fingerprints.iter().any(|f| f.len() > MAX_FINGERPRINT) {
+                    return invalid("a fingerprint is too long".into());
+                }
                 let running = handover.running;
                 *self.handover.lock() = handover;
                 (FromSource::OwnershipTransferReady { running }, None)
@@ -706,7 +799,7 @@ impl DestinationIo {
             let memory = memory.expect("the feature is supported").close().await?;
             *self.closed_memory.lock() = Some(memory);
         }
-        let units = self.description.units.len();
+        let units = self.description.lock().units.len();
         let channels = self.session.open_data(units, post_copy).await?;
         *self.channels.lock() = Some(channels);
         Ok(Completed::Event(DestinationEvent::ChannelsOpen))

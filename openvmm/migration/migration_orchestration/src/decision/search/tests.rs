@@ -287,6 +287,112 @@ fn mistakes_of_post_copy_are_found() {
     });
 }
 
+/// The device has an external resource. It moves from one node to the other.
+const RESOURCE: Limits = Limits {
+    resource: true,
+    ..Limits::NONE
+};
+
+#[test]
+fn resource_without_a_failure() {
+    for paused in [false, true] {
+        for memory in [Transfer::Once, Transfer::Passes, Transfer::PostCopy] {
+            explore_equal(&Limits {
+                paused,
+                memory,
+                ..RESOURCE
+            });
+        }
+    }
+}
+
+fn resource_and_failure(kinds: &'static [Failure]) {
+    explore_equal(&Limits {
+        failures: 1,
+        kinds,
+        client_can_stop: true,
+        halts: true,
+        ..RESOURCE
+    });
+}
+
+failure_tests! {
+    resource_and_failure,
+    resource_and_failed_connection: [Connection],
+    resource_and_failed_transfer: [Transfer],
+    resource_and_failed_unit: [Unit],
+    resource_and_failed_worker: [Worker],
+    failed_resource: [Resource],
+}
+
+/// The second failure can prevent that the VM returns to the source.
+fn resource_and_two_failures(kinds: &'static [Failure]) {
+    explore_equal(&Limits {
+        failures: 2,
+        kinds,
+        ..RESOURCE
+    });
+}
+
+failure_tests! {
+    resource_and_two_failures,
+    failed_resource_and_connection: [Resource, Connection],
+    failed_resource_and_transfer: [Resource, Transfer],
+    failed_resource_and_unit: [Resource, Unit],
+}
+
+#[test]
+fn failed_resource_and_cancellation() {
+    explore_equal(&Limits {
+        failures: 1,
+        kinds: &[Failure::Resource],
+        cancellations: 1,
+        client_can_stop: true,
+        ..RESOURCE
+    });
+}
+
+#[test]
+fn failed_resource_and_removed_vm() {
+    explore_equal(&Limits {
+        failures: 1,
+        kinds: &[Failure::Resource],
+        teardowns: 1,
+        ..RESOURCE
+    });
+}
+
+#[test]
+fn failed_resource_of_post_copy() {
+    explore_equal(&Limits {
+        failures: 1,
+        kinds: &[Failure::Resource, Failure::Unit],
+        memory: Transfer::PostCopy,
+        ..RESOURCE
+    });
+}
+
+#[test]
+fn mistakes_with_a_resource_are_found() {
+    for (mistake, failures) in [
+        (Mistake::AttachesEarly, 0),
+        (Mistake::UndoesEarly, 1),
+        (Mistake::ReleasesEarly, 0),
+        (Mistake::IgnoresOldWrites, 0),
+        (Mistake::StartsWithoutResource, 1),
+        (Mistake::ClosesEarly, 1),
+        (Mistake::ReportsBeforeClosing, 1),
+    ] {
+        let limits = Limits {
+            failures,
+            ..RESOURCE
+        };
+        let result = explore([Pair::new(Setup::Equal, &limits, Some(mistake))]);
+        let violation = result.expect_err(&format!("{mistake:?} is not found"));
+        tracing::info!(?mistake, ?violation, "found");
+    }
+}
+
 #[test]
 fn passes_and_removed_vm() {
     explore_equal(&Limits {
@@ -374,6 +480,11 @@ fn transitions_are_the_specified_ones() {
         Limits {
             memory: Transfer::Once,
             ..PREPARED_PASSES
+        },
+        Limits {
+            failures: 2,
+            kinds: &[Failure::Resource, Failure::Transfer],
+            ..RESOURCE
         },
     ];
     let any_setup = any_setup.iter().map(|limits| (&SETUPS[..], limits));
@@ -476,7 +587,11 @@ source Blackout AllReleased Ready
 source Ready RestoreComplete Waiting
 source Waiting BlackoutEnded =
 source Waiting Resume Returning
+source Returning ResourcesReopened =
+source Returning ReopenFailed Waiting
 source Returning AllReturned Cleanup
+source Recovering ResourcesReopened =
+source Recovering ReopenFailed Waiting
 source Recovering AllReturned Cleanup
 source Cleanup CleanedUp Ended
 
@@ -495,10 +610,11 @@ destination Transfer AllAttached Running
 destination Transfer Acknowledged Running
 destination Running AllStarted =
 destination Running Completed Ended
-destination Transfer UnitFailed Ended
-destination Transfer UnitTimeout Ended
-destination Running UnitFailed Ended
+destination Transfer UnitFailed Closing
+destination Transfer UnitTimeout Closing
+destination Running UnitFailed Closing
 destination Running UnitTimeout =
+destination Closing Closed Ended
 ";
 
 /// The states and the events of each group that can occur together.
@@ -564,12 +680,12 @@ const EXPECTED_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
         &["BlackoutEnded"],
         "=",
     ),
-    ("destination", &["Transfer"], &["VmGone"], "Ended"),
+    ("destination", &["Transfer"], &["VmGone"], "Closing"),
     (
         "destination",
         &["Protocol", "Compare", "Select", "Open", "Transfer"],
         &["Failed", "Cancelled"],
-        "Ended",
+        "Closing",
     ),
     (
         "destination",
@@ -598,8 +714,8 @@ source Ready AllPagesPresent Waiting
 source Ready Cancelled =
 source Ready PagesLost Waiting
 
-destination Open CancellationRequest Ended
-destination Transfer CancellationRequest Ended
+destination Open CancellationRequest Closing
+destination Transfer CancellationRequest Closing
 destination Transfer CancellationRequest =
 destination Transfer MapComplete =
 destination Transfer UnitTimeout =
@@ -615,12 +731,7 @@ const EXPECTED_POST_COPY_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
         &["PassFitsPostCopy", "PassPostCopy", "MapSent"],
         "=",
     ),
-    (
-        "destination",
-        &["Running"],
-        &["Failed", "UnitFailed", "VmGone"],
-        "Lost",
-    ),
+    ("destination", &["Running"], &["Failed"], "Closing"),
 ];
 
 fn expected_transitions(rows: &str, groups: &[(&str, &[&str], &[&str], &str)]) -> BTreeSet<String> {

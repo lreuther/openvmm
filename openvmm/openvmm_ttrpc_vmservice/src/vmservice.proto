@@ -1753,6 +1753,9 @@ enum MigrationErrorReason {
     // chose to end the attempt instead of a long blackout. The items name the limit
     // that was reached, the memory that is left, and the estimated time for it.
     MIGRATION_ERROR_REASON_NOT_CONVERGED = 18;
+    // A part of the VM was not ready to stop in time. The item names it. The VM
+    // continues on the source.
+    MIGRATION_ERROR_REASON_PREPARATION_TIMEOUT = 19;
     // The VM ran on the destination before all of its memory had arrived, and the rest
     // cannot arrive any more. The VM is lost: neither node can continue it. The items
     // name the cause.

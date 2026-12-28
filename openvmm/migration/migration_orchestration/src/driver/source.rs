@@ -12,6 +12,7 @@ use super::link::link;
 use crate::clock::CLOCK_REQUESTS;
 use crate::clock::HostTime;
 use crate::decision::Outcome;
+use crate::decision::Participants;
 use crate::decision::source::FromDestination;
 use crate::decision::source::Preparation;
 use crate::decision::source::Source;
@@ -24,11 +25,13 @@ use crate::protocol::ClockReply;
 use crate::protocol::ClockRequest;
 use crate::protocol::ControlMessage;
 use crate::protocol::DestinationBlackoutEnded;
+use crate::protocol::EXTERNAL_RESOURCES;
 use crate::protocol::MessageSet;
 use crate::protocol::OwnershipTransferReady;
 use crate::protocol::POST_COPY;
 use crate::protocol::PROTOCOL;
 use crate::protocol::ReplyError;
+use crate::protocol::ResourceDescription;
 use crate::protocol::Selection;
 use crate::protocol::VmDescription;
 use crate::session::CHANNELS_STEP;
@@ -91,12 +94,18 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         // The memory of this VM does not change, so nothing would have to be missing.
         policy.not_ready_action = NotReadyAction::StartBlackout;
     }
-    let features = post_copy.then_some(POST_COPY).into_iter().collect();
+    let features = [
+        (post_copy, POST_COPY),
+        (!vm.resources.is_empty(), EXTERNAL_RESOURCES),
+    ];
+    let features = features.into_iter().filter(|(used, _)| *used);
+    let features = features.map(|(_, feature)| feature).collect();
     let description = VmDescription::new(&vm, request.settings.clone(), features);
     let Vm {
         ram,
         guest_memory,
         units,
+        resources,
         running,
         memory_tracking,
         ..
@@ -110,6 +119,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         owner,
         timeline: Timeline::default(),
         description,
+        resources: Default::default(),
         ram,
         guest_memory: guest_memory.clone(),
         running,
@@ -120,6 +130,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         message_types: Default::default(),
         units: Default::default(),
         error: Default::default(),
+        reopen_error: Default::default(),
     };
     let memory = MemorySource::new(
         &source.session,
@@ -130,11 +141,19 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         policy,
         request.memory_walkers,
     );
-    // PHASE 3: units can need a preparation.
-    let mut core = Source::new(units.len(), policy.max_passes != 0, Preparation::Done);
     let (reports, mut unit_reports) = mesh::channel();
-    let names = units.iter().map(|unit| unit.name.clone()).collect();
-    let tasks = SourceTasks::new(&source.session, &source.timeline, reports, names, running);
+    let session = &source.session;
+    let timeline = &source.timeline;
+    let tasks = SourceTasks::new(session, timeline, reports, &units, resources, running);
+    let participants = Participants {
+        units: units.len(),
+        resources: tasks.resources(),
+    };
+    let preparation = match tasks.needs_preparation() {
+        true => Preparation::Necessary,
+        false => Preparation::Done,
+    };
+    let mut core = Source::new(participants, policy.max_passes != 0, preparation);
     let mut unit_tasks = UnitTasks::new();
     for (index, unit) in units.into_iter().enumerate() {
         unit_tasks.start(tasks.run(index, unit, {
@@ -142,9 +161,19 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             move || source.unit_channel(index)
         }));
     }
+    for index in 0..participants.resources {
+        unit_tasks.start(tasks.run_resource(index));
+    }
     let mut limits = Limits::new(&source.session);
     let mut operations = Operations::new();
-    operations.start(source.connect(request.migration_id, request.backend, guest_memory));
+    operations.start(async {
+        // This can block, for example on a network file system.
+        let resources = tasks.describe_resources().await?;
+        *source.resources.lock() = resources;
+        source
+            .connect(request.migration_id, request.backend, guest_memory)
+            .await
+    });
     let mut outbox = None;
     let mut transferred = false;
     // The destination asks for the clock after the selection.
@@ -165,6 +194,15 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 Report::TransferFailed(error)
                 | Report::UnitFailed(error)
                 | Report::UnitTimeout(error) => source.failed(error),
+                Report::ResourcesReopened => Completed::Event(SourceEvent::ResourcesReopened),
+                Report::ReopenFailed(error) => {
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "the VM cannot continue on the source"
+                    );
+                    *source.reopen_error.lock() = Some(error);
+                    Completed::Event(SourceEvent::ReopenFailed)
+                }
             },
             result = operations.next().fuse() => match result {
                 Ok(completed) => completed,
@@ -296,7 +334,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             match action {
                 SourceAction::Send(message) => {
                     let outbox = outbox.as_ref().expect("the nodes are connected");
-                    outbox.send(source.message(message));
+                    outbox.send(source.message(message, || tasks.fingerprints()));
                 }
                 // The tasks of the units end their operations first.
                 SourceAction::Abort => {
@@ -345,7 +383,13 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                         .start(async move { Ok(Completed::Event(memory.pass(paced).await?)) });
                 }
                 SourceAction::EndPass => memory.end_pass(),
-                SourceAction::Prepare => unreachable!("no unit needs a preparation"),
+                SourceAction::Prepare => {
+                    tasks.prepare_allowed.open();
+                    operations.start(async {
+                        tasks.all_prepared().await;
+                        Ok(Completed::Event(SourceEvent::Prepared))
+                    });
+                }
                 SourceAction::ReportNotConverged => source.error.record(memory.not_converged()),
                 SourceAction::AllowStop => {
                     end_of_passes = None;
@@ -353,20 +397,24 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     tasks.stop_allowed.open();
                 }
                 SourceAction::CheckGuest => operations.start(source.check_guest()),
-                SourceAction::SendMemory { post_copy: true } => {
-                    operations
-                        .start(async { Ok(Completed::Event(memory.send_missing_list().await?)) });
+                SourceAction::SendMemory { post_copy } => {
+                    tasks.units_stopped.open();
+                    match post_copy {
+                        true => operations.start(async {
+                            Ok(Completed::Event(memory.send_missing_list().await?))
+                        }),
+                        false => operations.start(async {
+                            let verify = request.verify_memory_checksums;
+                            memory
+                                .final_pass(verify.then_some(&tasks.state_saved))
+                                .await?;
+                            tasks.all_sent().await;
+                            // All units have saved their state.
+                            memory.check_late_changes().await;
+                            Ok(Completed::Transferred)
+                        }),
+                    }
                 }
-                SourceAction::SendMemory { post_copy: false } => operations.start(async {
-                    let verify = request.verify_memory_checksums;
-                    memory
-                        .final_pass(verify.then_some(&tasks.state_saved))
-                        .await?;
-                    tasks.all_sent().await;
-                    // All units have saved their state.
-                    memory.check_late_changes().await;
-                    Ok(Completed::Transferred)
-                }),
                 SourceAction::ReportPostCopyStarted => {
                     let pages = memory.missing_pages().pages;
                     session.post_copy_started(pages, memory.missing_pages_query());
@@ -381,9 +429,16 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::AllowRelease => tasks.state_saved.open(),
                 SourceAction::Finish(outcome) => {
+                    if source.reopen_error.lock().is_some() {
+                        session.event(MigrationEventKind::VmCannotReturn);
+                    }
                     source.finish(outcome, core.is_post_copy() && handed_over);
                 }
-                SourceAction::Undo => {
+                SourceAction::ReopenResources => operations.start(async {
+                    tasks.reopen_resources().await;
+                    Ok(Completed::Nothing)
+                }),
+                SourceAction::StartUnits => {
                     memory.vm_returns();
                     tasks.end(Return::Original);
                 }
@@ -396,11 +451,14 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     let rpc = resume.take().expect("the client waits");
                     rpc.complete(match tasks.usable() {
                         true => Ok(()),
-                        false => Err(session.local(
-                            MigrationErrorReason::Internal,
-                            "the VM cannot continue on this node",
-                        )),
+                        false => Err(cannot_continue(session)),
                     });
+                }
+                SourceAction::RejectResume => {
+                    let rpc = resume.take().expect("the client waits");
+                    // Without this error, the VM ends.
+                    let error = source.reopen_error.lock().clone();
+                    rpc.complete(Err(error.unwrap_or_else(|| cannot_continue(session))));
                 }
                 SourceAction::CleanUp => {
                     end_of_passes = None;
@@ -430,6 +488,11 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             wait => wait.map(step_name),
         });
     }
+}
+
+fn cannot_continue(session: &Session) -> MigrationError {
+    let message = "the VM cannot continue on this node";
+    session.local(MigrationErrorReason::Internal, message)
 }
 
 /// Completes at a point in time, if there is one.
@@ -467,7 +530,10 @@ struct SourceIo {
     session: Session,
     timeline: Timeline,
     owner: mesh::Sender<OwnerRequest>,
+    /// Without the external resources.
     description: VmDescription,
+    /// The external resources, before the nodes are connected.
+    resources: Mutex<Vec<ResourceDescription>>,
     ram: Vec<MemoryRange>,
     guest_memory: GuestMemory,
     /// Whether the VM ran before the migration.
@@ -482,6 +548,8 @@ struct SourceIo {
     /// The channels, until somebody uses them.
     units: Mutex<Vec<Option<Channel>>>,
     error: FirstError,
+    /// Why the VM cannot continue on this node, after the last try.
+    reopen_error: Mutex<Option<MigrationError>>,
 }
 
 impl SourceIo {
@@ -559,9 +627,16 @@ impl SourceIo {
         })
     }
 
-    fn message(&self, message: ToDestination) -> ControlMessage {
+    fn message(
+        &self,
+        message: ToDestination,
+        fingerprints: impl FnOnce() -> Vec<Vec<u8>>,
+    ) -> ControlMessage {
         match message {
-            ToDestination::Description => ControlMessage::Description(self.description.clone()),
+            ToDestination::Description => ControlMessage::Description(VmDescription {
+                resources: self.resources.lock().clone(),
+                ..self.description.clone()
+            }),
             ToDestination::Selection => ControlMessage::Selection(Selection {
                 features: self.description.required_features.clone(),
                 channels: data_channels(
@@ -575,6 +650,7 @@ impl SourceIo {
                     running: self.running,
                     stopped: *self.stopped.lock(),
                     blackout_warning_ms: self.blackout_warning.as_millis() as u64,
+                    fingerprints: fingerprints(),
                 })
             }
         }
@@ -655,6 +731,10 @@ impl SourceIo {
                 } else if could_run && !knows {
                     let text = "this node does not know whether the VM ran there";
                     error = error.with(MigrationErrorItem::new("destination", text));
+                }
+                // The client has to know why no node runs the VM.
+                if let Some(reopen_error) = &*self.reopen_error.lock() {
+                    error.items.extend(reopen_error.items.iter().cloned());
                 }
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,

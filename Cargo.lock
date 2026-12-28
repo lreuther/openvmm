@@ -5117,6 +5117,8 @@ dependencies = [
 name = "migration_orchestration"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "futures",
  "guestmem",
  "inspect",

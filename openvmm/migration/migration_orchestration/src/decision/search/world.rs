@@ -4,11 +4,13 @@
 //! Two nodes, their connection, the controller of the destination, and a client
 //! that wants to move the VM.
 //!
-//! The VM has two units: a device, and the processors, which depend on it.
+//! The VM has two units: a device, and the processors, which depend on it. The device can
+//! have an external resource, for example a disk. A write is in progress when the VM stops.
 
 use super::Step;
 use super::World;
 use crate::decision::Outcome;
+use crate::decision::Participants;
 use crate::decision::destination::Destination;
 use crate::decision::destination::DestinationAction;
 use crate::decision::destination::DestinationEvent;
@@ -58,7 +60,7 @@ pub enum Mistake {
     IgnoresGuest,
     /// The units are restored before the memory is complete.
     RestoresEarly,
-    /// The undo does not wait for the end of the operations.
+    /// The source starts the units before the operations of the transfer have ended.
     UndoesEarly,
     /// The processors start before the controller knows it.
     StartsWithoutAcknowledgement,
@@ -78,6 +80,16 @@ pub enum Mistake {
     CancelsWithoutAsking,
     /// The attempt ends if the missing pages need too long.
     LimitsTheMissingPages,
+    /// The source closes the resource as soon as the units may stop.
+    ReleasesEarly,
+    /// The source closes the resource while a write is in progress.
+    IgnoresOldWrites,
+    /// The source starts the units before the resource is open again.
+    StartsWithoutResource,
+    /// The destination closes the resource before the units have stopped.
+    ClosesEarly,
+    /// The client learns of a failure while the resource is still open.
+    ReportsBeforeClosing,
 }
 
 /// How the source sends the memory.
@@ -98,6 +110,8 @@ pub enum Failure {
     /// An operation that does not belong to a unit.
     Transfer,
     Unit,
+    /// The resource cannot be opened or closed.
+    Resource,
     /// The process of a worker terminates.
     Worker,
 }
@@ -114,6 +128,8 @@ pub struct Limits {
     /// The reports of a worker can be lost if its process terminates.
     pub loses_reports: bool,
     pub paused: bool,
+    /// The device has an external resource.
+    pub resource: bool,
     /// The client can stop the destination instead of running the VM there.
     pub client_can_stop: bool,
     /// The guest can change its power state.
@@ -135,12 +151,14 @@ impl Limits {
             Failure::Connection,
             Failure::Transfer,
             Failure::Unit,
+            Failure::Resource,
             Failure::Worker,
         ],
         cancellations: 0,
         teardowns: 0,
         loses_reports: false,
         paused: false,
+        resource: false,
         client_can_stop: false,
         halts: false,
         memory: Transfer::Once,
@@ -322,6 +340,50 @@ struct Unit {
     running: bool,
 }
 
+impl Unit {
+    fn uses_resource(&self) -> bool {
+        let starts = match self.operation {
+            Operation::Start => true,
+            Operation::WaitsForPage => self.stage == Stage::Attached,
+            Operation::None | Operation::Stop | Operation::Failed => false,
+        };
+        self.running || starts
+    }
+}
+
+/// The resource of the device on a node.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+enum Resource {
+    /// The device has none.
+    None,
+    Closed,
+    /// Nobody tries to open it again.
+    CannotOpen,
+    Opening,
+    Open,
+    Closing,
+}
+
+impl Resource {
+    /// Whether the other node must not use it.
+    fn is_used(self) -> bool {
+        matches!(self, Self::Opening | Self::Open | Self::Closing)
+    }
+
+    /// Whether the units can run.
+    fn is_usable(self) -> bool {
+        matches!(self, Self::None | Self::Open)
+    }
+
+    /// The state after the end of the process.
+    fn without_process(self) -> Self {
+        match self {
+            Self::None => Self::None,
+            _ => Self::Closed,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 enum Life {
     Alive,
@@ -365,14 +427,27 @@ enum Memory {
     Complete,
 }
 
+/// What the tasks of the source report, in this order.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+enum Report {
+    /// A step that all tasks did. The reports of single tasks have no effect.
+    Step(UnitStep),
+    ResourcesReopened,
+    ReopenFailed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SourceNode {
     core: Source,
     life: Life,
     waiting: Events,
-    /// The steps that all units did. The reports of single units have no effect.
-    reports: Queue<UnitStep>,
+    /// What the tasks report.
+    reports: Queue<Report>,
     units: [Unit; UNITS],
+    resource: Resource,
+    /// A write of the guest is in progress.
+    writes: bool,
+    reopens: bool,
     opens: bool,
     stop_allowed: bool,
     release_allowed: bool,
@@ -402,15 +477,20 @@ struct DestinationNode {
     core: Destination,
     life: Life,
     waiting: Events,
+    /// The steps that all tasks did.
     reports: Queue<UnitStep>,
     units: [Unit; UNITS],
+    resource: Resource,
+    writes: bool,
     opens: bool,
     receives: bool,
     restore_allowed: bool,
     source_is_ready: bool,
     resumed: bool,
     start_allowed: bool,
-    ends: bool,
+    /// The units stop, and the resource is closed. The core ignores all other events, so
+    /// they do not exist any more.
+    closes: bool,
     completes: bool,
     connection_is_lost: bool,
     memory: Memory,
@@ -426,6 +506,7 @@ struct DestinationNode {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 enum ToController {
     Succeeded,
+    Failed,
     CanStart,
     Resumed,
     WorkerEnds { ran: bool },
@@ -435,6 +516,7 @@ enum ToController {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct Status {
     succeeded: bool,
+    failed: bool,
     vm_has_run: bool,
     resumed: bool,
     ended: bool,
@@ -520,6 +602,9 @@ impl Hash for Pair {
             bits.add(count.into(), 2);
         }
         bits.add(self.setup as u64, 2);
+        for resource in [source.resource, destination.resource] {
+            bits.add(resource as u64, 3);
+        }
         bits.add(source.life as u64, 2);
         bits.add(destination.life as u64, 2);
         for flag in [
@@ -534,7 +619,11 @@ impl Hash for Pair {
             destination.core.result() == Some(Outcome::Succeeded),
             destination.source_is_ready,
             destination.resumed,
-            destination.ends,
+            destination.closes,
+            source.writes,
+            source.reopens,
+            destination.writes,
+            status.failed,
             status.succeeded,
             status.vm_has_run,
             status.resumed,
@@ -571,13 +660,21 @@ impl Pair {
                 running,
             }; UNITS]
         };
+        let participants = Participants {
+            units: UNITS,
+            resources: limits.resource.into(),
+        };
+        let resource = |state| match limits.resource {
+            true => state,
+            false => Resource::None,
+        };
         Self {
             mistake,
             setup,
             paused: limits.paused,
             source: SourceNode {
                 core: Source::new(
-                    UNITS,
+                    participants,
                     limits.memory != Transfer::Once,
                     match limits.preparation {
                         true => Preparation::Necessary,
@@ -588,6 +685,9 @@ impl Pair {
                 waiting: Events::default(),
                 reports: Queue::default(),
                 units: units(Stage::Original, !limits.paused),
+                resource: resource(Resource::Open),
+                writes: limits.resource && !limits.paused,
+                reopens: false,
                 opens: false,
                 stop_allowed: false,
                 release_allowed: false,
@@ -612,18 +712,20 @@ impl Pair {
                 connection_is_lost: false,
             },
             destination: DestinationNode {
-                core: Destination::new(UNITS),
+                core: Destination::new(participants),
                 life: Life::Alive,
                 waiting: Events::default(),
                 reports: Queue::default(),
                 units: units(Stage::Waiting, false),
+                resource: resource(Resource::Closed),
+                writes: false,
                 opens: false,
                 receives: false,
                 restore_allowed: false,
                 source_is_ready: false,
                 resumed: false,
                 start_allowed: false,
-                ends: false,
+                closes: false,
                 completes: false,
                 connection_is_lost: false,
                 memory: Memory::Incomplete,
@@ -690,6 +792,8 @@ impl Pair {
             source.prepares = false;
             source.limit_was_reached = false;
             source.cleans_up = false;
+            source.reopens = false;
+            source.writes = false;
             source.connection_is_lost = true;
             self.connected = false;
             self.to_source.clear();
@@ -700,10 +804,14 @@ impl Pair {
                 operation: Operation::None,
                 running: false,
             }; UNITS];
+            source.resource = source.resource.without_process();
             source.owner_has_units = false;
             source.tracking = Tracking::Off;
         }
-        if destination.life != Life::Alive || destination.ends {
+        if destination.life != Life::Alive {
+            destination.writes = false;
+        }
+        if destination.life != Life::Alive || destination.closes {
             destination.waiting.clear();
             destination.reports.clear();
             destination.opens = false;
@@ -718,6 +826,8 @@ impl Pair {
                 operation: Operation::None,
                 running: false,
             }; UNITS];
+            destination.resource = destination.resource.without_process();
+            destination.closes = false;
             destination.receives = false;
             destination.restore_allowed = false;
             destination.source_is_ready = false;
@@ -766,10 +876,10 @@ impl Pair {
             event => format!("{event:?}"),
         };
         let state = self.source.core.state();
-        if matches!(event, SourceEvent::Unit(_)) {
-            for _ in 1..UNITS {
+        if let SourceEvent::Unit(step) = event {
+            for _ in 1..participants(step, self.source.resource) {
                 let actions = self.source.core.handle(event);
-                assert!(actions.is_empty(), "only the last unit matters");
+                assert!(actions.is_empty(), "only the last task matters");
             }
         }
         let actions = self.source.core.handle(event);
@@ -833,7 +943,14 @@ impl Pair {
                 SourceAction::Finish(outcome) => {
                     assert!(source.result.replace(outcome).is_none());
                 }
-                SourceAction::Undo => source.returns = Some(false),
+                SourceAction::ReopenResources => {
+                    source.aborted = true;
+                    source.reopens = true;
+                    if self.mistake == Some(Mistake::StartsWithoutResource) {
+                        source.reports.push_back(Report::ResourcesReopened);
+                    }
+                }
+                SourceAction::StartUnits => source.returns = Some(false),
                 SourceAction::StopUnits => source.returns = Some(true),
                 SourceAction::ReturnUnits => {
                     source.owner_has_units = true;
@@ -848,6 +965,10 @@ impl Pair {
                     source.waiting.clear();
                     self.connected = false;
                     self.to_source.clear();
+                }
+                // The client can try again, unless it has removed the VM.
+                SourceAction::RejectResume => {
+                    self.client.resumed_source = self.client.stopped_source;
                 }
                 SourceAction::ReportPeerBlackoutEnded => source.knows_blackout = true,
                 SourceAction::ReportSetupDone
@@ -871,10 +992,10 @@ impl Pair {
             event => format!("{event:?}"),
         };
         let state = self.destination.core.state();
-        if matches!(event, DestinationEvent::Unit(_)) {
-            for _ in 1..UNITS {
+        if let DestinationEvent::Unit(step) = event {
+            for _ in 1..participants(step, self.destination.resource) {
                 let actions = self.destination.core.handle(event);
-                assert!(actions.is_empty(), "only the last unit matters");
+                assert!(actions.is_empty(), "only the last task matters");
             }
         }
         let actions = self.destination.core.handle(event);
@@ -912,13 +1033,10 @@ impl Pair {
                 }
                 DestinationAction::AllowStart => destination.start_allowed = true,
                 DestinationAction::Finish(outcome) => {
-                    destination.cancelled = matches!(
-                        event,
-                        DestinationEvent::Cancelled
-                            | DestinationEvent::Peer(FromSource::CancellationRequest)
-                    );
                     if outcome == Outcome::Succeeded {
                         destination.to_controller.push_back(ToController::Succeeded);
+                    } else if self.mistake != Some(Mistake::ReportsBeforeClosing) {
+                        destination.to_controller.push_back(ToController::Failed);
                     }
                 }
                 DestinationAction::Complete => destination.completes = true,
@@ -928,6 +1046,11 @@ impl Pair {
                     destination.to_controller.push_back(ToController::Resumed);
                 }
                 DestinationAction::Abort => {
+                    destination.cancelled = matches!(
+                        event,
+                        DestinationEvent::Cancelled
+                            | DestinationEvent::Peer(FromSource::CancellationRequest)
+                    );
                     destination.connection_is_lost = true;
                     self.connected = false;
                     self.to_destination.clear();
@@ -935,9 +1058,21 @@ impl Pair {
                 DestinationAction::GiveUp => {
                     destination.gave_up = self.mistake != Some(Mistake::KeepsUnitsWaiting);
                 }
-                DestinationAction::EndWorker => {
-                    destination.ends = true;
+                DestinationAction::Close => {
+                    destination.closes = true;
                     destination.connection_is_lost = true;
+                    self.connected = false;
+                    self.to_destination.clear();
+                    if self.mistake == Some(Mistake::ReportsBeforeClosing) {
+                        destination.to_controller.push_back(ToController::Failed);
+                    }
+                }
+                DestinationAction::EndWorker => {
+                    destination.life = Life::Gone;
+                    if self.mistake != Some(Mistake::HidesWhetherTheVmRan) {
+                        let report = ToController::WorkerEnds { ran: self.ran };
+                        destination.to_controller.push_back(report);
+                    }
                     self.connected = false;
                     self.to_destination.clear();
                 }
@@ -957,9 +1092,11 @@ impl Pair {
         let next = |unit: Unit, report: Option<UnitStep>| {
             Some(self.change(|next| {
                 next.source.units[index] = unit;
-                // The last unit reports its step.
-                let last = other.stage >= unit.stage;
-                next.source.reports.extend(report.filter(|_| last));
+                // The last task reports the step.
+                let last = other.stage >= unit.stage
+                    && (unit.stage != Stage::Released || !source.resource.is_used());
+                let report = report.filter(|_| last).map(Report::Step);
+                next.source.reports.extend(report);
             }))
         };
         let done = |stage, running| Unit {
@@ -1032,7 +1169,8 @@ impl Pair {
         let next = |unit: Unit, report: Option<UnitStep>| {
             Some(self.change(|next| {
                 next.destination.units[index] = unit;
-                let last = other.stage >= unit.stage;
+                let last = other.stage >= unit.stage
+                    && (unit.stage != Stage::Attached || destination.resource.is_usable());
                 next.destination.reports.extend(report.filter(|_| last));
             }))
         };
@@ -1043,7 +1181,11 @@ impl Pair {
         };
         match unit.operation {
             Operation::Start => {
-                return next(done(Stage::Started, true), Some(UnitStep::Started));
+                let next = next(done(Stage::Started, true), Some(UnitStep::Started))?;
+                return Some(next.change(|next| {
+                    next.destination.writes |=
+                        index == DEVICE && destination.resource != Resource::None;
+                }));
             }
             Operation::WaitsForPage if destination.gave_up => {
                 let operation = Operation::Failed;
@@ -1058,7 +1200,7 @@ impl Pair {
             }
             Operation::None | Operation::Stop | Operation::Failed => {}
         }
-        if destination.ends || unit.operation == Operation::Failed || !destination.receives {
+        if destination.closes || unit.operation == Operation::Failed || !destination.receives {
             return None;
         }
         let dependency = |stage| index == DEVICE || other.stage >= stage;
@@ -1084,22 +1226,103 @@ impl Pair {
         }
     }
 
+    /// The next step of the task of the resource of the source.
+    fn source_resource(&self) -> Option<Self> {
+        let source = &self.source;
+        let transfer_ended = source.resource != Resource::Closing
+            && !(source.units.iter()).any(|unit| unit.operation == Operation::Stop);
+        if source.reopens && (transfer_ended || self.has(Mistake::UndoesEarly)) {
+            return Some(self.change(|next| match source.resource {
+                Resource::Closed => next.source.resource = Resource::Opening,
+                Resource::None | Resource::Open | Resource::Opening | Resource::Closing => {
+                    next.source.resource = match source.resource {
+                        Resource::Opening => Resource::Open,
+                        resource => resource,
+                    };
+                    next.source.reopens = false;
+                    if !self.has(Mistake::StartsWithoutResource) {
+                        next.source.reports.push_back(Report::ResourcesReopened);
+                    }
+                }
+                Resource::CannotOpen => unreachable!("the client can always try again"),
+            }));
+        }
+        match source.resource {
+            Resource::Open if !source.aborted => {
+                let allowed = match self.has(Mistake::ReleasesEarly) {
+                    true => source.stop_allowed,
+                    false => source.release_allowed,
+                };
+                let idle = !source.writes || self.has(Mistake::IgnoresOldWrites);
+                (allowed && idle)
+                    .then(|| self.change(|next| next.source.resource = Resource::Closing))
+            }
+            Resource::Closing => Some(self.change(|next| {
+                next.source.resource = Resource::Closed;
+                let last = (source.units.iter()).all(|unit| unit.stage >= Stage::Released);
+                let last = last && source.returns.is_none();
+                let report = last.then_some(Report::Step(UnitStep::Released));
+                next.source.reports.extend(report);
+            })),
+            _ => None,
+        }
+    }
+
+    /// The next step of the task of the resource of the destination.
+    fn destination_resource(&self) -> Option<Self> {
+        let destination = &self.destination;
+        let change = |resource| Some(self.change(|next| next.destination.resource = resource));
+        match destination.resource {
+            Resource::Closed if destination.receives && !destination.closes => {
+                let ready = destination.source_is_ready || self.has(Mistake::AttachesEarly);
+                let resumed = destination.resumed || self.has(Mistake::IgnoresClient);
+                (ready && resumed).then(|| change(Resource::Opening))?
+            }
+            Resource::Opening => {
+                let last = (destination.units.iter()).all(|unit| unit.stage >= Stage::Attached);
+                let next = change(Resource::Open)?;
+                Some(next.change(|next| {
+                    let report = last.then_some(UnitStep::Attached);
+                    next.destination.reports.extend(report);
+                }))
+            }
+            Resource::Open if destination.closes => {
+                let stopped = !destination.units.iter().any(|unit| unit.uses_resource());
+                (stopped && !destination.writes || self.has(Mistake::ClosesEarly))
+                    .then(|| change(Resource::Closing))?
+            }
+            Resource::Closing => change(Resource::Closed),
+            _ => None,
+        }
+    }
+
     fn source_steps(&self, add: &mut Add<'_>) {
         let source = &self.source;
         if source.life != Life::Alive {
             return;
+        }
+        if let Some(next) = self.source_resource() {
+            add(&|| "source: the resource".into(), true, next);
+        }
+        if source.writes {
+            let next = self.change(|next| next.source.writes = false);
+            add(&|| "source: the write ends".into(), true, next);
         }
         for index in 0..UNITS {
             if let Some(next) = self.source_unit(index) {
                 add(&|| format!("source: unit {index}"), true, next);
             }
         }
-        if let Some(step) = source.reports.front() {
+        if let Some(report) = source.reports.front() {
             let next = self.change(|next| {
                 next.source.reports.pop_front();
-                next.source_event(SourceEvent::Unit(step));
+                next.source_event(match report {
+                    Report::Step(step) => SourceEvent::Unit(step),
+                    Report::ResourcesReopened => SourceEvent::ResourcesReopened,
+                    Report::ReopenFailed => SourceEvent::ReopenFailed,
+                });
             });
-            add(&|| format!("source: a unit reports {step:?}"), true, next);
+            add(&|| format!("source: a task reports {report:?}"), true, next);
         }
         if let Some(message) = self.to_source.front() {
             assert!(source.core.expects(message), "unexpected {message:?}");
@@ -1110,7 +1333,13 @@ impl Pair {
             add(&|| format!("source: {message:?}"), true, next);
         } else if !self.connected && !source.connection_is_lost {
             // The other node can say why, but this does not always arrive.
-            let lost = self.ran && self.destination.core.state() == DestinationState::Lost;
+            let other = &self.destination.core;
+            let lost = self.ran
+                && matches!(
+                    other.state(),
+                    DestinationState::Closing | DestinationState::Ended
+                )
+                && other.result() != Some(Outcome::Succeeded);
             let reasons = [(SourceEvent::Failed, true), (SourceEvent::PagesLost, lost)];
             for (event, _) in reasons.into_iter().filter(|(_, possible)| *possible) {
                 let next = self.change(|next| {
@@ -1321,21 +1550,28 @@ impl Pair {
                 add(&name, true, next);
             }
         }
-        if destination.ends {
+        if let Some(next) = self.destination_resource() {
+            add(&|| "destination: the resource".into(), true, next);
+        }
+        if destination.writes {
+            let next = self.change(|next| next.destination.writes = false);
+            add(&|| "destination: the write ends".into(), true, next);
+        }
+        if destination.closes {
             let active =
                 |unit: &Unit| matches!(unit.operation, Operation::Start | Operation::WaitsForPage);
-            if !destination.units.iter().any(active) {
+            if destination.units.iter().any(active) {
+                return;
+            }
+            if destination.units.iter().any(|unit| unit.running) {
                 let next = self.change(|next| {
-                    let destination = &mut next.destination;
-                    destination.life = Life::Gone;
-                    destination.waiting.clear();
-                    destination.units.iter_mut().for_each(|u| u.running = false);
-                    if self.mistake != Some(Mistake::HidesWhetherTheVmRan) {
-                        let report = ToController::WorkerEnds { ran: self.ran };
-                        destination.to_controller.push_back(report);
-                    }
+                    let units = next.destination.units.iter_mut();
+                    units.for_each(|unit| unit.running = false);
                 });
-                add(&|| "destination: the worker ends".into(), true, next);
+                add(&|| "destination: the units stop".into(), true, next);
+            } else if !destination.resource.is_used() {
+                let next = self.change(|next| next.destination_event(DestinationEvent::Closed));
+                add(&|| "destination: everything is closed".into(), true, next);
             }
             return;
         }
@@ -1345,7 +1581,7 @@ impl Pair {
                 next.destination_event(DestinationEvent::Unit(step));
             });
             add(
-                &|| format!("destination: a unit reports {step:?}"),
+                &|| format!("destination: a task reports {step:?}"),
                 true,
                 next,
             );
@@ -1430,11 +1666,12 @@ impl Pair {
                 next.destination.to_controller.pop_front();
                 match report {
                     ToController::Succeeded => next.status.succeeded = true,
+                    ToController::Failed => next.status.failed = true,
                     ToController::CanStart => {
                         next.status.vm_has_run = true;
                         let destination = &mut next.destination;
                         if destination.life == Life::Alive
-                            && !destination.ends
+                            && !destination.closes
                             && !next.has(Mistake::StartsWithoutAcknowledgement)
                         {
                             next.destination.waiting.insert(Waiting::Acknowledged);
@@ -1459,7 +1696,7 @@ impl Pair {
             client,
             ..
         } = self;
-        let destination_exists = destination.life == Life::Alive && !destination.ends;
+        let destination_exists = destination.life == Life::Alive && !destination.closes;
         let undecided = !client.resumed_destination && !client.stopped_destination;
         if undecided && !status.ended && destination_exists {
             let next = self.change(|next| {
@@ -1488,7 +1725,7 @@ impl Pair {
         {
             return;
         }
-        let did_not_run = status.ended && !status.vm_has_run
+        let did_not_run = (status.failed || status.ended) && !status.vm_has_run
             || !client.resumed_destination && source.result == Some(Outcome::Failed);
         if did_not_run || self.has(Mistake::ClientIgnoresTheDestination) {
             let next = self.change(|next| {
@@ -1510,7 +1747,7 @@ impl Pair {
     /// What does not have to happen.
     fn disturbances(&self, add: &mut Add<'_>) {
         let source_exists = self.source.life == Life::Alive;
-        let destination_exists = self.destination.life == Life::Alive && !self.destination.ends;
+        let destination_exists = self.destination.life == Life::Alive && !self.destination.closes;
         if self.halts && self.runs_on_source() && source_exists && !self.guest_halted {
             let next = self.change(|next| {
                 next.guest_halted = true;
@@ -1576,7 +1813,7 @@ impl Pair {
         let restores = unit.stage == Stage::Waiting
             && unit.operation == Operation::None
             && destination.receives
-            && !destination.ends
+            && !destination.closes
             && self.states_sent[index]
             && destination.restore_allowed;
         restores || unit.operation == Operation::Start
@@ -1629,6 +1866,9 @@ impl Pair {
                 }
             }
         }
+        if can(Failure::Resource) {
+            self.resource_failures(source_exists, add);
+        }
         if source_exists && can(Failure::Worker) {
             let next = self.change(|next| next.source.life = Life::Terminated);
             add(&|| "the source terminates".into(), false, next);
@@ -1676,6 +1916,53 @@ impl Pair {
             }
         }
     }
+
+    fn resource_failures(&self, source_exists: bool, add: &mut Add<'_>) {
+        let source = &self.source;
+        if source_exists && source.resource == Resource::Closing {
+            let next = self.change(|next| {
+                next.source.resource = Resource::Open;
+                // Its task has ended.
+                next.source.release_allowed = false;
+                next.source.waiting.insert(Waiting::Failed);
+            });
+            add(
+                &|| "source: the resource cannot be closed".into(),
+                false,
+                next,
+            );
+        }
+        if source_exists && source.resource == Resource::Opening {
+            let next = self.change(|next| {
+                next.source.resource = Resource::Closed;
+                next.source.reopens = false;
+                next.source.reports.push_back(Report::ReopenFailed);
+            });
+            add(
+                &|| "source: the resource cannot be opened".into(),
+                false,
+                next,
+            );
+        }
+        if self.destination.resource == Resource::Opening {
+            let next = self.change(|next| {
+                next.destination.resource = Resource::CannotOpen;
+                next.destination.waiting.insert(Waiting::UnitFailed);
+            });
+            add(
+                &|| "destination: the resource cannot be opened".into(),
+                false,
+                next,
+            );
+        }
+    }
+}
+
+/// How many tasks do a step.
+fn participants(step: UnitStep, resource: Resource) -> usize {
+    let resources =
+        matches!(step, UnitStep::Released | UnitStep::Attached) && resource != Resource::None;
+    UNITS + usize::from(resources)
 }
 
 fn record(
@@ -1721,6 +2008,20 @@ impl World for Pair {
         fails(
             self.runs_on_source() && (self.runs_on_destination() || *ran),
             "the VM runs on both nodes",
+        )?;
+        fails(
+            source.resource.is_used() && destination.resource.is_used(),
+            "both nodes use the resource",
+        )?;
+        let uses = |units: &[Unit]| units.iter().any(|unit| unit.uses_resource());
+        fails(
+            !source.resource.is_usable() && uses(&source.units)
+                || !destination.resource.is_usable() && uses(&destination.units),
+            "a unit runs without its resource",
+        )?;
+        fails(
+            source.writes && uses(&destination.units) || destination.writes && uses(&source.units),
+            "an old write can follow a new one",
         )?;
         fails(*ran && self.guest_halted, "a halted guest was migrated")?;
         fails(
@@ -1827,5 +2128,6 @@ impl World for Pair {
             && self.source.result == Some(Outcome::Succeeded)
             && (self.paused || self.source.knows_blackout)
             && self.destination.core.state() == DestinationState::Ended
+            && self.destination.resource.is_usable()
     }
 }

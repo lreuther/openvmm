@@ -82,8 +82,8 @@ pub(crate) struct ActiveMigration {
     role: Role,
     pub(super) cancel: mesh::Cancel,
     pub(super) reports: mesh::Receiver<MigrationReport>,
-    /// The source is ready for the ownership transfer.
-    ready: bool,
+    /// The source does not continue the VM by itself any more.
+    waits_for_client: bool,
     /// Whether the transfer succeeded, after it ended.
     transferred: Option<bool>,
     /// The attempt does not control the VM any more.
@@ -106,7 +106,7 @@ impl ActiveMigration {
             role,
             cancel,
             reports,
-            ready: false,
+            waits_for_client: false,
             transferred: None,
             returned: false,
             resuming: false,
@@ -137,11 +137,13 @@ impl ActiveMigration {
     /// Records an event of the worker.
     pub(super) fn event(&mut self, event: &MigrationEventKind) -> Step {
         match event {
-            MigrationEventKind::OwnershipTransferReady => self.ready = true,
+            MigrationEventKind::OwnershipTransferReady | MigrationEventKind::VmCannotReturn => {
+                self.waits_for_client = true;
+            }
             MigrationEventKind::TransferEnded(result) => {
                 self.transferred = Some(*result == TransferResult::Succeeded);
                 // The source continues the VM by itself.
-                self.returned = self.role == Role::Source && !self.ready;
+                self.returned = self.role == Role::Source && !self.waits_for_client;
             }
             MigrationEventKind::BlackoutEnded { .. } if self.resuming => {
                 self.returned = self.role == Role::Source;
@@ -459,10 +461,19 @@ mod tests {
 
     #[async_test]
     async fn source_can_try_to_resume_again(driver: DefaultDriver) {
-        let mut test = Fixture::new(&driver, false, None).await;
+        for event in [
+            MigrationEventKind::OwnershipTransferReady,
+            MigrationEventKind::VmCannotReturn,
+        ] {
+            check_repeated_resume(&driver, event).await;
+        }
+    }
+
+    /// `waits`: why the source does not continue the VM by itself.
+    async fn check_repeated_resume(driver: &DefaultDriver, waits: MigrationEventKind) {
+        let mut test = Fixture::new(driver, false, None).await;
         let params = test.start(Role::Source).await;
-        test.event(&params, MigrationEventKind::OwnershipTransferReady)
-            .await;
+        test.event(&params, waits).await;
         let lost = failure(MigrationErrorReason::ConnectionLost);
         test.event(&params, MigrationEventKind::TransferEnded(lost))
             .await;

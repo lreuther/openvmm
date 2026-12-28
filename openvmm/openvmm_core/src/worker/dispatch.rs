@@ -156,6 +156,7 @@ use vmbus_server::HvsockRelayChannel;
 use vmbus_server::VmbusServer;
 use vmbus_server::hvsock::HvsockRelay;
 use vmcore::migration::DEFAULT_MAX_STATE_SIZE;
+use vmcore::migration::ExternalResources;
 use vmcore::migration::MigrationContract;
 use vmcore::save_restore::SavedStateRoot;
 use vmcore::vm_task::VmTaskDriverSource;
@@ -939,6 +940,7 @@ struct DynamicVpciDeviceEntry {
 struct LoadedVmInner {
     driver_source: VmTaskDriverSource,
     resolver: ResourceResolver,
+    external_resources: ExternalResources,
     partition_unit: PartitionUnit,
     partition: Arc<dyn HvlitePartition>,
     chipset_devices: ChipsetDevices,
@@ -3352,6 +3354,7 @@ impl InitializedVm {
             inner: LoadedVmInner {
                 driver_source,
                 resolver,
+                external_resources: ExternalResources::default(),
                 partition_unit,
                 partition,
                 chipset_devices: devices,
@@ -4094,6 +4097,7 @@ impl LoadedVm {
                             .field("memory", &self.inner.memory_manager)
                             .field("memory_layout", &self.inner.mem_layout)
                             .field("resolver", &self.inner.resolver)
+                            .field("external_resources", &self.inner.external_resources)
                             .field("vmgs", &self.inner.vmgs_client_inspect_handle);
                         #[cfg(target_os = "linux")]
                         resp.field("vfio", &self.inner.vfio_inspect)
