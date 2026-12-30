@@ -11,6 +11,7 @@ use memory_range::MemoryRange;
 use mesh::rpc::Rpc;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
+use openvmm_defs::migration::PrepareTeardownRpc;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use std::sync::Arc;
 use thiserror::Error;
@@ -260,6 +261,8 @@ pub enum OwnerEvent {
     Halted(MigrationError),
     /// The client wants to run the VM on this node.
     Resume(ResumeMigratedVmRpc),
+    /// The client wants to remove the VM. If this is accepted, the owner stops.
+    PrepareTeardown(PrepareTeardownRpc),
     /// Shows the state of the attempt.
     Inspect(inspect::Deferred),
 }

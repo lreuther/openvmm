@@ -1199,6 +1199,77 @@ async fn only_sent_pages_count() {
     assert_eq!(error.reason, MigrationErrorReason::ProtocolViolation);
 }
 
+/// The client removes the source at any time. Either the destination never runs the VM, or the
+/// source keeps the VM until its last page has arrived.
+#[async_test]
+async fn teardown_does_not_race_with_the_ownership_transfer() {
+    let [mut before, mut needed, mut after] = [0; 3];
+    let mut delay = Duration::ZERO;
+    while after < 3 {
+        let vm = vm();
+        let mut nodes = start(&vm, policy(), 0..262_144 + 8192, []);
+        // The client does not wait for the ownership transfer.
+        let resumed = nodes.destination.client.call(Call::Resume, ());
+        CancelContext::new().with_timeout(delay).cancelled().await;
+        delay += Duration::from_millis(8);
+        let teardown = nodes.source.client.call(Call::PrepareTeardown, ());
+        let accepted = match teardown.await.unwrap() {
+            Ok(()) => true,
+            Err(error) => {
+                assert_eq!(error.reason, MigrationErrorReason::ActionNotAccepted);
+                assert_eq!(error.items[0].name, "TeardownVM");
+                false
+            }
+        };
+        if accepted {
+            drop(nodes.source.owner.take());
+        }
+        let source = nodes.source.transfer().await;
+        let destination = nodes.destination.events().await;
+        let runs = matches!(resumed.await, Ok(Ok(())));
+        let handed_over = source.contains(&OwnershipTransferReady);
+        assert_eq!(runs, handed_over, "{source:?} {destination:?}");
+        if runs {
+            assert_eq!(nodes.destination.returned().await, Some(true));
+            check_memory(&nodes);
+        } else {
+            let ran = WorkerEnds {
+                processors_ran: false,
+            };
+            assert_eq!(destination.last(), Some(&ran));
+        }
+        *match (accepted, runs) {
+            (true, false) => &mut before,
+            (false, true) => &mut needed,
+            (true, true) => &mut after,
+            (false, false) => panic!("nobody needs the source"),
+        } += 1;
+    }
+    tracing::info!(before, needed, after, ?delay, "finished");
+    assert!(before != 0 && needed != 0, "{before} {needed}");
+}
+
+/// The destination waits for a page. It does not matter whether the source knows that the VM
+/// runs.
+#[async_test]
+async fn needed_source_rejects_its_teardown() {
+    let mut source = Source::new(100..900).await;
+    for runs in [false, true] {
+        if runs {
+            source.blackout_ended().await;
+            while source.node.events.next().await.unwrap() != (PeerBlackoutEnded { time: None }) {}
+        }
+        let teardown = source.node.client.call(Call::PrepareTeardown, ());
+        teardown.await.unwrap().unwrap_err();
+        source.answers(300..301).await;
+    }
+    (&mut source.received).await;
+    source.send(ControlMessage::AllPagesPresent).await;
+    source.node.transfer().await;
+    let teardown = source.node.client.call(Call::PrepareTeardown, ());
+    teardown.await.unwrap().unwrap();
+}
+
 #[async_test]
 async fn source_rejects_invalid_messages() {
     for (pages, error) in [

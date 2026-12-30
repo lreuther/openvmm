@@ -4219,6 +4219,7 @@ impl LoadedVm {
                         rpc.handle_sync(|params| migration.start(&mut self, *params));
                     }
                     VmRpc::ResumeMigratedVm(rpc) => migration.resume(rpc),
+                    VmRpc::PrepareTeardown(rpc) => migration.prepare_teardown(rpc),
                     VmRpc::Reset(rpc) => {
                         migration.guest_restarted();
                         rpc.handle_failable(async |()| self.reset(true).await).await

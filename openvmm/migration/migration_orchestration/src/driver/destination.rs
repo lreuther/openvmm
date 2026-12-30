@@ -246,6 +246,11 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     Completed::Event(DestinationEvent::Resume)
                 }
                 Ok(OwnerEvent::Halted(_)) => continue,
+                Ok(OwnerEvent::PrepareTeardown(rpc)) => {
+                    // The destination can always lose its VM.
+                    rpc.complete(Ok(()));
+                    continue;
+                }
                 Err(_) => {
                     vm_is_gone = true;
                     destination.error.record(cancelled(Role::Destination));

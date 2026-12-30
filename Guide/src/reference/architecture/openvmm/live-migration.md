@@ -355,8 +355,11 @@ To use post-copy:
 
 **While the phase is `POST_COPY`:**
 
-- **Do not end the OpenVMM process of the source.** It has a part of the VM. OpenVMM
-  cannot prevent this. It only rejects `TeardownVM` on the source.
+- **Do not end the OpenVMM process of the source,** and do not use `Quit` there. It has a
+  part of the VM. OpenVMM cannot prevent this. It only rejects `TeardownVM` on the source,
+  from the ownership transfer until the last page has arrived. If `TeardownVM` succeeds
+  earlier, the VM never runs on the destination. If the VM worker does not answer within
+  10 seconds, `TeardownVM` fails, too.
 - `CancelMigration` and `FinalizeMigration` fail on both nodes.
 - `RESUME` on the destination has not returned yet, although the VM runs. It returns when
   the memory is complete. Use the event `BLACKOUT_ENDED` to find out when the VM runs.

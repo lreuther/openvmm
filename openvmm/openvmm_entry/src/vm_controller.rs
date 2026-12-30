@@ -29,6 +29,7 @@ use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationReport;
+use openvmm_defs::migration::PrepareTeardownRpc;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::rpc::VmRpc;
@@ -100,6 +101,9 @@ pub enum VmControllerRpc {
     /// Runs the VM on this node as soon as the transfer allows it. The updates
     /// report the result.
     ResumeMigratedVm,
+    /// Asks the worker whether the VM can be removed now. The worker answers. [`Self::Quit`] must
+    /// follow if it accepts.
+    PrepareTeardown(PrepareTeardownRpc),
     /// Stop the VM and quit.
     Quit,
 }
@@ -683,6 +687,10 @@ impl VmController {
                 if let Some(migration) = &mut self.migration {
                     migration.cancel.cancel();
                 }
+            }
+            // The controller must not wait for a worker that possibly hangs.
+            VmControllerRpc::PrepareTeardown(rpc) => {
+                self.vm_rpc.send(VmRpc::PrepareTeardown(rpc));
             }
             VmControllerRpc::ResumeMigratedVm => {
                 if let Some(migration) = &mut self.migration {

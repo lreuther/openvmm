@@ -65,6 +65,8 @@ pub enum VmRpc {
     StartMigration(crate::migration::StartMigrationRpc),
     /// Runs the VM on this node after the transfer has ended.
     ResumeMigratedVm(crate::migration::ResumeMigratedVmRpc),
+    /// See [`PrepareTeardownRpc`](crate::migration::PrepareTeardownRpc).
+    PrepareTeardown(crate::migration::PrepareTeardownRpc),
 }
 
 #[derive(Debug, MeshPayload)]

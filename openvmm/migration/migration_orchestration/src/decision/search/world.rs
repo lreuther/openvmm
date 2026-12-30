@@ -94,6 +94,8 @@ pub enum Mistake {
     IgnoresFailedStart,
     /// The destination does not wait until another process has opened the resource.
     DropsTheOpening,
+    /// The API decides about the teardown of the source with an old status.
+    TeardownWithOldStatus,
 }
 
 /// How the source sends the memory.
@@ -559,6 +561,10 @@ pub struct Pair {
     ran: bool,
     /// The VM was removed, or its processors failed to start.
     loss_has_cause: bool,
+    /// The source was removed in a way that must not cost a VM on the destination.
+    torn_down: bool,
+    /// Something failed, so the VM can be lost.
+    failed: bool,
     client_can_stop: bool,
     loses_reports: bool,
     halts: bool,
@@ -761,6 +767,8 @@ impl Pair {
             guest_halted: false,
             ran: false,
             loss_has_cause: false,
+            torn_down: false,
+            failed: false,
             client_can_stop: limits.client_can_stop,
             loses_reports: limits.loses_reports,
             halts: limits.halts,
@@ -1845,6 +1853,16 @@ impl Pair {
                 });
                 add(&|| "client: removes the source".into(), false, next);
             }
+            if source_exists
+                && (!self.source.core.is_needed() || self.has(Mistake::TeardownWithOldStatus))
+            {
+                let next = removed.change(|next| {
+                    next.client.stopped_source = true;
+                    next.torn_down = true;
+                    next.source_event(SourceEvent::VmGone);
+                });
+                add(&|| "client: TeardownVM on the source".into(), false, next);
+            }
             if destination_exists {
                 let next = removed.change(|next| {
                     next.client.stopped_destination = true;
@@ -1854,8 +1872,12 @@ impl Pair {
             }
         }
         if self.failures != 0 {
-            self.change(|next| next.failures -= 1)
-                .failures(source_exists, destination_exists, add);
+            self.change(|next| {
+                next.failures -= 1;
+                // Only this check needs it.
+                next.failed = next.torn_down || next.teardowns != 0;
+            })
+            .failures(source_exists, destination_exists, add);
         }
     }
 
@@ -2178,6 +2200,10 @@ impl World for Pair {
         fails(
             source_lost && status.ended && !has_cause,
             "the VM is lost without a reason",
+        )?;
+        fails(
+            self.torn_down && *ran && destination.memory != Memory::Complete && !self.failed,
+            "the teardown of the source ended the VM of the destination",
         )
     }
 
