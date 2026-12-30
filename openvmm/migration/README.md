@@ -138,6 +138,11 @@ each node. It shows what a management service has to do:
    VM only if the VM never ran on the destination. Otherwise, it asks the
    operator. See `src/decision.rs`.
 
+If the reply to `RESUME` or `STOP` is lost, the client reads the status, and repeats the
+request only if OpenVMM still waits for it. After three requests, or without a status, it
+prints what an operator can do, and ends with the exit code 4. It does not stop the VM then,
+because the last request can still arrive.
+
 **The connections are neither authenticated nor encrypted.** Use the client only
 in a protected network.
 

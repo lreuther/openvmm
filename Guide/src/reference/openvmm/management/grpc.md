@@ -192,8 +192,16 @@ VM runs on the destination.
 `StartMigration`. It takes effect as soon as the transfer has succeeded. Only
 `CancelMigration` revokes it. A deadline ends only the wait.
 
-**Lost replies.** `GetMigrationStatus` shows whether a call took effect. Only
-`CancelMigration` can be repeated.
+**Lost replies.** Only `CancelMigration` can be repeated without a check. If the reply to
+`FinalizeMigration` is lost, call `GetMigrationStatus` after each request, also after the
+last one:
+
+| Status | Meaning | Next step |
+| --- | --- | --- |
+| `pending_action` is set | OpenVMM accepted the request | Wait until it is not set any more. If the action failed, OpenVMM waits for another request |
+| `phase` is `ENDED` | The attempt is complete | Use the result |
+| `allowed_actions` still contains the action | The request did not arrive yet | Repeat it |
+| Not available | Not known. The request can still arrive | Do not use the other action, and do not resume the VM on the other node |
 
 **Errors.** The status of a failed call contains a `MigrationError` in its
 `details`, with a specific reason and each part that failed. The code is only a
