@@ -136,6 +136,9 @@ pub struct VmSettings {
 pub type StartMigrationRpc = Rpc<Box<StartMigrationParams>, Result<(), MigrationError>>;
 
 /// Runs the VM on this node after the transfer.
+///
+/// On the destination, the reply contains the result. On the source, it only says whether the
+/// worker accepts the request, and the result follows as [`MigrationEventKind::ReturnEnded`].
 pub type ResumeMigratedVmRpc = Rpc<(), Result<(), MigrationError>>;
 
 /// What the VM worker reports about an attempt, in the order in which it
@@ -181,10 +184,11 @@ pub enum MigrationEventKind {
     /// The progress after [`Self::PostCopyStarted`].
     MissingPages(MissingPages),
     OwnershipTransferReady,
-    /// Only on the source, and before [`Self::TransferEnded`]: the VM cannot continue on this
-    /// node, because an external resource cannot be opened again. The VM waits until the client
-    /// decides, although the source was not ready for the ownership transfer.
-    VmCannotReturn,
+    /// Only on the source: a try to continue the VM on this node has ended. Nothing else says
+    /// whether the VM continues.
+    ///
+    /// If the source tries this by itself, this precedes [`Self::TransferEnded`].
+    ReturnEnded(ReturnResult),
     TransferEnded(TransferResult),
     /// The VM is in the state from before the migration, on this node.
     BlackoutEnded {
@@ -226,6 +230,19 @@ pub struct BlackoutTime {
     /// The largest possible error of the comparison of both clocks.
     #[mesh(2)]
     pub uncertainty_us: u64,
+}
+
+/// The result of a try to continue the VM on the source.
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub enum ReturnResult {
+    /// The VM is in the state from before the migration.
+    Complete { running: bool },
+    /// An external resource cannot be opened again. The VM is stopped, all resources are closed,
+    /// and the client can try this again.
+    Retryable(MigrationError),
+    /// A state unit did not start again. The VM is stopped and not usable any more, so the
+    /// worker ends.
+    Unusable(MigrationError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]

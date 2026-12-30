@@ -70,6 +70,7 @@ use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::NotReadyAction;
+use openvmm_defs::migration::ReturnResult;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
@@ -129,7 +130,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         message_types: Default::default(),
         units: Default::default(),
         error: Default::default(),
-        reopen_error: Default::default(),
+        return_error: Default::default(),
     };
     let memory = MemorySource::new(
         &source.session,
@@ -185,7 +186,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
     let mut peer_blackout_ended = false;
     let mut handed_over = false;
     let mut vm_is_gone = false;
-    let mut resume = None;
     // Completes only once.
     let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
     loop {
@@ -202,8 +202,16 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                         error = &error as &dyn std::error::Error,
                         "the VM cannot continue on the source"
                     );
-                    *source.reopen_error.lock() = Some(error);
+                    *source.return_error.lock() = Some(error);
                     Completed::Event(SourceEvent::ReopenFailed)
+                }
+                Report::ReturnFailed(error) => {
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "the VM is lost on the source"
+                    );
+                    *source.return_error.lock() = Some(error);
+                    Completed::Event(SourceEvent::ReturnFailed)
                 }
             },
             result = operations.next().fuse() => match result {
@@ -235,7 +243,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                         rpc.complete(Err(not_waiting(Role::Source)));
                         continue;
                     }
-                    resume = Some(rpc);
+                    rpc.complete(Ok(()));
                     Completed::Event(SourceEvent::Resume)
                 }
                 Err(_) => {
@@ -369,9 +377,19 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     session.event(MigrationEventKind::PeerBlackoutEnded { time });
                 }
                 SourceAction::ReportBlackoutEnded => {
-                    let running = source.running && tasks.usable();
+                    let running = source.running;
                     let time = source.blackout(tasks.processors_started());
                     session.event(MigrationEventKind::BlackoutEnded { running, time });
+                }
+                SourceAction::ReportReturned => {
+                    let running = source.running;
+                    source.return_ended(ReturnResult::Complete { running });
+                }
+                SourceAction::ReportCannotReturn => {
+                    source.return_ended(ReturnResult::Retryable(source.return_error()));
+                }
+                SourceAction::ReportUnusable => {
+                    source.return_ended(ReturnResult::Unusable(source.return_error()));
                 }
                 SourceAction::OpenChannels => {
                     clock_replies = CLOCK_REQUESTS;
@@ -445,9 +463,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::AllowRelease => tasks.state_saved.open(),
                 SourceAction::Finish(outcome) => {
-                    if source.reopen_error.lock().is_some() {
-                        session.event(MigrationEventKind::VmCannotReturn);
-                    }
                     source.finish(outcome, core.is_post_copy() && handed_over);
                 }
                 SourceAction::ReopenResources => operations.start(async {
@@ -462,19 +477,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 SourceAction::ReturnUnits => {
                     unit_tasks = UnitTasks::new();
                     source.owner.send(OwnerRequest::UnitsReturned);
-                }
-                SourceAction::AnswerResume => {
-                    let rpc = resume.take().expect("the client waits");
-                    rpc.complete(match tasks.usable() {
-                        true => Ok(()),
-                        false => Err(cannot_continue(session)),
-                    });
-                }
-                SourceAction::RejectResume => {
-                    let rpc = resume.take().expect("the client waits");
-                    // Without this error, the VM ends.
-                    let error = source.reopen_error.lock().clone();
-                    rpc.complete(Err(error.unwrap_or_else(|| cannot_continue(session))));
                 }
                 SourceAction::CleanUp => {
                     // After a success, the source can still wait for the last
@@ -494,6 +496,18 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     source.session.close().await;
                     return;
                 }
+                SourceAction::EndWorker => {
+                    let processors_ran = tasks.processors_ran();
+                    drop((operations, unit_tasks));
+                    drop((tasks, memory));
+                    source
+                        .session
+                        .attempt_ended(MigrationEventKind::WorkerEnds { processors_ran });
+                    let error = source.return_error();
+                    source.session.close().await;
+                    source.owner.send(OwnerRequest::Unusable(error));
+                    return;
+                }
             }
         }
         // While the content is on its way, each part of it has its own limit.
@@ -503,11 +517,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             wait => wait.map(step_name),
         });
     }
-}
-
-fn cannot_continue(session: &Session) -> MigrationError {
-    let message = "the VM cannot continue on this node";
-    session.local(MigrationErrorReason::Internal, message)
 }
 
 /// The name of a step in errors.
@@ -553,7 +562,7 @@ struct SourceIo {
     units: Mutex<Vec<Option<Channel>>>,
     error: FirstError,
     /// Why the VM cannot continue on this node, after the last try.
-    reopen_error: Mutex<Option<MigrationError>>,
+    return_error: Mutex<Option<MigrationError>>,
 }
 
 impl SourceIo {
@@ -565,6 +574,15 @@ impl SourceIo {
         };
         self.error.record(error);
         Completed::Event(event)
+    }
+
+    fn return_ended(&self, result: ReturnResult) {
+        self.session.event(MigrationEventKind::ReturnEnded(result));
+    }
+
+    fn return_error(&self) -> MigrationError {
+        let error = self.return_error.lock().clone();
+        error.expect("the VM could not return")
     }
 
     /// See [`Comparison::installation_rate`](crate::protocol::Comparison).
@@ -737,8 +755,8 @@ impl SourceIo {
                     error = error.with(MigrationErrorItem::new("destination", text));
                 }
                 // The client has to know why no node runs the VM.
-                if let Some(reopen_error) = &*self.reopen_error.lock() {
-                    error.items.extend(reopen_error.items.iter().cloned());
+                if let Some(return_error) = &*self.return_error.lock() {
+                    error.items.extend(return_error.items.iter().cloned());
                 }
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,

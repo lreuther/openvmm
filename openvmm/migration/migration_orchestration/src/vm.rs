@@ -249,8 +249,7 @@ pub enum OwnerRequest {
     /// The VM stays on this node, and the attempt does not control its units any
     /// more. All units run or all are stopped, unless one of them failed.
     UnitsReturned,
-    /// The VM cannot run on this node, so its owner must end. Only used on the
-    /// destination.
+    /// The VM cannot run on this node, so its owner must end.
     Unusable(MigrationError),
 }
 

@@ -93,7 +93,7 @@ pub struct State {
     pub still_tracks_io: bool,
     /// The owner controls the units again.
     pub returned: bool,
-    /// Why the VM cannot run on the destination.
+    /// Why the VM cannot run on this node.
     pub unusable: Option<MigrationError>,
 }
 
@@ -429,7 +429,7 @@ impl SimulatedUnit {
                     assert!(state.running[dependency], "{index} depends on {dependency}");
                 }
                 assert!(!state.open.contains(&false), "a unit needs all resources");
-                state.running[index] = true;
+                state.running[index] = result.is_ok();
             }
             Operation::Phase(_) => unreachable!("not a request with a result"),
         }
