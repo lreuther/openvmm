@@ -88,8 +88,6 @@ pub enum Report {
     /// The transfer of the state failed.
     TransferFailed(MigrationError),
     UnitFailed(MigrationError),
-    /// An operation needs more time than its limit. It can still end.
-    UnitTimeout(MigrationError),
     /// All external resources are open again on the source.
     ResourcesReopened,
     /// One of them cannot be opened. All are closed.
@@ -104,6 +102,8 @@ pub enum Report {
 struct Ended;
 
 /// An operation that each unit, or each external resource, performs.
+///
+/// It has no time limit: if nobody waited for its end, its effect would be unknown.
 struct Operation {
     name: &'static str,
     /// The first task that performs it.
@@ -114,8 +114,8 @@ struct Operation {
     /// Whether the other units continue after a failure. The error then contains
     /// all units that failed.
     independent: bool,
-    /// Whether nothing happens if the operation ends early. Then, its limit is a failure, and
-    /// the end of the transfer interrupts it.
+    /// Whether the end of the transfer interrupts the operation. Only if it changes nothing, for
+    /// example because it only waits.
     interruptible: bool,
     /// Opens for each unit when its operation has ended. If the units are
     /// independent, this includes a failure.
@@ -300,8 +300,7 @@ impl<'a> Tasks<'a> {
         }
     }
 
-    /// Runs an operation of a unit to its end, because its effect would be
-    /// unknown otherwise. An interruptible operation can end early.
+    /// Runs an operation of a unit or a resource.
     async fn run<T>(
         &self,
         operation: &Operation,
@@ -311,27 +310,11 @@ impl<'a> Tasks<'a> {
     ) -> Result<T, Ended> {
         *self.activities[index].1.lock() = operation.name;
         let label = format!("{} {name}", operation.name);
-        let mut future = pin!(self.timeline.time(&label, future));
-        let limit = self.session.timeouts().step;
-        let mut context = CancelContext::new().with_timeout(limit);
-        let result = context.until_cancelled(&mut future);
+        let result = self.timeline.time(&label, future);
+        let result = self.until_end(operation.name, name, result);
         let result = match operation.interruptible {
             true => self.until_aborted(result).await?,
             false => result.await,
-        };
-        let late = || format!("the {} is not complete after {limit:?}", operation.name);
-        let result = match result {
-            Ok(result) => result,
-            Err(_) if operation.interruptible => Err(UnitError::Failed(late().into())),
-            Err(_) => {
-                let error = late();
-                let error = self
-                    .session
-                    .local(operation.reason, operation.message)
-                    .with(Item::new(name, error));
-                self.reports.send(Report::UnitTimeout(error));
-                future.await
-            }
         };
         let (reason, error) = match result {
             Ok(value) => {
@@ -386,7 +369,8 @@ impl<'a> Tasks<'a> {
             if unit.processors && vm_was_stopped {
                 self.processors_ran.store(true, Ordering::Relaxed);
             }
-            match self.until_end(&unit.name, unit.control.start()).await {
+            let start = unit.control.start();
+            match self.until_end("start again", &unit.name, start).await {
                 Ok(()) => {
                     if unit.processors {
                         let _ = self.processors_started.set(HostTime::now());
@@ -412,7 +396,8 @@ impl<'a> Tasks<'a> {
         for &dependent in &unit.dependents {
             self.stopped[dependent].wait().await;
         }
-        if let Err(error) = self.until_end(&unit.name, unit.control.stop()).await {
+        let stop = unit.control.stop();
+        if let Err(error) = self.until_end("stop at the end", &unit.name, stop).await {
             tracing::error!(
                 unit = unit.name,
                 error = &error as &dyn std::error::Error,
@@ -423,16 +408,42 @@ impl<'a> Tasks<'a> {
         self.stopped[index].open();
     }
 
-    /// Waits for an operation without which the attempt cannot end.
-    async fn until_end<T>(&self, name: &str, operation: impl Future<Output = T>) -> T {
-        let mut operation = pin!(operation);
-        let limit = self.session.timeouts().step;
-        let mut limit = CancelContext::new().with_timeout(limit);
-        match limit.until_cancelled(&mut operation).await {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::error!(unit = name, "a unit does not answer");
-                operation.await
+    /// Runs a local operation to its end. Writes warnings if this needs much time, but does
+    /// nothing else then.
+    ///
+    /// `name` is the unit or the resource.
+    async fn until_end<T>(
+        &self,
+        operation: &str,
+        name: &str,
+        future: impl Future<Output = T>,
+    ) -> T {
+        let mut future = pin!(future);
+        let start = Instant::now();
+        let first_warning = self.session.timeouts().first_warning();
+        let mut threshold = first_warning;
+        loop {
+            let rest = threshold.saturating_sub(start.elapsed());
+            let mut context = CancelContext::new().with_timeout(rest);
+            let result = context.until_cancelled(&mut future).await;
+            let elapsed = start.elapsed();
+            match result {
+                Ok(result) => {
+                    if threshold != first_warning {
+                        tracing::warn!(operation, name, ?elapsed, "a slow operation has ended");
+                    }
+                    return result;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        operation,
+                        name,
+                        ?elapsed,
+                        transfer_ended = self.aborted.is_open(),
+                        "an operation needs much time"
+                    );
+                    threshold = threshold.saturating_mul(2);
+                }
             }
         }
     }
@@ -890,8 +901,7 @@ impl<'a> DestinationTasks<'a> {
                 Reason::ResourceUnavailable,
                 "an external resource of the VM cannot be opened",
                 resources,
-            )
-            .interruptible(),
+            ),
             // A unit must not start before the ones that it depends on.
             start: Operation::new(
                 "start",

@@ -3,6 +3,9 @@
 
 //! Tests what the nodes report about an attempt.
 
+use super::simulation::ResourceOperation;
+use super::simulation::Storage;
+use super::simulation::resource_name;
 use super::*;
 use crate::clock::CLOCK_REQUESTS;
 use crate::protocol::ClockRequest;
@@ -57,7 +60,27 @@ async fn source_knows_its_own_blackout_time() {
 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// Everything that `run` starts writes its warnings to this log.
+    pub fn capture<T>(&self, run: impl FnOnce() -> T) -> T {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, run)
+    }
+
+    /// Returns the lines that contain `text`.
+    pub fn lines(&self, text: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().clone()).unwrap();
+        let lines = log.lines().filter(|line| line.contains(text));
+        lines.map(String::from).collect()
+    }
+}
 
 impl std::io::Write for Log {
     fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
@@ -73,16 +96,8 @@ impl std::io::Write for Log {
 /// Runs an attempt, and returns the warnings about its blackout.
 async fn blackout_warnings(limit: Duration, returns: bool) -> Vec<String> {
     let log = Log::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .with_writer({
-            let log = log.clone();
-            move || log.clone()
-        })
-        .finish();
     let vm = slow_vm();
-    let mut nodes = tracing::subscriber::with_default(subscriber, || {
+    let mut nodes = log.capture(|| {
         Nodes::start_with(&vm, &vm, |source, _| {
             source.readiness.blackout_warning = limit;
         })
@@ -98,11 +113,7 @@ async fn blackout_warnings(limit: Duration, returns: bool) -> Vec<String> {
         let next = nodes.source.events.next().await;
         assert_eq!(next, Some(PeerBlackoutEnded { time: None }));
     }
-    let log = String::from_utf8(log.0.lock().clone()).unwrap();
-    let lines = log.lines().map(String::from);
-    lines
-        .filter(|line| line.contains("the VM did not run for a long time"))
-        .collect()
+    log.lines("the VM did not run for a long time")
 }
 
 /// The source defines the limit. Each node names its own operations.
@@ -123,6 +134,94 @@ async fn long_blackout_causes_a_warning() {
         let warnings = blackout_warnings(DELAY * 1000, returns).await;
         assert!(warnings.is_empty(), "{warnings:?}");
     }
+}
+
+/// Something that needs much time.
+enum Slow {
+    Nothing,
+    Unit(Operation),
+    Resource(ResourceOperation),
+}
+
+/// Only the log shows that a local operation needs much time.
+#[async_test]
+async fn slow_operations_only_cause_warnings() {
+    use Role::*;
+    let results = futures::future::join_all([
+        slow_migration(Source, Slow::Nothing, ""),
+        slow_migration(Source, Slow::Unit(Operation::Stop), "stop"),
+        slow_migration(Source, Slow::Unit(Operation::Save), "save"),
+        slow_migration(
+            Source,
+            Slow::Resource(ResourceOperation::Complete),
+            "finish the I/O of",
+        ),
+        slow_migration(Source, Slow::Resource(ResourceOperation::Release), "close"),
+        slow_migration(Destination, Slow::Unit(Operation::Restore), "restore"),
+        slow_migration(
+            Destination,
+            Slow::Resource(ResourceOperation::Acquire),
+            "open",
+        ),
+        slow_migration(Destination, Slow::Unit(Operation::Start), "start"),
+    ]);
+    let events = results.await;
+    assert!(events.iter().all(|e| *e == events[0]), "{events:?}");
+}
+
+/// Moves a VM. Checks the warnings about the slow operation of a node, and returns the events of
+/// both nodes.
+async fn slow_migration(role: Role, slow: Slow, operation: &str) -> Vec<MigrationEventKind> {
+    // This also limits what the other node does.
+    const WARNING: Duration = Duration::from_millis(600);
+    let healthy = VmBuilder {
+        storage: Storage::new(1),
+        ..Default::default()
+    };
+    // Between the second and the third warning.
+    let delay = Behavior::Delay(3 * WARNING);
+    let mut vm = healthy.clone();
+    let mut part = unit_name(2);
+    match slow {
+        Slow::Nothing => {}
+        Slow::Unit(operation) => vm = vm.with(2, operation, delay),
+        Slow::Resource(operation) => {
+            vm.resource_behaviors.push((role, 0, operation, delay));
+            part = resource_name(0);
+        }
+    }
+    let (source, destination) = match role {
+        Role::Source => (&vm, &healthy),
+        Role::Destination => (&healthy, &vm),
+    };
+    let log = Log::default();
+    let mut nodes = log.capture(|| {
+        Nodes::start_with(source, destination, |source, destination| {
+            let request = match role {
+                Role::Source => source,
+                Role::Destination => destination,
+            };
+            request.step_timeout = Some(WARNING);
+        })
+    });
+    nodes.destination.resume().await.unwrap();
+    assert_eq!(nodes.destination.returned().await, Some(true));
+    let mut events = nodes.source.transfer().await;
+    // The memory can arrive before or after this.
+    events.retain(|event| *event != OwnershipTransferReady);
+    events.extend(nodes.destination.events().await);
+    // This follows each second.
+    events.retain(|event| *event != Progress);
+    if !operation.is_empty() {
+        let text = format!("operation=\"{operation}\" name=\"{part}\"");
+        let count = |message| {
+            let lines = log.lines(message);
+            lines.iter().filter(|line| line.contains(&text)).count()
+        };
+        assert_eq!(count("an operation needs much time"), 2, "{operation}");
+        assert_eq!(count("a slow operation has ended"), 1, "{operation}");
+    }
+    events
 }
 
 /// The other node cannot keep this one busy with questions.

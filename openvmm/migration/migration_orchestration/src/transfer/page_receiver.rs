@@ -256,10 +256,29 @@ impl PageReceiver {
         Ok(())
     }
 
-    /// Completes when all pages that arrived before the end of the connection are in use.
-    pub fn drained(&self) -> impl 'static + Future<Output = ()> + Send {
+    /// Completes when all pages that arrived before the end of the connection are in use, or if
+    /// no page is added for the time `limit`.
+    pub fn drained(&self, limit: Duration) -> impl 'static + Future<Output = ()> + Send {
         let drained = self.shared.drained.clone();
-        async move { drained.wait().await }
+        let shared = Arc::downgrade(&self.shared);
+        async move {
+            let installed = || {
+                let shared = shared.upgrade();
+                shared.map(|shared| shared.installed.load(Ordering::Relaxed))
+            };
+            let mut last = installed();
+            loop {
+                let mut context = CancelContext::new().with_timeout(limit);
+                if context.until_cancelled(drained.wait()).await.is_ok() {
+                    return;
+                }
+                let now = installed();
+                if now == last {
+                    return;
+                }
+                last = now;
+            }
+        }
     }
 
     /// The missing pages will never arrive. The result completes when nobody waits for

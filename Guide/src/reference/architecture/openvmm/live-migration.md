@@ -430,6 +430,27 @@ If the blackout takes longer than you expect:
    not know of. The log of the destination contains the addresses in the message `the
    restore waited for memory`.
 
+## Time limits
+
+| Wait | Limit |
+| --- | --- |
+| Until both nodes are ready to transfer the VM | `setup_ms` |
+| For any sign of the other node | `peer_ms` |
+| For one step of the other node | `step_ms` |
+| Before the blackout: for the current requests to the disks, and the preparation of a device | `step_ms` or less |
+| In the blackout: for the stop, the save, the restore, and the start of a device, and for the release and the opening of a resource | None |
+| For the decision of the client | None |
+
+An operation without a limit always ends before the attempt does. Otherwise, nobody would know
+whether it had an effect, for example whether a disk is still open. If it needs longer than
+`step_ms` or 5 seconds, the log contains the warning `an operation needs much time` with the
+operation, the device or the resource, and the elapsed time. The warnings repeat in growing
+intervals, and `a slow operation has ended` follows at the end.
+
+**Decide yourself how long you wait.** `CancelMigration` ends the transfer. If an operation of the
+source only waits for the current requests to a disk, the VM continues at once. Otherwise, the
+attempt ends after the operation. The other node can end the transfer after its `step_ms`.
+
 ## Checks of the memory
 
 | Option | Default | Effect |

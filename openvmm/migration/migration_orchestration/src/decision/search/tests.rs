@@ -392,6 +392,7 @@ fn mistakes_with_a_resource_are_found() {
         (Mistake::StartsWithoutResource, 1),
         (Mistake::ClosesEarly, 1),
         (Mistake::ReportsBeforeClosing, 1),
+        (Mistake::DropsTheOpening, 1),
     ] {
         let limits = Limits {
             failures,
@@ -630,9 +631,7 @@ destination Transfer Acknowledged Running
 destination Running AllStarted =
 destination Running Completed Ended
 destination Transfer UnitFailed Closing
-destination Transfer UnitTimeout Closing
 destination Running UnitFailed Closing
-destination Running UnitTimeout =
 destination Closing Closed Ended
 ";
 
@@ -734,7 +733,6 @@ destination Open CancellationRequest Closing
 destination Transfer CancellationRequest Closing
 destination Transfer CancellationRequest =
 destination Transfer MapComplete =
-destination Transfer UnitTimeout =
 destination Running MemoryComplete =
 destination Running CancellationRequest =
 ";

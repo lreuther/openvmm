@@ -19,8 +19,8 @@ use thiserror::Error;
 /// The object that the device uses stays the same while the resource is closed. This trait
 /// is the other side of it, which belongs to the migration.
 ///
-/// The caller runs one operation at a time. It can drop each operation except for
-/// [`Self::release_ownership`] before its end, for example because it takes too long.
+/// The caller runs one operation at a time. It can drop each operation before its end, except for
+/// [`Self::release_ownership`] and [`Self::acquire_ownership`].
 #[async_trait]
 pub trait ExternalResource: Send {
     /// Identifies the resource on both nodes, for example `scsi0/0`.
@@ -66,8 +66,10 @@ pub trait ExternalResource: Send {
     /// If this is dropped, it is not known whether another node can use the resource.
     async fn release_ownership(&mut self) -> ResourceFingerprint;
 
-    /// Opens the resource, and checks its content. After a failure, and if this is dropped,
-    /// the resource is closed.
+    /// Opens the resource, and checks its content. After a failure, the resource is closed.
+    ///
+    /// If this is dropped, another process can still open the resource, so it is not known whether
+    /// another node can use it.
     async fn acquire_ownership(&mut self, expected: &ExpectedContent) -> anyhow::Result<()>;
 
     /// Enters a phase of the migration. Returns at once, and reports later.

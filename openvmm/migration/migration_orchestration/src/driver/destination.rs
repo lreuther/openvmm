@@ -84,7 +84,8 @@ use vmcore::migration::ResourceFingerprint;
 /// the VM ends anyway.
 const UNITS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long it can take to use what arrived before the connection was lost.
+/// After the loss of the connection, how long nothing is added to the memory until what arrived
+/// before is regarded as used.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long it can take until nobody waits for the missing pages of a VM that is lost.
@@ -185,19 +186,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
             report = unit_reports.recv().fuse() => match report.expect("the tasks exist") {
                 Report::Step(step) => Completed::Event(DestinationEvent::Unit(step)),
                 Report::TransferFailed(error) => Completed::Failed(error),
-                Report::UnitFailed(error) => {
-                    destination.unit_failed(error, DestinationEvent::UnitFailed)
-                }
-                Report::UnitTimeout(error) if core.ignores_unit_limits() => {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "a state unit is slow, and can wait for missing guest memory"
-                    );
-                    continue;
-                }
-                Report::UnitTimeout(error) => {
-                    destination.unit_failed(error, DestinationEvent::UnitTimeout)
-                }
+                Report::UnitFailed(error) => destination.unit_failed(error),
                 Report::ResourcesReopened | Report::ReopenFailed(_) | Report::ReturnFailed(_) => {
                     unreachable!("only the source does this")
                 }
@@ -328,10 +317,9 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 if let (true, Some(receiver)) = (vm_ran, &page_receiver) {
                     // The last pages can have arrived. Then the VM is not lost.
                     if !std::mem::replace(&mut uses_the_rest, true) {
-                        let drained = receiver.drained();
+                        let drained = receiver.drained(DRAIN_TIMEOUT);
                         operations.start(async move {
-                            let mut limit = CancelContext::new().with_timeout(DRAIN_TIMEOUT);
-                            let _ = limit.until_cancelled(drained).await;
+                            drained.await;
                             Ok(Completed::Lost(error))
                         });
                     }
@@ -659,14 +647,13 @@ impl DestinationIo {
         DestinationEvent::Failed
     }
 
-    fn unit_failed(&self, error: MigrationError, event: DestinationEvent) -> Completed {
+    fn unit_failed(&self, error: MigrationError) -> Completed {
         tracing::warn!(
             error = &error as &dyn std::error::Error,
-            ?event,
             "the state units have a problem"
         );
         self.error.record(error);
-        Completed::Event(event)
+        Completed::Event(DestinationEvent::UnitFailed)
     }
 
     /// Reports the result of the transfer.

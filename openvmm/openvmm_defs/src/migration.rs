@@ -27,7 +27,8 @@ pub struct StartMigration {
     pub setup_timeout: Option<Duration>,
     /// How long the other node can be silent.
     pub peer_timeout: Option<Duration>,
-    /// How long the other node can take for one step.
+    /// How long the other node can take for one step. Local operations of the blackout have no
+    /// limit.
     pub step_timeout: Option<Duration>,
     /// The settings of the VM that must be equal on both nodes.
     pub settings: VmSettings,

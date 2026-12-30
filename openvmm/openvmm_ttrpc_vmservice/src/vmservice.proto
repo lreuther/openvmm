@@ -1632,8 +1632,12 @@ message MigrationTimeouts {
     optional uint32 setup_ms = 1;
     // How long the other node can be silent before the attempt fails.
     optional uint32 peer_ms = 2;
-    // How long one step can take, e.g. the start of the blackout on the other
-    // node, or an operation of a device on this node.
+    // How long the other node can take for one step, e.g. for the start of the
+    // blackout. Also limits what this node does before the blackout.
+    //
+    // This does not limit what a device or a state unit does during the blackout.
+    // Such an operation always ends before the attempt does. If it needs longer
+    // than this time, or than 5 s, OpenVMM writes warnings to the log.
     optional uint32 step_ms = 3;
 }
 
