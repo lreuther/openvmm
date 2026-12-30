@@ -25,7 +25,7 @@ const CLIENT_OPTIONS: &[&str] = &[
 ];
 /// All pages are missing, except for the ones that the restore needs. The guest then runs
 /// for a long time before its memory is complete.
-const ALL_PAGES: &str = "all_pages_missing";
+pub(super) const ALL_PAGES: &str = "all_pages_missing";
 const PAGES: u64 = MEMORY_MB * 256;
 
 impl Lab {
@@ -104,7 +104,7 @@ impl Lab {
 
     /// Runs the guest on the destination while pages are missing. When `disturb` starts,
     /// nothing arrives any more. Also returns the result of `RESUME`.
-    async fn run_with_missing_pages(
+    pub(super) async fn run_with_missing_pages(
         &self,
         disturb: impl AsyncFnOnce(&Relay) -> anyhow::Result<()>,
     ) -> anyhow::Result<Result<(), CallError>> {
@@ -137,13 +137,21 @@ impl Lab {
     }
 
     /// Checks that the VM is lost, and that no node runs it again.
-    async fn check_lost(&self, id: &str, resumed: Result<(), CallError>) -> anyhow::Result<()> {
+    pub(super) async fn check_lost(
+        &self,
+        id: &str,
+        resumed: Result<(), CallError>,
+    ) -> anyhow::Result<()> {
         let error = resumed.unwrap_err();
         let reason = error.error.as_ref().context("no reason")?.reason();
         anyhow::ensure!(reason == Reason::PagesLost, "{error}");
         self.check_source_waits(id).await?;
         let destination = &self.destination.vmm;
+        // OpenVMM would end the process if the worker does not end by itself, but only later.
+        let start = Instant::now();
         destination.events_until(id, Event::Ended).await?;
+        let duration = start.elapsed();
+        anyhow::ensure!(duration < STEP_TIMEOUT, "the worker needed {duration:?}");
         let status = destination.status(id).await?;
         let error = status.error.clone().context("no error")?;
         tracing::info!(

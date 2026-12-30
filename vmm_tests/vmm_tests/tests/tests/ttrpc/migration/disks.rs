@@ -17,7 +17,7 @@ const SWITCHES: &str = "slow_disks";
 /// The disk that some tests change.
 pub(super) const RAW: &str = "scsi.img";
 
-fn scsi_disk(lun: u32, path: &Path, read_only: bool) -> vmservice::ScsiDisk {
+pub(super) fn scsi_disk(lun: u32, path: &Path, read_only: bool) -> vmservice::ScsiDisk {
     vmservice::ScsiDisk {
         lun,
         host_path: path.display().to_string(),
@@ -27,7 +27,7 @@ fn scsi_disk(lun: u32, path: &Path, read_only: bool) -> vmservice::ScsiDisk {
     }
 }
 
-fn virtio_disk(path: &Path, read_only: bool) -> vmservice::virtio_device::Kind {
+pub(super) fn virtio_disk(path: &Path, read_only: bool) -> vmservice::virtio_device::Kind {
     let file = vmservice::FileDisk {
         source: Some(vmservice::file_disk::Source::Path(
             path.display().to_string(),
@@ -69,7 +69,7 @@ pub(super) fn disks(folder: &Path) -> anyhow::Result<Devices> {
 
 impl Lab {
     /// Returns what the guest sees of its disks.
-    async fn disk_info(&self, node: &Node) -> anyhow::Result<Vec<String>> {
+    pub(super) async fn disk_info(&self, node: &Node) -> anyhow::Result<Vec<String>> {
         let start = node.console.text().len();
         node.console.command("disk-info")?;
         let text = self
