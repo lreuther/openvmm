@@ -157,7 +157,7 @@ sufficient for NFS with its default settings. SMB and cluster file systems are n
 Only use `exclusive_lock` if the storage supports file locks, and always use it if it does.
 Without a lock, nothing prevents that two VMs use the same disk, which destroys its content.
 OpenVMM always locks a VMGS file if the file system supports this. It only writes a warning
-otherwise.
+otherwise. If the server of a network file system does not answer, the VM cannot use the file.
 ```
 
 **Each resource is checked** when a node opens it: the size of a disk, the content of a VMGS
@@ -475,15 +475,28 @@ on the other one. OpenVMM reports reliable facts, and the client decides.
 3. **Resume the source only with proof** that the VM never ran on the
    destination, and cannot start there any more. Each of these is a proof:
    - The client never sent `RESUME` to the destination, and will not send it.
-   - `RESUME` failed there, and the status shows `vm_has_run = false`.
-   - `CancelMigration` or `STOP` succeeded there, and the status shows
-     `vm_has_run = false`.
+   - The status of the destination, or the details of a failed `RESUME`, show
+     `vm_execution = NEVER_RAN`.
+4. **Check that the destination does not use the disks.** `unresolved_resources` in its
+   status must be empty. Each entry is a resource that the destination can still use, or
+   that it still opens. Repeat the call until the list is empty. If this takes too long,
+   prevent the access at the storage before you resume the source.
 
 ```admonish danger
-OpenVMM cannot enforce the last two rules. A client that resumes both nodes runs
+OpenVMM cannot enforce the last three rules. A client that resumes both nodes runs
 the VM twice, which corrupts everything that the VM shares, such as its storage. A disk with
 `exclusive_lock` is protected: the second VM cannot open it.
 ```
+
+`vm_execution` shows whether the processors ran on a node:
+
+| Value | Meaning | Resume the source? |
+| --- | --- | --- |
+| `MAY_START` | Not yet. They can still start | No |
+| `NEVER_RAN` | They did not run, and cannot start any more | Yes |
+| `RAN` | They ran | No |
+| `UNKNOWN` | They were allowed to run, and the VM worker terminated | No |
+| No value, or no answer | Not known | No |
 
 After the transfer, the client acts like this:
 
@@ -493,11 +506,13 @@ After the transfer, the client acts like this:
 | Failed | Continued the VM | Nothing |
 | Did not run the VM | Waits | `RESUME` on the source |
 | `RESUME` failed with `PAGES_LOST` | Waits | `STOP` on the source, then boot the VM again |
-| `RESUME` failed, `vm_has_run = true` | Waits | `STOP` on both nodes, then boot the VM again |
+| `RESUME` failed, `vm_execution` is `RAN` or `UNKNOWN` | Waits | `STOP` on both nodes, then boot the VM again |
 
-The decision depends only on `allowed_actions` and `vm_has_run` in the status, not
-on the result or the error. A source can report a failure although the
-destination has everything, if only the last confirmation was lost.
+The decision depends only on `allowed_actions`, `vm_execution`, and
+`unresolved_resources` in the status, not on the result or the error. A source can report
+a failure although the destination has everything, if only the last confirmation was lost.
+`CancelMigration` and `STOP` on the destination fail with `RELEASE_FAILED` while a resource
+is not resolved.
 
 ## Process modes
 

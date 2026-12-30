@@ -442,6 +442,7 @@ impl Worker for TtrpcWorker {
                 migration_settings: Err(migration::no_vm()),
                 is_destination: false,
                 new_vmgs: None,
+                openings: Default::default(),
                 attempt: None,
                 stop_responses: Vec::new(),
                 worker_mode: self.worker_mode,
@@ -1008,6 +1009,8 @@ struct VmService {
     /// The VMGS file that the destination of a migration has created. Deleted if the VM does not
     /// arrive.
     new_vmgs: Option<host_resources::NewVmgs>,
+    /// What this process opens for the worker of the VM.
+    openings: host_resources::Openings,
     /// The latest migration attempt.
     attempt: Option<Arc<parking_lot::Mutex<migration::Attempt>>>,
     /// Completed when the VM that FinalizeMigration stops is gone.
@@ -1426,7 +1429,8 @@ impl VmService {
             .clone()
             .map_err(migration::CallError::from)?;
         let request = migration::parse_start(request, settings, &self.registry)?;
-        let attempt = migration::Attempt::new(request.migration_id.clone(), role);
+        let id = request.migration_id.clone();
+        let attempt = migration::Attempt::new(id, role, self.openings.clone());
         controller
             .call(VmControllerRpc::StartMigration, Box::new(request))
             .await
@@ -1457,9 +1461,9 @@ impl VmService {
         request: &vmservice::FinalizeMigrationRequest,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
         use vmservice::MigrationFinalizeAction as Action;
-        let attempt = self.attempt(&request.migration_id)?;
+        let shared = self.attempt(&request.migration_id)?;
         let action = request.action();
-        let mut attempt = attempt.lock();
+        let mut attempt = shared.lock();
         let (send, recv) = mesh::oneshot();
         attempt.check_stopped()?;
         match action {
@@ -1490,7 +1494,15 @@ impl VmService {
                 self.stop_responses.push(send);
             }
         }
-        Ok(async move { migration_response(ctx.until_cancelled(recv).await) })
+        let shared = shared.clone();
+        Ok(async move {
+            migration_response(ctx.until_cancelled(recv).await)?;
+            match action {
+                // Otherwise, the client could believe that the other node can use them.
+                Action::Stop => Ok(shared.lock().check_released()?),
+                _ => Ok(()),
+            }
+        })
     }
 
     /// Records an update of the attempt.
@@ -1554,6 +1566,7 @@ impl VmService {
             task.await;
             self.controller_task = None;
         }
+        self.worker_stopped();
         self.lifecycle = VmLifecycle::Uninitialized;
         self.is_destination = false;
         // Nobody uses the file any more. The guest can have changed it before all of the VM ran.
@@ -1569,6 +1582,13 @@ impl VmService {
         }
         for response in self.stop_responses.drain(..) {
             response.send(Ok(()));
+        }
+    }
+
+    /// Nothing of the VM exists any more, unless its worker does not react.
+    fn worker_stopped(&self) {
+        if let Some(attempt) = &self.attempt {
+            attempt.lock().worker_stopped();
         }
     }
 
@@ -2190,6 +2210,7 @@ impl VmService {
             };
 
         // The task ends with the worker.
+        let openings = host_resources.openings().clone();
         let (host_resources_send, requests) = mesh::channel();
         self.driver
             .spawn("host-resources", host_resources.serve(requests))
@@ -2267,6 +2288,7 @@ impl VmService {
         self.migration_settings = migration_settings;
         self.is_destination = is_destination;
         self.new_vmgs = new_vmgs;
+        self.openings = openings;
         self.attempt = None;
         self.memory_backing_file = active_memory_backing_file;
         self.lifecycle = VmLifecycle::Paused;
@@ -2627,6 +2649,7 @@ impl VmService {
                 self.vm_controller.take();
                 self.lifecycle = VmLifecycle::Uninitialized;
                 self.is_destination = false;
+                self.worker_stopped();
             }
             VmControllerEvent::Migration(update) => self.update_migration(update),
             VmControllerEvent::VncWorkerStopped { error } => {
@@ -5211,6 +5234,7 @@ mod tests {
             migration_settings: Err(migration::no_vm()),
             is_destination: false,
             new_vmgs: None,
+            openings: Default::default(),
             attempt: None,
             stop_responses: Vec::new(),
             worker_mode: WorkerMode::SingleProcess,
@@ -6717,6 +6741,7 @@ mod tests {
                     migration_settings: Err(migration::no_vm()),
                     is_destination: false,
                     new_vmgs: None,
+                    openings: Default::default(),
                     attempt: None,
                     stop_responses: Vec::new(),
                     worker_mode: WorkerMode::SingleProcess,

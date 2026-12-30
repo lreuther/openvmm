@@ -17,6 +17,7 @@ use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
+use openvmm_defs::worker::Opened;
 use openvmm_defs::worker::RestoreParameters;
 use openvmm_defs::worker::VM_WORKER;
 use openvmm_defs::worker::VmStartMode;
@@ -68,7 +69,8 @@ fn serve_files(vmgs_path: Option<PathBuf>) -> mesh::Sender<HostResourceRequest> 
                 };
                 let path = path.with_context(|| format!("{name} is not a file"))?;
                 let disk = open_disk_type(&path, OpenDiskOptions::default());
-                anyhow::Ok(HostResource::Disk(disk.await?))
+                // Nothing here depends on whether the worker still uses the file.
+                anyhow::Ok(Opened::new(HostResource::Disk(disk.await?)).0)
             })
             .await;
         }

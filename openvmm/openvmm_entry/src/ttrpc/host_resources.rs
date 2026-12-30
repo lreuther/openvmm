@@ -21,6 +21,7 @@ use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
 use openvmm_defs::worker::HostResource;
 use openvmm_defs::worker::HostResourceRequest;
+use openvmm_defs::worker::Opened;
 use openvmm_helpers::disk::OpenDiskOptions;
 use openvmm_helpers::disk::create_disk_type;
 use openvmm_helpers::disk::open_disk_type;
@@ -47,6 +48,7 @@ pub struct HostResources {
     settings: BTreeMap<String, Settings>,
     /// The VMGS file, if it belongs to this node only. The migration sets its size.
     new_vmgs: Option<Arc<UnusedVmgs>>,
+    openings: Openings,
 }
 
 /// How to open an external resource that exists.
@@ -384,24 +386,67 @@ pub fn disk_properties((disk_name, disk): (String, DiskProperties)) -> vmservice
     }
 }
 
-/// The name of a resource that is being opened.
+/// The resources that this process opens for the VM worker, until the worker has them, or until
+/// they are closed again. This can take longer than the worker exists.
+#[derive(Debug, Clone, Default)]
+pub struct Openings(Arc<Mutex<Vec<Opening>>>);
+
+#[derive(Debug)]
 struct Opening {
+    id: u64,
     name: String,
-    all: Arc<Mutex<BTreeSet<String>>>,
+    /// The operation has ended, and the worker gets the resource.
+    is_open: bool,
 }
 
-impl Opening {
-    fn new(name: &str, all: &Arc<Mutex<BTreeSet<String>>>) -> Option<Self> {
-        all.lock().insert(name.into()).then(|| Self {
+/// Belongs to one opening. Dropping this ends the opening.
+struct OpeningGuard {
+    id: u64,
+    all: Openings,
+}
+
+impl Openings {
+    /// Returns `None` if the last operation for this resource has not ended.
+    fn start(&self, name: &str) -> Option<OpeningGuard> {
+        let mut openings = self.0.lock();
+        if openings.iter().any(|o| o.name == name && !o.is_open) {
+            return None;
+        }
+        let id = openings.last().map_or(0, |last| last.id + 1);
+        openings.push(Opening {
+            id,
             name: name.into(),
-            all: all.clone(),
+            is_open: false,
+        });
+        Some(OpeningGuard {
+            id,
+            all: self.clone(),
         })
+    }
+
+    /// Returns the names of the resources that this process can still open or hold.
+    pub fn names(&self) -> BTreeSet<String> {
+        self.0.lock().iter().map(|o| o.name.clone()).collect()
+    }
+
+    /// Adds an opening for a test, which ends it.
+    #[cfg(test)]
+    pub fn start_for_test(&self, name: &str) -> impl Drop + use<> {
+        self.start(name).unwrap()
     }
 }
 
-impl Drop for Opening {
+impl OpeningGuard {
+    fn is_open(&self) {
+        let mut openings = self.all.0.lock();
+        let mut own = openings.iter_mut().filter(|o| o.id == self.id);
+        own.next().expect("the guard exists").is_open = true;
+    }
+}
+
+impl Drop for OpeningGuard {
     fn drop(&mut self) {
-        self.all.lock().remove(&self.name);
+        self.all.0.lock().retain(|o| o.id != self.id);
     }
 }
 
@@ -466,6 +511,11 @@ impl HostResources {
         Ok(Some(new))
     }
 
+    /// Returns what this process opens for the worker.
+    pub fn openings(&self) -> &Openings {
+        &self.openings
+    }
+
     /// Returns the names of the resources whose files are created or emptied together with
     /// the VM.
     fn created_files(config: &vmservice::VmConfig) -> Vec<String> {
@@ -485,14 +535,14 @@ impl HostResources {
     /// Each request has its own thread, because it can block. The worker waits for the
     /// answer, and this process can wait for the worker at the same time.
     pub async fn serve(self, mut requests: mesh::Receiver<HostResourceRequest>) {
-        let all = Arc::default();
+        let all = &self.openings;
         while let Ok(request) = requests.recv().await {
             match request {
                 HostResourceRequest::OpenResource(rpc) => {
                     let (name, rpc) = rpc.split();
                     match self.settings.get(&name).cloned() {
                         Some(settings) => {
-                            start(&all, &name, rpc, |complete| complete(settings.open()))
+                            start(all, &name, rpc, |complete| complete(settings.open()))
                         }
                         None => rpc.fail(anyhow::anyhow!("the VM has no resource {name}")),
                     }
@@ -501,7 +551,7 @@ impl HostResources {
                     let (size, rpc) = rpc.split();
                     match (self.settings.get(VMGS_NAME), self.new_vmgs.clone()) {
                         (Some(&Settings::Disk { options, .. }), Some(file)) => {
-                            start(&all, VMGS_NAME, rpc, move |complete| {
+                            start(all, VMGS_NAME, rpc, move |complete| {
                                 create_vmgs(&file, size, options, complete)
                             });
                         }
@@ -513,18 +563,19 @@ impl HostResources {
     }
 }
 
-/// Sends the result of an operation to the VM worker.
-type Complete<T> = Box<dyn FnOnce(anyhow::Result<T>)>;
+/// Sends the result of an operation to the VM worker. The receiver completes when this process is
+/// not responsible for the resource any more.
+type Complete<T> = Box<dyn FnOnce(anyhow::Result<T>) -> Option<mesh::OneshotReceiver<()>>>;
 
 /// Runs an operation for the VM worker in a new thread.
 fn start<T: 'static + Send>(
-    all: &Arc<Mutex<BTreeSet<String>>>,
+    all: &Openings,
     name: &str,
-    rpc: FailableRpc<(), T>,
-    run: impl 'static + FnOnce(Complete<T>) + Send,
+    rpc: FailableRpc<(), Opened<T>>,
+    run: impl 'static + FnOnce(Complete<T>) -> Option<mesh::OneshotReceiver<()>> + Send,
 ) {
-    // The worker does not wait forever, but a blocked thread cannot be ended.
-    let Some(opening) = Opening::new(name, all) else {
+    // The worker does not always wait for the end, but a blocked thread cannot be ended.
+    let Some(opening) = all.start(name) else {
         rpc.fail(anyhow::anyhow!(
             "the last request to open {name} is not complete"
         ));
@@ -532,11 +583,25 @@ fn start<T: 'static + Send>(
     };
     let thread = std::thread::Builder::new().name("open-resource".into());
     let result = thread.spawn(move || {
-        run(Box::new(move |result| {
-            // The worker can repeat its request as soon as it has the answer.
-            drop(opening);
-            rpc.handle_failable_sync(|()| result);
+        let opening = Arc::new(opening);
+        let adopted = run(Box::new({
+            let opening = opening.clone();
+            move |result| {
+                let (result, adopted) = match result.map(Opened::new) {
+                    Ok((opened, adopted)) => (Ok(opened), Some(adopted)),
+                    Err(error) => (Err(error), None),
+                };
+                // The worker can repeat its request as soon as it has the answer.
+                opening.is_open();
+                rpc.handle_failable_sync(|()| result);
+                adopted
+            }
         }));
+        if let Some(adopted) = adopted {
+            // An error means that nobody received the resource, so it is closed.
+            let _ = block_on(adopted);
+        }
+        drop(opening);
     });
     if let Err(error) = result.context("cannot create a thread") {
         tracing::error!(
@@ -769,7 +834,7 @@ mod tests {
         name: &str,
     ) -> anyhow::Result<HostResource> {
         let result = requests.call_failable(HostResourceRequest::OpenResource, name.into());
-        Ok(result.await?)
+        Ok(result.await?.adopt())
     }
 
     #[async_test]
@@ -842,7 +907,7 @@ mod tests {
             let (requests, recv) = mesh::channel();
             driver.spawn("test", resources.serve(recv)).detach();
             let created = requests.call_failable(HostResourceRequest::CreateVmgs, SIZE);
-            drop(created.await.unwrap());
+            drop(created.await.unwrap().adopt());
             assert_eq!(path.metadata().unwrap().len(), SIZE + 512);
             std::fs::write(&path, [7; 1024]).unwrap();
             open(&requests, VMGS_NAME).await.unwrap();
@@ -908,22 +973,59 @@ mod tests {
         let mut vm = vm(&blocks, vec![virtio_disk("p0", path)]);
         // The open for reading blocks until somebody opens the other side.
         vm.devices_config.as_mut().unwrap().scsi_disks[0].read_only = true;
-        let requests = serve(&driver, &vm);
+        let resources = HostResources::new(&vm);
+        let openings = resources.openings().clone();
+        let (requests, recv) = mesh::channel();
+        driver.spawn("test", resources.serve(recv)).detach();
         let blocked = requests.call_failable(HostResourceRequest::OpenResource, "scsi0/3".into());
         open(&requests, "pcie/p0").await.unwrap();
         // Threads that nobody can end must not become more and more.
         assert!(open(&requests, "scsi0/3").await.is_err());
 
-        // The worker does not wait any more.
+        // The worker does not wait any more. The resource can still be opened.
         drop(blocked);
-        let writer = std::fs::File::options().write(true).open(&blocks).unwrap();
-        let mut result = open(&requests, "scsi0/3").await;
-        while result.is_err() {
-            pal_async::timer::PolledTimer::new(&driver)
-                .sleep(std::time::Duration::from_millis(1))
-                .await;
-            result = open(&requests, "scsi0/3").await;
+        let mut timer = pal_async::timer::PolledTimer::new(&driver);
+        while openings.names().len() != 1 {
+            timer.sleep(std::time::Duration::from_millis(1)).await;
         }
+        assert!(openings.names().contains("scsi0/3"));
+        let writer = std::fs::File::options().write(true).open(&blocks).unwrap();
+        while !openings.names().is_empty() {
+            timer.sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(handles(&blocks), 1, "only the writer");
+        open(&requests, "scsi0/3").await.unwrap();
         drop(writer);
+    }
+
+    /// The answer can reach the worker late, or never.
+    #[cfg(target_os = "linux")]
+    #[async_test]
+    async fn knows_whether_the_worker_has_the_resource(driver: DefaultDriver) {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("disk");
+        std::fs::write(&file, [0; 512]).unwrap();
+        for adopts in [false, true] {
+            let resources = HostResources::new(&vm(&file, Vec::new()));
+            let openings = resources.openings().clone();
+            let (requests, recv) = mesh::channel();
+            driver.spawn("test", resources.serve(recv)).detach();
+            let name = "scsi0/3".into();
+            let opened = requests.call_failable(HostResourceRequest::OpenResource, name);
+            let opened = opened.await.unwrap();
+            assert!(openings.names().contains("scsi0/3"));
+            assert_eq!(handles(&file), 1);
+            let resource = if adopts {
+                Some(opened.adopt())
+            } else {
+                drop(opened);
+                None
+            };
+            let mut timer = pal_async::timer::PolledTimer::new(&driver);
+            while !openings.names().is_empty() {
+                timer.sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_eq!(handles(&file), usize::from(resource.is_some()));
+        }
     }
 }
