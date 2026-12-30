@@ -55,6 +55,7 @@ pub(crate) trait Node {
         id: &str,
         after: u64,
     ) -> Result<vmservice::WaitMigrationEventsResponse, CallError>;
+    async fn status(&self, id: &str) -> Result<vmservice::MigrationStatus, CallError>;
     async fn cancel(&self, id: &str) -> Result<(), CallError>;
     async fn finalize(&self, id: &str, action: Action) -> Result<(), CallError>;
 }
@@ -86,11 +87,36 @@ impl Node for Vmm {
     ) -> Result<vmservice::WaitMigrationEventsResponse, CallError> {
         self.wait_events(id, after).await
     }
+    async fn status(&self, id: &str) -> Result<vmservice::MigrationStatus, CallError> {
+        self.status(id).await
+    }
     async fn cancel(&self, id: &str) -> Result<(), CallError> {
         self.cancel(id).await
     }
     async fn finalize(&self, id: &str, action: Action) -> Result<(), CallError> {
         self.finalize(id, action).await
+    }
+}
+
+/// Why a request to finalize an attempt did not succeed.
+#[derive(Debug)]
+enum FinalizeError {
+    /// OpenVMM rejected the request, or the action failed.
+    Failed(CallError),
+    /// The reply was lost. The status shows the result: the attempt has ended, or OpenVMM waits
+    /// for another request.
+    ReplyLost(CallError),
+    /// It is not known whether OpenVMM accepted the request, or still will. Another request
+    /// could conflict with it.
+    Undecided(String),
+}
+
+impl std::fmt::Display for FinalizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(error) | Self::ReplyLost(error) => error.fmt(f),
+            Self::Undecided(error) => f.write_str(error),
+        }
     }
 }
 
@@ -140,28 +166,64 @@ impl<'a, N: Node> Attempt<'a, N> {
         self.events.iter().any(|event| event.kind() == kind)
     }
 
-    /// Runs the VM on this node. Tries again if the request did not arrive.
-    async fn resume(&self) -> Result<(), CallError> {
+    /// Runs or stops the VM on this node.
+    ///
+    /// A lost reply does not show whether the request arrived. So this reads the status after
+    /// each one, and repeats the request only if OpenVMM still waits for it. `self.status` is
+    /// current after a failure, unless the error is [`FinalizeError::Undecided`].
+    async fn finalize(&mut self, action: Action) -> Result<(), FinalizeError> {
         const ATTEMPTS: u32 = 3;
-        for _ in 1..ATTEMPTS {
-            match self.node.finalize(self.id, Action::Resume).await {
-                Err(error) if error.is_reply_lost() => {
-                    // Returns immediately, because there are events.
-                    let status = self.node.wait_events(self.id, 0).await?.status;
-                    let mut actions = status.iter().flat_map(|status| status.allowed_actions());
-                    if !actions.any(|action| action == Action::Resume) {
-                        // OpenVMM accepted it.
-                        return Err(error);
-                    }
+        let mut lost = None;
+        for _ in 0..ATTEMPTS {
+            let Err(error) = self.node.finalize(self.id, action).await else {
+                return Ok(());
+            };
+            let has_started = match self.wait_for_action().await {
+                Ok(has_started) => has_started,
+                Err(status) => {
+                    let text = format!("{error}\nthe status is not available: {status}");
+                    return Err(FinalizeError::Undecided(text));
                 }
-                result => return result,
+            };
+            if !error.is_reply_lost() {
+                // OpenVMM can reject a repeated request because it has accepted the first one.
+                return Err(match lost {
+                    Some(lost) if has_started || self.has_ended() => FinalizeError::ReplyLost(lost),
+                    _ => FinalizeError::Failed(error),
+                });
             }
+            let mut actions = self.status.allowed_actions();
+            if has_started || self.has_ended() || !actions.any(|allowed| allowed == action) {
+                return Err(FinalizeError::ReplyLost(error));
+            }
+            lost = Some(error);
         }
-        self.node.finalize(self.id, Action::Resume).await
+        let error = lost.expect("there was an attempt");
+        let text = format!("{error}\n{ATTEMPTS} requests seem to be lost: {action:?}");
+        Err(FinalizeError::Undecided(text))
+    }
+
+    /// Waits as long as OpenVMM executes an action. Returns whether it did. Afterwards, the
+    /// attempt has ended, or it needs a request to continue.
+    async fn wait_for_action(&mut self) -> Result<bool, CallError> {
+        self.status = self.node.status(self.id).await?;
+        let mut has_started = false;
+        while self.status.pending_action() != Action::Unspecified
+            || self.status.phase() == MigrationPhase::Finalizing
+        {
+            has_started = true;
+            self.wait().await?;
+        }
+        Ok(has_started)
     }
 
     async fn wait_for_end(&mut self) -> Result<(), CallError> {
         while !self.has_ended() {
+            self.wait().await?;
+        }
+        // The status can be newer than the events.
+        let last = self.events.last().map_or(0, |event| event.sequence);
+        if last < self.status.last_sequence {
             self.wait().await?;
         }
         if let Some(memory) = &self.status.post_copy {
@@ -177,8 +239,16 @@ impl<'a, N: Node> Attempt<'a, N> {
         self.status.phase() == MigrationPhase::Ended
     }
 
-    /// Whether the node lost the VM, or cannot control it any more.
+    fn recovery(&self) -> vmservice::MigrationRecoveryState {
+        let recovery = self.status.recovery.as_ref();
+        recovery.map_or_else(Default::default, |recovery| recovery.state())
+    }
+
+    /// Whether the source lost the VM, or cannot control it any more.
     fn vm_is_lost(&self) -> bool {
+        if self.recovery() == vmservice::MigrationRecoveryState::Unusable {
+            return true;
+        }
         let reason = self.status.error.as_ref().map(|error| error.reason());
         self.has_ended()
             && matches!(
@@ -211,6 +281,43 @@ impl<'a, N: Node> Attempt<'a, N> {
             None => "the attempt ended".into(),
         }
     }
+
+    /// Returns what happened on a destination whose attempt has ended.
+    fn outcome(&self, error: String) -> Outcome {
+        use vmservice::MigrationVmExecution as Execution;
+        if self.pages_are_lost() || self.ran_without_all_memory() {
+            return Outcome::Lost { error };
+        }
+        if self.has(MigrationEventKind::BlackoutEnded) {
+            return Outcome::Moved;
+        }
+        // Only this value is a proof.
+        if self.status.vm_execution() != Execution::NeverRan {
+            return Outcome::Unknown { error };
+        }
+        // The source must not use a disk that the destination can still change.
+        let unresolved = self.status.unresolved_resources.iter();
+        let names = unresolved.map(|r| r.name.as_str()).collect::<Vec<_>>();
+        if !names.is_empty() {
+            let names = names.join(", ");
+            let error = format!("{error}\nthe destination may still use {names}");
+            return Outcome::Unknown { error };
+        }
+        Outcome::NeverRan { error }
+    }
+}
+
+/// Describes why the source does not continue the VM.
+pub(crate) fn describe_recovery(recovery: &vmservice::MigrationRecovery) -> Option<String> {
+    use vmservice::MigrationRecoveryState as State;
+    let text = match recovery.state() {
+        State::Unspecified | State::Recovered => return None,
+        State::Retryable => "the source could not continue the VM, but this can be repeated",
+        State::Unusable => "the source lost the VM",
+    };
+    let error = recovery.error.as_ref();
+    let error = error.map(|error| format!(": {}", describe_error(error)));
+    Some(text.to_owned() + &error.unwrap_or_default())
 }
 
 /// Describes the blackout time of an attempt.
@@ -273,17 +380,21 @@ pub(crate) async fn run_source(
     if attempt.status.error.is_some() {
         print(&attempt.describe_failure());
     }
-    // If the source continues the VM, the destination does not matter.
+    // If the source continues the VM, or could not, the destination does not matter. The VM
+    // never had the permission to run there.
+    if !attempt.status.ownership_transfer_ready && needs_repair(&attempt) {
+        return Ok(Verdict::Undecided);
+    }
     let outcome = if attempt.has_ended() && !attempt.vm_is_lost() {
         None
     } else {
         receive_outcome(&mut link, options.outcome_timeout, print).await
     };
     let decision = Decision::new(&attempt.status, outcome.as_ref());
-    match decision {
-        Decision::Nothing => {}
-        Decision::Stop => node.finalize(id, Action::Stop).await?,
-        Decision::Resume => node.finalize(id, Action::Resume).await?,
+    let action = match decision {
+        Decision::Nothing => None,
+        Decision::Stop => Some(Action::Stop),
+        Decision::Resume => Some(Action::Resume),
         Decision::AskOperator if attempt.pages_are_lost() => {
             print(
                 "The VM ran on the destination, and cannot continue on the source.\n\
@@ -298,10 +409,35 @@ pub(crate) async fn run_source(
                  Find out with \"migration_client status\" on the destination. Then use\n\
                  \"migration_client finalize\" on the source:\n  \
                  - with \"--action stop\", if the VM runs on the destination\n  \
-                 - with \"--action resume\", if vm_has_run is false there, and after \
+                 - with \"--action resume\", if vm_execution is NeverRan there after \
                  \"--action stop\"\n    or \"cancel\" succeeded there",
             );
             return Ok(Verdict::Undecided);
+        }
+    };
+    if let Some(action) = action {
+        match attempt.finalize(action).await {
+            Ok(()) => {}
+            Err(FinalizeError::Undecided(error)) => {
+                let action = match action {
+                    Action::Resume => "resume",
+                    _ => "stop",
+                };
+                print(&format!(
+                    "{error}\n\
+                     The source may still wait. Find out with \"migration_client status\" on the \
+                     source.\nIf it accepts this action, use \"migration_client finalize --action \
+                     {action}\" there",
+                ));
+                return Ok(Verdict::Undecided);
+            }
+            Err(_) if needs_repair(&attempt) => return Ok(Verdict::Undecided),
+            // The status shows the result.
+            Err(FinalizeError::ReplyLost(_)) if attempt.has_ended() => {}
+            Err(_) if attempt.vm_is_lost() => {}
+            Err(FinalizeError::Failed(error) | FinalizeError::ReplyLost(error)) => {
+                return Err(error.into());
+            }
         }
     }
     // Shows the events that the action caused.
@@ -312,6 +448,9 @@ pub(crate) async fn run_source(
     }
     let moved = matches!(outcome, Some(Outcome::Moved));
     if attempt.vm_is_lost() && !moved {
+        if let Some(text) = attempt.status.recovery.as_ref().and_then(describe_recovery) {
+            print(&text);
+        }
         print("the source lost the VM, and it does not run on the destination");
         return Ok(Verdict::Undecided);
     }
@@ -321,6 +460,23 @@ pub(crate) async fn run_source(
     }
     print("the VM stays on the source");
     Ok(Verdict::NotMoved)
+}
+
+/// Whether the source could not continue the VM because an external resource is missing. Prints
+/// what the operator must do.
+fn needs_repair<N: Node>(attempt: &Attempt<'_, N>) -> bool {
+    let recovery = attempt.status.recovery.as_ref().filter(|recovery| {
+        !attempt.has_ended() && recovery.state() == vmservice::MigrationRecoveryState::Retryable
+    });
+    let Some(text) = recovery.and_then(describe_recovery) else {
+        return false;
+    };
+    (attempt.print)(&format!(
+        "{text}\n\
+         The VM is stopped, and it did not run on the destination. Repair what is missing on the\n\
+         source. Then use \"migration_client finalize --action resume\" there",
+    ));
+    true
 }
 
 /// Prepares the destination, and starts the attempt on both nodes.
@@ -452,7 +608,12 @@ pub(crate) async fn run_destination(
         }
         Outcome::Unknown { error } => {
             print(&error);
-            print("the VM may have run on the destination");
+            print(
+                "The VM may run on the destination, or it can still start or use resources there.\n\
+                 Find out with \"migration_client status\" on the destination. If it still waits, use\n\
+                 \"migration_client finalize\" there, with \"--action resume\" or \"--action stop\".\n\
+                 Do not run the VM on the source before this is clear",
+            );
             Verdict::Undecided
         }
         Outcome::Lost { error } => {
@@ -533,9 +694,7 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
     let mut link_works = true;
     while !attempt.has(MigrationEventKind::OwnershipTransferReady) {
         if attempt.has_ended() {
-            return Outcome::NeverRan {
-                error: attempt.describe_failure(),
-            };
+            return attempt.outcome(attempt.describe_failure());
         }
         let message = async {
             match link_works {
@@ -567,18 +726,21 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
     // A client that manages shared resources, e.g. storage leases or network
     // policies, transfers their ownership here.
 
-    let error = match attempt.resume().await {
+    let error = match attempt.finalize(Action::Resume).await {
         Ok(()) => {
             // Shows the last events. The result is certain without them.
             let _ = attempt.wait_for_end().await;
             return Outcome::Moved;
         }
-        Err(error) => error,
+        // The VM can still start. If this client stopped it now, it could destroy a VM that
+        // runs.
+        Err(FinalizeError::Undecided(error)) => return Outcome::Unknown { error },
+        Err(error) => error.to_string(),
     };
-    // If only the reply was lost, the action continues. Otherwise, the client has
-    // to make sure that the VM cannot start later.
-    if !error.is_reply_lost()
-        && let Err(stop) = attempt.node.finalize(attempt.id, Action::Stop).await
+    // The VM did not start, and must not start later.
+    if !attempt.has_ended()
+        && let Err(stop) = attempt.finalize(Action::Stop).await
+        && (matches!(stop, FinalizeError::Undecided(_)) || !attempt.has_ended())
     {
         return Outcome::Unknown {
             error: format!("{error}\nthe VM did not stop: {stop}"),
@@ -589,16 +751,7 @@ async fn finish_destination<N: Node>(attempt: &mut Attempt<'_, N>, link: &mut Li
             error: format!("OpenVMM on the destination does not respond: {lost}"),
         };
     }
-    let error = error.to_string();
-    if attempt.pages_are_lost() || attempt.ran_without_all_memory() {
-        Outcome::Lost { error }
-    } else if attempt.has(MigrationEventKind::BlackoutEnded) {
-        Outcome::Moved
-    } else if attempt.status.vm_has_run {
-        Outcome::Unknown { error }
-    } else {
-        Outcome::NeverRan { error }
-    }
+    attempt.outcome(error)
 }
 
 #[cfg(test)]
@@ -610,6 +763,8 @@ mod tests {
     use std::sync::Arc;
     use test_with_tracing::test;
     use vmservice::MigrationEventKind::*;
+    use vmservice::MigrationRecoveryState;
+    use vmservice::MigrationVmExecution as Execution;
 
     /// An OpenVMM process that behaves as the test wants.
     #[derive(Default)]
@@ -627,6 +782,8 @@ mod tests {
         dies: bool,
         /// The number of requests to run the VM that do not arrive.
         lost_requests: usize,
+        /// After RESUME, the node executes it for a while, and then shows this.
+        late: Option<(Vec<MigrationEventKind>, vmservice::MigrationStatus)>,
         state: Mutex<State>,
     }
 
@@ -649,6 +806,14 @@ mod tests {
                 });
             }
             self.status = status.clone();
+            self.status.last_sequence = self.events.len() as u64;
+        }
+    }
+
+    fn migration_error(message: &str) -> vmservice::MigrationError {
+        vmservice::MigrationError {
+            message: message.into(),
+            ..Default::default()
         }
     }
 
@@ -656,10 +821,7 @@ mod tests {
         CallError {
             code: 13,
             message: message.into(),
-            error: Some(vmservice::MigrationError {
-                message: message.into(),
-                ..Default::default()
-            }),
+            error: Some(Box::new(migration_error(message))),
         }
     }
 
@@ -688,9 +850,38 @@ mod tests {
     }
 
     fn failed(phase: MigrationPhase) -> vmservice::MigrationStatus {
+        let execution = match phase {
+            MigrationPhase::Ended => Execution::NeverRan,
+            _ => Execution::MayStart,
+        };
         vmservice::MigrationStatus {
-            error: call_error("transfer failed").error,
+            error: Some(migration_error("transfer failed")),
+            vm_execution: execution as i32,
             ..status(phase)
+        }
+    }
+
+    /// The transfer is complete, and OpenVMM waits for the client.
+    fn waits() -> vmservice::MigrationStatus {
+        vmservice::MigrationStatus {
+            allowed_actions: vec![Action::Resume as i32, Action::Stop as i32],
+            ownership_transfer_ready: true,
+            ..status(MigrationPhase::AwaitingFinalize)
+        }
+    }
+
+    /// The source could not continue the VM.
+    fn not_recovered(
+        phase: MigrationPhase,
+        state: MigrationRecoveryState,
+    ) -> vmservice::MigrationStatus {
+        vmservice::MigrationStatus {
+            recovery: Some(vmservice::MigrationRecovery {
+                state: state as i32,
+                error: Some(migration_error("scsi0/0")),
+                failures: 1,
+            }),
+            ..failed(phase)
         }
     }
 
@@ -737,21 +928,36 @@ mod tests {
             _: &str,
             after: u64,
         ) -> Result<vmservice::WaitMigrationEventsResponse, CallError> {
-            let response = {
-                let state = self.state.lock();
+            let (response, has_late) = {
+                let mut state = self.state.lock();
                 if state.dead {
                     return Err(lost());
                 }
-                vmservice::WaitMigrationEventsResponse {
+                let has_late = state.status.pending_action() != Action::Unspecified;
+                if has_late {
+                    let (events, status) = self.late.as_ref().unwrap();
+                    state.push(events, status);
+                }
+                let response = vmservice::WaitMigrationEventsResponse {
                     events: state.events[after as usize..].to_vec(),
                     status: Some(state.status.clone()),
-                }
+                };
+                (response, has_late)
             };
-            if response.events.is_empty() {
+            // The call also ends after a time limit, if there is no event.
+            if response.events.is_empty() && !has_late {
                 // Only another call changes something.
                 std::future::pending::<()>().await;
             }
             Ok(response)
+        }
+
+        async fn status(&self, _: &str) -> Result<vmservice::MigrationStatus, CallError> {
+            let state = self.state.lock();
+            match state.dead {
+                true => Err(lost()),
+                false => Ok(state.status.clone()),
+            }
         }
 
         async fn cancel(&self, _: &str) -> Result<(), CallError> {
@@ -764,6 +970,7 @@ mod tests {
         async fn finalize(&self, _: &str, action: Action) -> Result<(), CallError> {
             let mut state = self.state.lock();
             let mut ended = status(MigrationPhase::Ended);
+            ended.vm_execution = Execution::NeverRan as i32;
             if action == Action::Stop {
                 state.calls.push("stop");
                 if state.status.phase() != MigrationPhase::Ended {
@@ -777,9 +984,16 @@ mod tests {
                 return Err(lost());
             }
             state.dead = self.dies;
-            ended.vm_has_run = self.vm_has_run;
             let (result, events) = self.resume.clone().unwrap();
+            if self.vm_has_run || events.contains(&BlackoutEnded) {
+                ended.vm_has_run = true;
+                ended.vm_execution = Execution::Ran as i32;
+            }
             state.push(&events, self.resumed.as_ref().unwrap_or(&ended));
+            if self.late.is_some() {
+                state.status = status(MigrationPhase::Finalizing);
+                state.status.pending_action = Action::Resume as i32;
+            }
             result
         }
     }
@@ -798,7 +1012,7 @@ mod tests {
                 resume: Some((Ok(()), vec![BlackoutEnded, Ended])),
                 ..Self::started(
                     &[BlackoutStarted, OwnershipTransferReady, TransferEnded],
-                    status(MigrationPhase::AwaitingFinalize),
+                    waits(),
                 )
             }
         }
@@ -807,10 +1021,7 @@ mod tests {
         fn destination(result: Result<(), CallError>, events: &[MigrationEventKind]) -> Self {
             Self {
                 resume: Some((result, events.to_vec())),
-                ..Self::started(
-                    &[SetupDone, OwnershipTransferReady, TransferEnded],
-                    status(MigrationPhase::AwaitingFinalize),
-                )
+                ..Self::started(&[SetupDone, OwnershipTransferReady, TransferEnded], waits())
             }
         }
 
@@ -907,6 +1118,11 @@ mod tests {
             FakeNode::source_waits(),
             FakeNode::destination(Err(call_error("restore failed")), &[Ended]),
         ];
+        check(&driver, nodes, stays, [&["resume"], &["resume"]]).await;
+        // It waits for another request.
+        let mut destination = FakeNode::destination(Err(call_error("no disk")), &[]);
+        destination.resumed = Some(waits());
+        let nodes = [FakeNode::source_waits(), destination];
         check(&driver, nodes, stays, [&["resume"], &["resume", "stop"]]).await;
         // The reply is lost, and the action had no effect.
         let nodes = [
@@ -934,10 +1150,25 @@ mod tests {
         let mut destination = FakeNode::destination(Err(call_error("failed")), &[Ended]);
         destination.vm_has_run = true;
         let nodes = [FakeNode::source_waits(), destination];
-        check(&driver, nodes, undecided, [&[], &["resume", "stop"]]).await;
+        check(&driver, nodes, undecided, [&[], &["resume"]]).await;
         // OpenVMM on the destination does not respond any more.
         let mut destination = FakeNode::destination(Err(lost()), &[]);
         destination.dies = true;
+        let nodes = [FakeNode::source_waits(), destination];
+        check(&driver, nodes, undecided, [&[], &["resume"]]).await;
+        // An old version does not say whether the VM ran.
+        let mut destination = FakeNode::destination(Err(call_error("failed")), &[Ended]);
+        destination.resumed = Some(status(MigrationPhase::Ended));
+        let nodes = [FakeNode::source_waits(), destination];
+        check(&driver, nodes, undecided, [&[], &["resume"]]).await;
+        // The VM never ran, but the destination can still write to a disk.
+        let mut destination = FakeNode::destination(Err(call_error("failed")), &[Ended]);
+        let mut status = failed(MigrationPhase::Ended);
+        status.unresolved_resources = vec![vmservice::MigrationUnresolvedResource {
+            name: "scsi0/0".into(),
+            ..Default::default()
+        }];
+        destination.resumed = Some(status);
         let nodes = [FakeNode::source_waits(), destination];
         check(&driver, nodes, undecided, [&[], &["resume"]]).await;
     }
@@ -948,6 +1179,7 @@ mod tests {
         let lost_pages = |phase| {
             let mut status = failed(phase);
             status.vm_has_run = true;
+            status.vm_execution = Execution::Ran as i32;
             let error = status.error.as_mut().unwrap();
             error.reason = vmservice::MigrationErrorReason::PagesLost as i32;
             status
@@ -962,7 +1194,7 @@ mod tests {
         );
         destination.resumed = Some(lost_pages(MigrationPhase::Ended));
         let nodes = [source(), destination];
-        let calls: [&[&str]; 2] = [&["stop"], &["resume", "stop"]];
+        let calls: [&[&str]; 2] = [&["stop"], &["resume"]];
         check(&driver, nodes, [Verdict::Lost; 2], calls).await;
         // The VM ended for another reason before all memory had arrived.
         let mut destination = FakeNode::destination(
@@ -971,6 +1203,7 @@ mod tests {
         );
         let mut status = failed(MigrationPhase::Ended);
         status.vm_has_run = true;
+        status.vm_execution = Execution::Ran as i32;
         status.post_copy = Some(Default::default());
         destination.resumed = Some(status);
         check(&driver, [source(), destination], [Verdict::Lost; 2], calls).await;
@@ -984,12 +1217,98 @@ mod tests {
 
     #[async_test]
     async fn lost_request_is_repeated(driver: DefaultDriver) {
-        let mut destination = FakeNode::destination(Ok(()), &[BlackoutEnded, Ended]);
-        destination.started.1.allowed_actions = vec![Action::Resume as i32];
-        destination.lost_requests = 2;
+        let moved = [Verdict::Done; 2];
+        // Also the reply to the last request can be lost.
+        for reply in [Ok(()), Err(lost())] {
+            let mut destination = FakeNode::destination(reply, &[BlackoutEnded, Ended]);
+            destination.lost_requests = 2;
+            let nodes = [FakeNode::source_waits(), destination];
+            check(&driver, nodes, moved, [&["stop"], &["resume"; 3]]).await;
+        }
+        // The first request was only delayed, so OpenVMM rejects the second one.
+        let rejected = Err(call_error("the action is not accepted now"));
+        let mut destination = FakeNode::destination(rejected, &[BlackoutEnded, Ended]);
+        destination.lost_requests = 1;
         let nodes = [FakeNode::source_waits(), destination];
-        let calls: [&[&str]; 2] = [&["stop"], &["resume"; 3]];
-        check(&driver, nodes, [Verdict::Done; 2], calls).await;
+        check(&driver, nodes, moved, [&["stop"], &["resume"; 2]]).await;
+
+        // The source uses the same rules.
+        let mut source = FakeNode::source_waits();
+        source.lost_requests = 2;
+        let destination = FakeNode::destination(Err(call_error("restore failed")), &[Ended]);
+        let calls: [&[&str]; 2] = [&["resume"; 3], &["resume"]];
+        check(
+            &driver,
+            [source, destination],
+            [Verdict::NotMoved; 2],
+            calls,
+        )
+        .await;
+    }
+
+    /// OpenVMM still waits for the action, so there is no event for which the client could wait.
+    /// But a request can still arrive.
+    #[async_test]
+    async fn operator_decides_if_all_requests_are_lost(driver: DefaultDriver) {
+        let mut destination = FakeNode::destination(Ok(()), &[BlackoutEnded, Ended]);
+        destination.lost_requests = usize::MAX;
+        let nodes = [FakeNode::source_waits(), destination];
+        let undecided = [Verdict::Undecided; 2];
+        check(&driver, nodes, undecided, [&[], &["resume"; 3]]).await;
+
+        let mut source = FakeNode::source_waits();
+        source.lost_requests = usize::MAX;
+        let destination = FakeNode::destination(Err(call_error("restore failed")), &[Ended]);
+        let verdicts = [Verdict::Undecided, Verdict::NotMoved];
+        let calls: [&[&str]; 2] = [&["resume"; 3], &["resume"]];
+        check(&driver, [source, destination], verdicts, calls).await;
+    }
+
+    /// The reply is lost, and OpenVMM still executes the action.
+    #[async_test]
+    async fn accepted_action_is_observed(driver: DefaultDriver) {
+        let mut destination = FakeNode::destination(Err(lost()), &[]);
+        let mut ended = status(MigrationPhase::Ended);
+        ended.vm_execution = Execution::Ran as i32;
+        destination.late = Some((vec![BlackoutEnded, Ended], ended));
+        let nodes = [FakeNode::source_waits(), destination];
+        let moved = [Verdict::Done; 2];
+        check(&driver, nodes, moved, [&["stop"], &["resume"]]).await;
+
+        // It fails, and OpenVMM waits for another request.
+        let mut destination = FakeNode::destination(Err(lost()), &[]);
+        let mut unavailable = waits();
+        unavailable.error = Some(migration_error("a disk is not available"));
+        destination.late = Some((Vec::new(), unavailable));
+        let nodes = [FakeNode::source_waits(), destination];
+        let stays = [Verdict::NotMoved; 2];
+        check(&driver, nodes, stays, [&["resume"], &["resume", "stop"]]).await;
+    }
+
+    /// The VM did not move, but it does not run on the source either.
+    #[async_test]
+    async fn failed_return_is_reported(driver: DefaultDriver) {
+        use MigrationRecoveryState::*;
+        let ended = || FakeNode::started(&[TransferEnded, Ended], failed(MigrationPhase::Ended));
+        let verdicts = [Verdict::Undecided, Verdict::NotMoved];
+        // The source tried it without a request.
+        for (phase, state) in [
+            (MigrationPhase::AwaitingFinalize, Retryable),
+            (MigrationPhase::Ended, Unusable),
+        ] {
+            let source = FakeNode::started(&[TransferEnded], not_recovered(phase, state));
+            check(&driver, [source, ended()], verdicts, [&[], &[]]).await;
+        }
+        // The client asked for it.
+        for (phase, state) in [
+            (MigrationPhase::AwaitingFinalize, Retryable),
+            (MigrationPhase::Ended, Unusable),
+        ] {
+            let mut source = FakeNode::source_waits();
+            source.resume = Some((Err(call_error("scsi0/0")), Vec::new()));
+            source.resumed = Some(not_recovered(phase, state));
+            check(&driver, [source, ended()], verdicts, [&["resume"], &[]]).await;
+        }
     }
 
     /// The VM worker of the source terminates.

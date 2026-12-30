@@ -74,7 +74,7 @@ pub struct CallError {
     pub message: String,
     /// The exact cause. Calls that do not belong to the migration can fail
     /// without it.
-    pub error: Option<vmservice::MigrationError>,
+    pub error: Option<Box<vmservice::MigrationError>>,
 }
 
 impl std::error::Error for CallError {}
@@ -95,7 +95,9 @@ impl From<Status> for CallError {
             // The part in front of the name is only a convention.
             let (_, name) = detail.type_url.rsplit_once('/')?;
             (name == TYPE).then_some(())?;
-            prost::Message::decode(detail.value.as_slice()).ok()
+            prost::Message::decode(detail.value.as_slice())
+                .ok()
+                .map(Box::new)
         });
         Self {
             code: status.code,
@@ -106,7 +108,7 @@ impl From<Status> for CallError {
 }
 
 impl CallError {
-    /// Whether the reply was lost, so the call may have taken effect.
+    /// Whether the reply was lost, so the call may have taken effect, or still can.
     pub fn is_reply_lost(&self) -> bool {
         self.error.is_none() && self.code == Code::Unavailable as i32
     }
@@ -335,13 +337,30 @@ impl Vmm {
         &self,
         migration_id: &str,
     ) -> Result<vmservice::MigrationStatus, CallError> {
-        let request = vmservice::GetMigrationStatusRequest {
-            migration_id: migration_id.into(),
-        };
-        let call = self.client.call();
-        Ok(call
-            .start(vmservice::Vm::GetMigrationStatus, request)
-            .await?)
+        self.repeat(async || {
+            let request = vmservice::GetMigrationStatusRequest {
+                migration_id: migration_id.into(),
+            };
+            let call = self.client.call();
+            call.start(vmservice::Vm::GetMigrationStatus, request).await
+        })
+        .await
+    }
+
+    /// Repeats a call without an effect until its reply arrives, but only for a limited time.
+    async fn repeat<T>(&self, call: impl AsyncFn() -> Result<T, Status>) -> Result<T, CallError> {
+        let mut attempts = RECONNECT_TIMEOUT.as_millis() / RECONNECT_INTERVAL.as_millis();
+        loop {
+            match call().await.map_err(CallError::from) {
+                Err(error) if error.is_reply_lost() && attempts != 0 => {
+                    attempts -= 1;
+                    PolledTimer::new(&self.driver)
+                        .sleep(RECONNECT_INTERVAL)
+                        .await;
+                }
+                result => return result,
+            }
+        }
     }
 
     /// Waits for events after a sequence number. Can return without an event.
@@ -353,27 +372,17 @@ impl Vmm {
         migration_id: &str,
         after_sequence: u64,
     ) -> Result<vmservice::WaitMigrationEventsResponse, CallError> {
-        let mut attempts = RECONNECT_TIMEOUT.as_millis() / RECONNECT_INTERVAL.as_millis();
-        loop {
+        self.repeat(async || {
             let request = vmservice::WaitMigrationEventsRequest {
                 migration_id: migration_id.into(),
                 after_sequence,
                 max_wait_ms: EVENT_WAIT.as_millis() as u32,
             };
             let call = self.client.call();
-            let result = call
-                .start(vmservice::Vm::WaitMigrationEvents, request)
-                .await;
-            match result.map_err(CallError::from) {
-                Err(error) if error.is_reply_lost() && attempts != 0 => {
-                    attempts -= 1;
-                    PolledTimer::new(&self.driver)
-                        .sleep(RECONNECT_INTERVAL)
-                        .await;
-                }
-                result => return result,
-            }
-        }
+            call.start(vmservice::Vm::WaitMigrationEvents, request)
+                .await
+        })
+        .await
     }
 
     /// Returns all events until the first one of a kind. Fails if the attempt
@@ -459,7 +468,7 @@ mod tests {
         };
         let details = vec![detail("other.Type"), detail("vmservice.MigrationError")];
         let found = CallError::from(status(details));
-        assert_eq!(found.error.as_ref(), Some(&error));
+        assert_eq!(found.error.as_deref(), Some(&error));
         assert_eq!(
             found.to_string(),
             "the guest crashed [GUEST_INITIATED, source, CRASH]\n  \

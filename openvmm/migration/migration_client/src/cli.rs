@@ -36,7 +36,7 @@ use vmservice::MigrationNotReadyAction;
     0  the command succeeded, or the VM moved\n  \
     1  the command failed. \"status\" shows the state of the VM\n  \
     3  the VM did not move, and stays on the source\n  \
-    4  an operator must decide where the VM runs\n  \
+    4  an operator must act. The output contains what to do\n  \
     5  the VM is lost. Only possible with \"--not-ready post-copy\"")]
 pub struct Cli {
     #[clap(subcommand)]
@@ -292,7 +292,7 @@ pub enum Verdict {
     Done,
     /// The VM did not move, and stays on the source.
     NotMoved,
-    /// An operator must decide where the VM runs.
+    /// An operator must decide where the VM runs, or repair a node.
     Undecided,
     /// The VM cannot continue on any node.
     Lost,
@@ -433,9 +433,13 @@ fn describe_status(properties: &vmservice::PropertiesVmResponse) -> String {
             "ownership_transfer_ready",
             status.ownership_transfer_ready.to_string(),
         ),
-        ("vm_has_run", status.vm_has_run.to_string()),
+        ("vm_execution", format!("{:?}", status.vm_execution())),
+        ("worker_state", format!("{:?}", status.worker_state())),
     ] {
         text += &format!("\n{name}: {value}");
+    }
+    for resource in &status.unresolved_resources {
+        text += &format!("\nunresolved: {}, {:?}", resource.name, resource.state());
     }
     if let Some(memory) = &status.post_copy {
         text += &format!("\n{}", workflow::describe_missing_memory(memory));
@@ -445,6 +449,10 @@ fn describe_status(properties: &vmservice::PropertiesVmResponse) -> String {
     }
     if let Some(error) = &status.error {
         text += &format!("\nerror: {}", describe_error(error));
+    }
+    let recovery = status.recovery.as_ref();
+    if let Some(recovery) = recovery.and_then(workflow::describe_recovery) {
+        text += &format!("\n{recovery}");
     }
     text
 }
