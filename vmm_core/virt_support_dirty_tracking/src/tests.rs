@@ -218,6 +218,40 @@ fn tracking_has_one_user() {
     tracking.start(&layout()).unwrap();
 }
 
+/// The state of the bits after an earlier attempt does not matter, also after a second
+/// failure.
+#[test]
+fn start_repairs_an_incomplete_end() {
+    // The last attempt disabled the bits of no page, of some pages, or of all pages.
+    for disabled in [0, BLOCK_PAGES + 1, PAGES] {
+        let memory = SimulatedMemory::new(PAGES, 1, 4095);
+        let tracking = memory.tracking();
+        let tracker = tracking.start(&layout()).unwrap();
+        memory.end_disable_at(disabled);
+        drop(tracker);
+        assert_eq!(memory.is_enabled(), disabled == 0);
+
+        // The processor caches the translations, and does not set all of the bits.
+        for page in some_pages() {
+            memory.write(0, page);
+        }
+        memory.fail_enable();
+        assert!(tracking.start(&layout()).is_err());
+        let tracker = tracking.start(&layout()).unwrap();
+        // This write uses a cached translation.
+        for page in some_pages() {
+            memory.write(0, page);
+        }
+        tracker.refresh(RefreshDetail::Ranges).unwrap();
+        assert!(collect(&*tracker).is_superset(&some_pages()));
+
+        for page in some_pages() {
+            memory.write(0, page);
+        }
+        assert_eq!(collect_final(&*tracker), some_pages(), "{disabled}");
+    }
+}
+
 #[test]
 fn removal_of_the_vm_does_not_wait_for_the_hypervisor() {
     let memory = SimulatedMemory::new(PAGES, 1, 4095);

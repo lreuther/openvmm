@@ -283,6 +283,9 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
         MAX_CALL_RANGES
     }
 
+    /// Always sets the property. Its value does not show whether the hypervisor has completed
+    /// an earlier change: it can be off as soon as the hypervisor starts to disable the bits.
+    /// The next change first completes the earlier one.
     fn enable(&self) -> Result<(), DirtyTrackingError> {
         // TODO: Remove this after the race test has passed on such hosts.
         tracing::warn!(
@@ -308,10 +311,10 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
             self.kernel.set_tracking(TRACKING_OFF)
         });
         if let Err(error) = result {
-            // The VM can run, but slower.
+            // The VM can run, but slower. The next `enable` starts from this state.
             tracing::warn!(
                 error = &error as &dyn std::error::Error,
-                "failed to disable the dirty bits"
+                "failed to disable the dirty bits, so the VM may be slower"
             );
         }
     }
@@ -399,6 +402,8 @@ mod tests {
         tracking: u64,
         /// The next calls to change the property fail.
         property_failures: usize,
+        /// A failed call has already changed the value, and the bits of the first pages.
+        changes_partly: Option<usize>,
         /// The pages whose dirty bits were set.
         set_dirty: Vec<Range<u64>>,
         mapping_version: u64,
@@ -464,7 +469,10 @@ mod tests {
             {
                 return Err(errno(libc::EINVAL));
             }
-            assert_eq!(self.state.lock().tracking, TRACKING_ON);
+            if self.state.lock().tracking != TRACKING_ON {
+                assert_eq!(flags, SET_DIRTY, "only the end of the tracking does this");
+                return Err(errno(libc::EIO));
+            }
             assert_eq!(states.len() as u64, range_count);
             let count = range_count.min(MAX_CALL_RANGES as u64) as usize;
             if flags == SET_DIRTY {
@@ -515,10 +523,22 @@ mod tests {
             let mut state = self.state.lock();
             if state.property_failures > 0 {
                 state.property_failures -= 1;
+                if let Some(pages) = state.changes_partly
+                    && (value, state.tracking) == (TRACKING_OFF, TRACKING_ON)
+                {
+                    self.memory.end_disable_at(pages);
+                    self.memory.disable();
+                    state.tracking = TRACKING_OFF;
+                }
                 return Err(KernelError::Kernel(errno(libc::EIO)));
             }
             match value {
                 TRACKING_ON => self.memory.enable().unwrap(),
+                // Completes an earlier call.
+                TRACKING_OFF if !self.memory.is_enabled() => {
+                    self.memory.enable().unwrap();
+                    self.memory.disable();
+                }
                 TRACKING_OFF => self.memory.disable(),
                 _ => panic!("invalid value {value:#x}"),
             }
@@ -663,6 +683,49 @@ mod tests {
             .iter()
             .flat_map(|ram| ram.start_4k_gpn()..ram.end_4k_gpn());
         assert!(pages.eq(expected));
+    }
+
+    /// Both calls that disable the bits fail. The value of the property is still on, or it is
+    /// already off, although the hypervisor has only disabled a part of the bits.
+    #[test]
+    fn next_attempt_repairs_a_failed_end() {
+        for changes_partly in [None, Some(BLOCK_PAGES + 700)] {
+            let kernel = SimulatedKernel::new();
+            let tracking = kernel.tracking();
+            let tracker = tracking.start(&ram()).unwrap();
+            {
+                let mut state = kernel.state.lock();
+                state.property_failures = 2;
+                state.changes_partly = changes_partly;
+            }
+            drop(tracker);
+            let is_off = kernel.state.lock().tracking == TRACKING_OFF;
+            assert_eq!(is_off, changes_partly.is_some());
+            assert_eq!(kernel.memory.is_enabled(), !is_off);
+            // The VM runs, and its processor caches translations.
+            let write = || {
+                for page in some_pages() {
+                    kernel.memory.write(0, page);
+                }
+            };
+            write();
+
+            // This attempt fails, and the VM is not affected.
+            kernel.state.lock().property_failures = 1;
+            assert!(tracking.start(&ram()).is_err());
+
+            let tracker = tracking.start(&ram()).unwrap();
+            // The caller sends all memory in the first pass.
+            tracker.refresh(RefreshDetail::Ranges).unwrap();
+            collect(&*tracker, false).1.unwrap();
+            write();
+            tracker.refresh(RefreshDetail::Ranges).unwrap();
+            let (pages, result) = collect(&*tracker, false);
+            result.unwrap();
+            assert_eq!(pages, some_pages());
+            drop(tracker);
+            assert_eq!(kernel.state.lock().tracking, TRACKING_OFF);
+        }
     }
 
     /// The bits of the old mapping are lost.
