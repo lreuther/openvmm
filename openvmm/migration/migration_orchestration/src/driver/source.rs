@@ -754,10 +754,6 @@ impl SourceIo {
                     let text = "this node does not know whether the VM ran there";
                     error = error.with(MigrationErrorItem::new("destination", text));
                 }
-                // The client has to know why no node runs the VM.
-                if let Some(return_error) = &*self.return_error.lock() {
-                    error.items.extend(return_error.items.iter().cloned());
-                }
                 tracing::warn!(
                     error = &error as &dyn std::error::Error,
                     reason = ?error.reason,

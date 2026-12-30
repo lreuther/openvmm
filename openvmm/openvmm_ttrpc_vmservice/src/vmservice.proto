@@ -100,7 +100,8 @@ service VM {
     // has ended on this node, and can be repeated. If it succeeds on the
     // destination, the VM did not run there and cannot run there any more. It
     // fails with FAILED_PRECONDITION if the transfer completed first or the VM
-    // already runs on the destination.
+    // already runs on the destination. On the source, it also fails if the transfer
+    // has ended, but the VM cannot continue. See `recovery` in the status.
     rpc CancelMigration(CancelMigrationRequest) returns (google.protobuf.Empty);
 
     // FinalizeMigration restores the VM on this node, or stops it. It returns
@@ -1711,8 +1712,9 @@ message MigrationStatus {
     // the source, or this is unknown. If set on the destination, the client
     // must not resume the VM on the source.
     bool vm_has_run = 7;
-    // The latest error of the attempt. Always set if the result is not
-    // SUCCEEDED, also after a cancellation.
+    // The first error of the attempt. Later errors do not replace it. Always set if
+    // the result is not SUCCEEDED, also after a cancellation. If the source then
+    // cannot continue the VM, `recovery` contains the reason.
     optional MigrationError error = 8;
     // The time when the transfer last made progress on this node, in
     // milliseconds since the Unix epoch.
@@ -1724,6 +1726,30 @@ message MigrationStatus {
     optional MigrationBlackoutTime blackout_time = 11;
     // Set if the VM can run on the destination before all of its memory has arrived.
     optional MigrationPostCopyStatus post_copy = 12;
+    // Set on the source as soon as it is known whether the VM continues there, after a
+    // failure, a cancellation, or RESUME.
+    optional MigrationRecovery recovery = 13;
+}
+
+// Whether the VM continues on the source.
+enum MigrationRecoveryState {
+    MIGRATION_RECOVERY_STATE_UNSPECIFIED = 0;
+    // The VM is in the state from before the migration.
+    MIGRATION_RECOVERY_STATE_RECOVERED = 1;
+    // An external resource could not be opened again. The VM is stopped, and all of
+    // its resources are closed. Repair the resource, and use RESUME.
+    MIGRATION_RECOVERY_STATE_RETRYABLE = 2;
+    // The VM is lost, and its worker ends.
+    MIGRATION_RECOVERY_STATE_UNUSABLE = 3;
+}
+
+message MigrationRecovery {
+    MigrationRecoveryState state = 1;
+    // Why the latest failed try did not succeed. An item for each external resource or
+    // state unit. Stays set after a later success.
+    optional MigrationError error = 2;
+    // The number of tries that failed.
+    uint32 failures = 3;
 }
 
 // The memory that is missing on the destination. A page has 4096 bytes. OpenVMM updates
