@@ -492,6 +492,10 @@ on the other one. OpenVMM reports reliable facts, and the client decides.
 OpenVMM cannot enforce the last three rules. A client that resumes both nodes runs
 the VM twice, which corrupts everything that the VM shares, such as its storage. A disk with
 `exclusive_lock` is protected: the second VM cannot open it.
+
+The source rejects `RESUME` after it has reported `PEER_BLACKOUT_ENDED`. Do not rely on this:
+the message can be late, or get lost with the connection. The source accepting `RESUME` is
+never a proof.
 ```
 
 `vm_execution` shows whether the processors ran on a node:

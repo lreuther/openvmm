@@ -239,7 +239,14 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 Ok(OwnerEvent::Resume(rpc)) => {
                     if !core.accepts_resume() {
-                        rpc.complete(Err(not_waiting(Role::Source)));
+                        rpc.complete(Err(match core.ran_on_destination() {
+                            true => {
+                                let message = "the VM ran on the destination";
+                                let reason = MigrationErrorReason::ActionNotAccepted;
+                                source.session.local(reason, message)
+                            }
+                            false => not_waiting(Role::Source),
+                        }));
                         continue;
                     }
                     rpc.complete(Ok(()));

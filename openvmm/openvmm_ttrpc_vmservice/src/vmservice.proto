@@ -2019,7 +2019,8 @@ enum MigrationEventKind {
     MIGRATION_EVENT_KIND_BLACKOUT_ENDED = 7;
     // The attempt ended on this node. This is the last event.
     MIGRATION_EVENT_KIND_ENDED = 8;
-    // The VM continues on the destination. Only reported on the source.
+    // The VM continues on the destination. Only reported on the source, which then no
+    // longer accepts RESUME. If this event is missing, the VM can still run there.
     MIGRATION_EVENT_KIND_PEER_BLACKOUT_ENDED = 9;
     // The VM can run on the destination as soon as its state is there, although a part of
     // its memory is missing. TRANSFER_ENDED then usually follows after the end of the
