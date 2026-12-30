@@ -826,7 +826,11 @@ done
             Ok(bytes)
         };
         let pending_io = async || -> anyhow::Result<u64> {
-            let path = format!("pcie-hotplug:{port}");
+            let id = match kind {
+                AcpiDisk::Virtio => "virtio",
+                AcpiDisk::Nvme => "nvme",
+            };
+            let path = format!("pcie:{port}-{id}");
             let node = vm.inspect_vmm(&path).await?;
             let value: serde_json::Value = serde_json::from_str(&node.json().to_string())?;
             match kind {

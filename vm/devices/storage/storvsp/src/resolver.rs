@@ -76,6 +76,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
         );
 
         for ScsiDeviceAndPath { path, device } in resource.devices {
+            let (resolver, scope) = resolver.scoped();
             let device = resolver
                 .resolve(
                     device,
@@ -87,7 +88,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
                 .map_err(|err| Error::Device { path, source: err })?;
 
             controller
-                .attach(path, ScsiControllerDisk { disk: device.0 })
+                .attach(path, ScsiControllerDisk::new_removable(device.0, scope))
                 .map_err(Error::ScsiPathInUse)?;
         }
 
@@ -120,6 +121,7 @@ async fn handle_requests(
         match req {
             ScsiControllerRequest::AddDevice(rpc) => {
                 rpc.handle_failable(async |ScsiDeviceAndPath { path, device }| {
+                    let (resolver, scope) = resolver.scoped();
                     let device = resolver
                         .resolve(
                             device,
@@ -132,7 +134,7 @@ async fn handle_requests(
 
                     if let Some(state) = state.upgrade() {
                         ScsiController { state }
-                            .attach(path, ScsiControllerDisk::new(device.0))
+                            .attach(path, ScsiControllerDisk::new_removable(device.0, scope))
                             .context("failed to attach device")?;
                     }
                     anyhow::Ok(())

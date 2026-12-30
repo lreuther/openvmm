@@ -123,7 +123,7 @@ fn code(reason: Reason) -> Code {
         Reason::NoVm
         | Reason::InvalidVmState
         | Reason::UnsupportedVm
-        | Reason::DevicesChanged
+        | Reason::ChangePending
         | Reason::RoleMismatch
         | Reason::MigrationActive
         | Reason::WaitingForMigration
@@ -250,7 +250,12 @@ pub(super) fn capabilities() -> Option<vmservice::MigrationCapabilities> {
 ///
 /// The patterns name all fields, so that a new one does not compile until
 /// somebody decides about it.
-pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, MigrationError> {
+///
+/// `hypervisor` is the ID of the backend, or why there is none.
+pub(super) fn vm_settings(
+    config: &vmservice::VmConfig,
+    hypervisor: Result<String, Item>,
+) -> Result<VmSettings, MigrationError> {
     check_supported()?;
     let vmservice::VmConfig {
         memory_config,
@@ -370,12 +375,10 @@ pub(super) fn vm_settings(config: &vmservice::VmConfig) -> Result<VmSettings, Mi
         .map(|port| port.port)
         .collect::<Vec<_>>();
     serial_ports.sort_unstable();
-    let hypervisor = openvmm_helpers::hypervisor::choose_hypervisor().map_err(|error| {
-        rejected(Reason::NotSupported, "no hypervisor is available")
-            .with(Item::new("hypervisor", error))
-    })?;
+    let hypervisor = hypervisor
+        .map_err(|item| rejected(Reason::NotSupported, "no hypervisor is available").with(item))?;
     Ok(VmSettings {
-        hypervisor: hypervisor.id().into(),
+        hypervisor,
         hyperv_enlightenments: !disable_hv,
         vmbus: !disable_vmbus,
         serial_ports,
@@ -395,6 +398,10 @@ pub(super) fn with_blockers(
         Err(error) => error,
         Ok(_) => rejected(Reason::UnsupportedVm, "the VM cannot migrate"),
     };
+    // The configuration can already contain the reason.
+    let known = |item: &Item| error.items.iter().any(|known| known.name == item.name);
+    let blockers = blockers.into_iter().filter(|item| !known(item));
+    let blockers = blockers.collect::<Vec<_>>();
     error.items.extend(blockers);
     Err(error)
 }
@@ -431,7 +438,7 @@ fn unsupported_adapters(config: &vmservice::VmConfig) -> Vec<Item> {
     items
 }
 
-fn is_network_adapter(device: &vmservice::PcieDeviceKind) -> bool {
+pub(super) fn is_network_adapter(device: &vmservice::PcieDeviceKind) -> bool {
     use vmservice::pcie_device_kind::Kind;
     use vmservice::virtio_device::Kind as Virtio;
     matches!(
@@ -1550,8 +1557,9 @@ fn unix_ms(time: Timestamp) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::ttrpc::current_vm::CurrentVm;
     use crate::vm_controller::VmControllerEvent;
     use crate::vm_controller::VmControllerRpc;
     use futures::FutureExt;
@@ -1577,7 +1585,7 @@ mod tests {
     }
 
     /// A configuration that can migrate.
-    fn supported_config() -> vmservice::VmConfig {
+    pub(in crate::ttrpc) fn supported_config() -> vmservice::VmConfig {
         vmservice::VmConfig {
             memory_config: Some(Default::default()),
             boot_config: Some(vmservice::vm_config::BootConfig::DirectBoot(
@@ -1678,7 +1686,7 @@ mod tests {
         for (name, change) in changes {
             let mut config = supported_config();
             change(&mut config);
-            let error = vm_settings(&config).unwrap_err();
+            let error = vm_settings(&config, Ok("test".into())).unwrap_err();
             assert_eq!(error.reason, Reason::UnsupportedVm, "{name}");
             assert_eq!(item_names(&error), [*name]);
         }
@@ -1692,17 +1700,18 @@ mod tests {
         }
         // The last VMGS file has a path.
         names.remove("vmgs.backend");
-        let error = vm_settings(&config).unwrap_err();
+        let error = vm_settings(&config, Ok("test".into())).unwrap_err();
         assert_eq!(
             item_names(&error).into_iter().collect::<BTreeSet<_>>(),
             names
         );
 
-        // Needs a hypervisor, which the test computer may not have.
-        match vm_settings(&supported_config()) {
-            Ok(settings) => assert_eq!(settings.serial_ports, [0, 1]),
-            Err(error) => assert_eq!(error.reason, Reason::NotSupported),
-        }
+        let settings = vm_settings(&supported_config(), Ok("test".into())).unwrap();
+        assert_eq!(settings.serial_ports, [0, 1]);
+        assert_eq!(settings.hypervisor, "test");
+        let none = Err(Item::new("hypervisor", "not found"));
+        let error = vm_settings(&supported_config(), none).unwrap_err();
+        assert_eq!(error.reason, Reason::NotSupported);
     }
 
     /// Only files that OpenVMM can open again can move.
@@ -2893,6 +2902,11 @@ mod tests {
         registry: ResourceRegistry,
         requests: mesh::Receiver<VmControllerRpc>,
         updates: mesh::Sender<VmControllerEvent>,
+        /// The requests to the SCSI controller of the VM.
+        scsi: mesh::Receiver<storvsp_resources::ScsiControllerRequest>,
+        /// The other requests to the worker.
+        vm_requests: mesh::Receiver<openvmm_defs::rpc::VmRpc>,
+        settings: host_resources::HostSettings,
         task: Task<()>,
         _worker: mesh::Sender<mesh_worker::WorkerRpc<()>>,
         _dir: tempfile::TempDir,
@@ -2910,13 +2924,18 @@ mod tests {
             service.vm_controller = Some(controller);
             service.vm_controller_events = Some(events);
             service.is_destination = is_destination;
-            service.migration_settings = Ok(VmSettings {
-                hypervisor: "test".into(),
-                hyperv_enlightenments: true,
-                vmbus: true,
-                serial_ports: Vec::new(),
-                hardware: Vec::new(),
-            });
+            let hypervisor = Ok("test".into());
+            let settings = host_resources::HostSettings::default();
+            let config = vmservice::VmConfig {
+                serial_config: None,
+                ..supported_config()
+            };
+            service.current_vm = CurrentVm::new(config, hypervisor, settings.clone());
+            let (scsi_rpc, scsi) = mesh::channel();
+            let (worker_rpc, vm_requests) = mesh::channel();
+            let vm = Arc::get_mut(service.vm.as_mut().unwrap()).unwrap();
+            vm.scsi_rpc = Some(scsi_rpc);
+            vm.worker_rpc = worker_rpc;
             let registry = service.registry.clone();
             let task = driver.spawn("service", async move {
                 service.run(listener, worker_recv).await.unwrap();
@@ -2927,6 +2946,9 @@ mod tests {
                 registry,
                 requests,
                 updates,
+                scsi,
+                vm_requests,
+                settings,
                 task,
                 _worker: worker,
                 _dir: dir,
@@ -3416,16 +3438,102 @@ mod tests {
         server.update(update(Event::AttemptEnded));
         resume.await.unwrap();
         assert_eq!(server.vm_state().await, vmservice::VmState::Running);
-        let _ = modify(&server).await;
-        // Its devices may have changed.
-        let mut again = server.request(Role::Source);
-        again.migration_id = "n".into();
-        check_failed(
-            server.start(again).await,
-            code,
-            Api::DevicesChanged,
-            &["ModifyResource"],
-        );
+        let status = modify(&server).await.unwrap_err();
+        assert!(status.details.is_empty(), "{status:?}");
+    }
+
+    /// The configuration must not change during an attempt, and an attempt needs the current one.
+    /// Earlier changes do not matter.
+    #[async_test]
+    async fn changes_and_attempts_exclude_each_other(driver: DefaultDriver) {
+        use openvmm_defs::rpc::VmRpc;
+        use storvsp_resources::ScsiControllerRequest;
+        use vmservice::MigrationErrorReason as Api;
+        use vmservice::ModifyType;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(4096).unwrap();
+        let path = file.path().to_str().unwrap().to_owned();
+        let modify = |server: &Server, kind: ModifyType, lun| {
+            let disk = vmservice::ScsiDisk {
+                lun,
+                host_path: path.clone(),
+                ..Default::default()
+            };
+            let request = vmservice::ModifyResourceRequest {
+                r#type: kind as i32,
+                resource: Some(vmservice::modify_resource_request::Resource::ScsiDisk(disk)),
+            };
+            let call = server.client.call();
+            call.start(vmservice::Vm::ModifyResource, request)
+        };
+        let mut server = Server::new(&driver, false);
+        let failed = |error: &str| Err(mesh::error::RemoteError::new(anyhow::anyhow!("{error}")));
+        let code = Code::FailedPrecondition;
+
+        // The worker rejects the disk, or has it.
+        for succeeds in [false, true] {
+            let call = modify(&server, ModifyType::Add, 7);
+            let Some(ScsiControllerRequest::AddDevice(rpc)) = server.scsi.next().await else {
+                panic!("unexpected request");
+            };
+            let start = server.start(server.request(Role::Source)).await;
+            check_failed(start, code, Api::ChangePending, &["ModifyResource"]);
+            assert!(server.requests.try_recv().is_err());
+            rpc.complete(if succeeds { Ok(()) } else { failed("in use") });
+            assert_eq!(call.await.is_ok(), succeeds);
+            let expected = succeeds.then_some("scsi0/7");
+            assert!(server.settings.names().iter().eq(expected));
+        }
+
+        // The status of a removal is not needed to migrate.
+        let request = vmservice::RemovePcieDeviceRequest {
+            port_name: "p".into(),
+            mode: vmservice::PcieRemovalMode::Surprise as i32,
+            request_id: guid::Guid::new_random().to_string(),
+        };
+        let call = server.client.call();
+        let call = call.start(vmservice::Vm::RemovePcieDevice, request);
+        call.await.unwrap();
+        let start = server.start(server.request(Role::Source)).await;
+        check_failed(start, code, Api::ChangePending, &["RemovePcieDevice"]);
+        let Some(VmRpc::RemovePcieDevice(rpc)) = server.vm_requests.next().await else {
+            panic!("unexpected request");
+        };
+        rpc.complete(failed("no device"));
+
+        // This fails before the worker gets a request, and changes nothing.
+        let call = server.client.call();
+        let request = vmservice::ModifyResourceRequest::default();
+        let call = call.start(vmservice::Vm::ModifyResource, request);
+        call.await.unwrap_err();
+
+        let _peer = server.start_valid(Role::Source).await;
+        let call = modify(&server, ModifyType::Remove, 7);
+        check_failed(call.await, code, Api::MigrationActive, &["migration_id"]);
+        assert!(server.scsi.try_recv().is_err());
+
+        // The VM continues on the source, and can change again.
+        server.update(returned(true));
+        server.update(ended(Reason::ConnectionLost, None));
+        server.update(update(Event::AttemptEnded));
+        while server.status().await.phase() != Phase::Ended {}
+        let call = modify(&server, ModifyType::Remove, 7);
+        let Some(ScsiControllerRequest::RemoveDevice(rpc)) = server.scsi.next().await else {
+            panic!("unexpected request");
+        };
+        rpc.complete(Ok(()));
+        call.await.unwrap();
+        assert!(server.settings.names().is_empty());
+        let mut request = server.request(Role::Source);
+        request.migration_id = "n".into();
+        let (socket, _peer) = connection();
+        server.registry.register("a".into(), socket.into()).unwrap();
+        let start = server.start(request);
+        let Some(VmControllerRpc::StartMigration(rpc)) = server.requests.next().await else {
+            panic!("unexpected request");
+        };
+        rpc.complete(Ok(()));
+        start.await.unwrap();
     }
 
     #[async_test]

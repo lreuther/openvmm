@@ -26,8 +26,10 @@ pub fn describe(config: &vmservice::VmConfig) -> Vec<(String, String)> {
     let mut items = vec![("boot".into(), boot.into())];
     describe_smbios(&mut items, config.smbios_config.clone().unwrap_or_default());
     let adapters = config.devices_config.iter().flat_map(|c| &c.nic_config);
-    // The guest finds them by their order, if they are not on VMBus.
-    items.extend(adapters.enumerate().map(|(index, nic)| {
+    // The guest finds them by their order, if they are not on VMBus. An adapter on VMBus can be
+    // added later, and does not change the number of the others.
+    let mut number = 0;
+    items.extend(adapters.map(|nic| {
         let vmservice::NicConfig {
             nic_id,
             // The external resource contains it.
@@ -39,7 +41,10 @@ pub fn describe(config: &vmservice::VmConfig) -> Vec<(String, String)> {
         } = nic;
         let frontend = match vmservice::NicFrontend::from_i32(*frontend) {
             Some(vmservice::NicFrontend::Vmbus) => "VMBus".into(),
-            Some(vmservice::NicFrontend::Virtio) => format!("virtio, number {index}"),
+            Some(vmservice::NicFrontend::Virtio) => {
+                number += 1;
+                format!("virtio, number {}", number - 1)
+            }
             None => "unknown".into(),
         };
         (net_name(nic_id), frontend)
@@ -173,6 +178,7 @@ fn describe_device(device: &vmservice::PcieDeviceKind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     use test_with_tracing::test;
     use vmservice::pcie_device_kind::Kind as Pcie;
     use vmservice::virtio_device::Kind as Virtio;
@@ -311,6 +317,15 @@ mod tests {
         let adapters = &mut other.devices_config.as_mut().unwrap().nic_config;
         adapters.reverse();
         assert_ne!(describe(&one), describe(&other));
+
+        // An adapter on VMBus is at another place if it was added later.
+        let with_vmbus = |index| {
+            let mut vm = one.clone();
+            let adapters = &mut vm.devices_config.as_mut().unwrap().nic_config;
+            adapters.insert(index, Default::default());
+            describe(&vm).into_iter().collect::<BTreeSet<_>>()
+        };
+        assert_eq!(with_vmbus(0), with_vmbus(2));
 
         // The backends are different on each node.
         let mut other = vm();

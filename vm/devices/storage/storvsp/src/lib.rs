@@ -112,6 +112,7 @@ use task_control::TaskControl;
 use thiserror::Error;
 use tracing_helpers::ErrorValueExt;
 use unicycle::FuturesUnordered;
+use vm_resource::ResolverScope;
 use vmbus_async::queue;
 use vmbus_async::queue::ExternalDataError;
 use vmbus_async::queue::IncomingPacket;
@@ -1803,12 +1804,21 @@ impl StorageDevice {
 #[derive(Clone)]
 pub struct ScsiControllerDisk {
     disk: Arc<dyn AsyncScsiDisk>,
+    _scope: Option<Arc<ResolverScope>>,
 }
 
 impl ScsiControllerDisk {
     /// Creates a new controller disk from an async SCSI disk.
     pub fn new(disk: Arc<dyn AsyncScsiDisk>) -> Self {
-        Self { disk }
+        Self { disk, _scope: None }
+    }
+
+    /// Creates a disk whose resources are forgotten with its removal.
+    fn new_removable(disk: Arc<dyn AsyncScsiDisk>, scope: ResolverScope) -> Self {
+        Self {
+            disk,
+            _scope: Some(Arc::new(scope)),
+        }
     }
 }
 

@@ -87,6 +87,7 @@ use std::future::Future;
 use std::future::ready;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Weak;
 use thiserror::Error;
 
 /// A disk operation error.
@@ -331,6 +332,17 @@ struct DiskInner<T: ?Sized = dyn DynDisk> {
     disk: T,
 }
 
+/// Refers to a [`Disk`] without keeping it.
+#[derive(Clone)]
+pub struct WeakDisk(Weak<DiskInner>);
+
+impl WeakDisk {
+    /// Whether somebody still uses the disk.
+    pub fn is_in_use(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
 /// Errors that can occur when creating a `Disk`.
 #[derive(Debug, Error)]
 pub enum InvalidDisk {
@@ -343,6 +355,11 @@ pub enum InvalidDisk {
 }
 
 impl Disk {
+    /// Returns a reference that does not keep the disk.
+    pub fn downgrade(&self) -> WeakDisk {
+        WeakDisk(Arc::downgrade(&self.0))
+    }
+
     /// Returns a new disk wrapping the given backing object.
     pub fn new(disk: impl 'static + DiskIo) -> Result<Self, InvalidDisk> {
         // Cache the metadata locally to validate it and so that it can be
