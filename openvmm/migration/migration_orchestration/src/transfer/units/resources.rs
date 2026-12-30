@@ -306,7 +306,10 @@ impl SourceTasks<'_> {
         let _ = self.transfer_resource(index).await;
         match tasks.transfer_ended(index).await {
             Return::Original => {
-                all_open(&tasks.returned).await;
+                if !self.all_returned().await {
+                    // The end of the worker closes it.
+                    return;
+                }
                 let node = self.resumed();
                 let phase = node.map(|node| MigrationPhase::VmResumed { node });
                 tasks.resource_leaves(index, phase).await;

@@ -94,6 +94,8 @@ pub enum Report {
     ResourcesReopened,
     /// One of them cannot be opened. All are closed.
     ReopenFailed(MigrationError),
+    /// A unit did not start again on the source. All units are stopped.
+    ReturnFailed(MigrationError),
 }
 
 /// The result of a task. It has reported its error, or the attempt ends for
@@ -210,6 +212,8 @@ struct Tasks<'a> {
     resources: Vec<Resource>,
     /// When the unit with the virtual processors started.
     processors_started: OnceLock<HostTime>,
+    /// The start of the processors was called, after the VM had stopped on the source.
+    processors_ran: AtomicBool,
     /// Opens when the transfer ends early. The tasks end their current
     /// operation, and wait for nothing else.
     aborted: Gate,
@@ -218,12 +222,15 @@ struct Tasks<'a> {
     transfer_ended: Vec<Gate>,
     direction: OnceLock<Return>,
     returning: Gate,
-    /// Open when each unit has the state that it needs after the attempt.
+    /// Open when the start of each unit has ended, so that the VM continues on the source. This
+    /// includes a failure.
     returned: Vec<Gate>,
+    /// The units that did not start again on the source.
+    not_returned: Mutex<Vec<Item>>,
+    /// Open when each unit has stopped, because the VM does not run on this node any more.
+    stopped: Vec<Gate>,
     /// Open when each unit and each resource knows that the attempt is over.
     left: Vec<Gate>,
-    /// A unit could not return to the state that it needs.
-    lost: AtomicBool,
 }
 
 impl<'a> Tasks<'a> {
@@ -249,14 +256,16 @@ impl<'a> Tasks<'a> {
             activities,
             resources: resources.map(|r| Resource::new(r, open)).collect(),
             processors_started: OnceLock::new(),
+            processors_ran: AtomicBool::new(false),
             aborted: Gate::default(),
             reports,
             transfer_ended: gates(tasks),
             direction: OnceLock::new(),
             returning: Gate::default(),
             returned: gates(units.len()),
+            not_returned: Mutex::default(),
+            stopped: gates(units.len()),
             left: gates(tasks),
-            lost: AtomicBool::new(false),
         }
     }
 
@@ -364,45 +373,68 @@ impl<'a> Tasks<'a> {
         *self.direction.get().expect("the gate is open")
     }
 
-    /// Brings a unit into the state that it needs after the attempt. No unit
-    /// starts before all operations of the transfer have ended.
-    async fn give_back(&self, index: usize, unit: &mut Unit, starts: bool) {
-        let operation = if starts {
-            for &dependency in &unit.dependencies {
-                self.returned[dependency].wait().await;
-            }
-            unit.control.start()
-        } else {
-            for &dependent in &unit.dependents {
-                self.returned[dependent].wait().await;
-            }
-            unit.control.stop()
-        };
-        let mut operation = operation;
-        let limit = self.session.timeouts().step;
-        let mut limit = CancelContext::new().with_timeout(limit);
-        let result = match limit.until_cancelled(&mut operation).await {
-            Ok(result) => result,
-            Err(_) => {
-                // Nothing else can bring the VM back.
-                tracing::error!(unit = unit.name, starts, "a unit does not answer");
-                operation.await
-            }
-        };
-        if starts && unit.processors && result.is_ok() {
-            let _ = self.processors_started.set(HostTime::now());
+    /// Starts a unit again, because the VM continues on the source. No unit starts before all
+    /// operations of the transfer have ended.
+    ///
+    /// After a failure, no other unit starts: the VM is lost, and a dependent of the failed unit
+    /// must not run without it.
+    async fn start_again(&self, index: usize, unit: &mut Unit, vm_was_stopped: bool) {
+        for &dependency in &unit.dependencies {
+            self.returned[dependency].wait().await;
         }
-        if let Err(error) = result {
+        if self.not_returned.lock().is_empty() {
+            if unit.processors && vm_was_stopped {
+                self.processors_ran.store(true, Ordering::Relaxed);
+            }
+            match self.until_end(&unit.name, unit.control.start()).await {
+                Ok(()) => {
+                    if unit.processors {
+                        let _ = self.processors_started.set(HostTime::now());
+                    }
+                    *self.activities[index].1.lock() = "runs";
+                }
+                Err(UnitError::Failed(error) | UnitError::InvalidState(error)) => {
+                    tracing::error!(
+                        unit = unit.name,
+                        error = error.as_ref() as &dyn std::error::Error,
+                        "a unit cannot start again"
+                    );
+                    let item = Item::from_error(&unit.name, &*error);
+                    self.not_returned.lock().push(item);
+                }
+            }
+        }
+        self.returned[index].open();
+    }
+
+    /// Stops a unit, because the VM does not run on this node any more.
+    async fn stop(&self, index: usize, unit: &mut Unit) {
+        for &dependent in &unit.dependents {
+            self.stopped[dependent].wait().await;
+        }
+        if let Err(error) = self.until_end(&unit.name, unit.control.stop()).await {
             tracing::error!(
                 unit = unit.name,
-                starts,
                 error = &error as &dyn std::error::Error,
-                "a unit cannot return to its state from before the migration"
+                "a unit cannot be stopped"
             );
-            self.lost.store(true, Ordering::Relaxed);
         }
-        *self.activities[index].1.lock() = if starts { "runs" } else { "stopped" };
-        self.returned[index].open();
+        *self.activities[index].1.lock() = "stopped";
+        self.stopped[index].open();
+    }
+
+    /// Waits for an operation without which the attempt cannot end.
+    async fn until_end<T>(&self, name: &str, operation: impl Future<Output = T>) -> T {
+        let mut operation = pin!(operation);
+        let limit = self.session.timeouts().step;
+        let mut limit = CancelContext::new().with_timeout(limit);
+        match limit.until_cancelled(&mut operation).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!(unit = name, "a unit does not answer");
+                operation.await
+            }
+        }
     }
 
     /// Tells a unit about a phase, if its contract contains this phase.
@@ -579,9 +611,9 @@ impl<'a> SourceTasks<'a> {
         self.tasks.inspect(resp);
     }
 
-    /// Whether the VM can continue after all units have returned.
-    pub fn usable(&self) -> bool {
-        !self.tasks.lost.load(Ordering::Relaxed)
+    /// Whether a processor can have run on this node after the VM had stopped.
+    pub fn processors_ran(&self) -> bool {
+        self.tasks.processors_ran.load(Ordering::Relaxed)
     }
 
     /// Waits until the destination has received the state of all units.
@@ -597,21 +629,46 @@ impl<'a> SourceTasks<'a> {
         match tasks.transfer_ended(index).await {
             Return::Original => {
                 match self.running {
-                    true => tasks.give_back(index, &mut unit, true).await,
+                    true => {
+                        let vm_was_stopped = self.stop_allowed.is_open();
+                        tasks.start_again(index, &mut unit, vm_was_stopped).await;
+                    }
                     // Each unit was already stopped.
                     false => tasks.returned[index].open(),
                 }
-                all_open(&tasks.returned).await;
+                if !self.all_returned().await {
+                    tasks.stop(index, &mut unit).await;
+                    all_open(&tasks.stopped).await;
+                    if index == 0 {
+                        tasks.reports.send(Report::ReturnFailed(self.lost()));
+                    }
+                    return;
+                }
                 tasks.unit_leaves(index, &mut unit, self.resumed()).await;
             }
             Return::Stopped => {
-                tasks.give_back(index, &mut unit, false).await;
+                tasks.stop(index, &mut unit).await;
                 tasks.left[index].open();
             }
         }
         // The owner of the VM gets the resources together with the units.
         all_open(&tasks.left).await;
         tasks.report(UnitStep::Returned);
+    }
+
+    /// Waits until the start of all units has ended. Returns whether the VM is in the state from
+    /// before the migration.
+    async fn all_returned(&self) -> bool {
+        all_open(&self.tasks.returned).await;
+        self.tasks.not_returned.lock().is_empty()
+    }
+
+    /// Returns why the VM is lost.
+    fn lost(&self) -> MigrationError {
+        let message = "the VM cannot start again on the source";
+        let mut error = self.tasks.session.local(Reason::Internal, message);
+        error.items = self.tasks.not_returned.lock().clone();
+        error
     }
 
     /// Whether the processors run again after an interruption.
@@ -801,8 +858,6 @@ pub struct DestinationTasks<'a> {
     received: Vec<Gate>,
     /// The received bytes of all units.
     received_bytes: AtomicU64,
-    /// The start of the processors was called.
-    processors_ran: AtomicBool,
 }
 
 impl<'a> DestinationTasks<'a> {
@@ -847,7 +902,6 @@ impl<'a> DestinationTasks<'a> {
             .dependent(),
             received: gates(units.len()),
             received_bytes: AtomicU64::new(0),
-            processors_ran: AtomicBool::new(false),
         }
     }
 
@@ -864,8 +918,8 @@ impl<'a> DestinationTasks<'a> {
     }
 
     /// Waits until all units have stopped, after [`Self::end`].
-    pub async fn all_returned(&self) {
-        all_open(&self.tasks.returned).await;
+    pub async fn all_stopped(&self) {
+        all_open(&self.tasks.stopped).await;
     }
 
     /// Waits until all units and resources know that the migration has ended.
@@ -884,7 +938,7 @@ impl<'a> DestinationTasks<'a> {
 
     /// Whether a processor of the VM can have run on this node.
     pub fn processors_ran(&self) -> bool {
-        self.processors_ran.load(Ordering::Relaxed)
+        self.tasks.processors_ran.load(Ordering::Relaxed)
     }
 
     /// Waits until the memory and the state of all units have arrived.
@@ -898,7 +952,7 @@ impl<'a> DestinationTasks<'a> {
     pub async fn run(&self, index: usize, mut unit: Unit, position: usize, channel: Channel) {
         let _ = self.transfer(index, &mut unit, position, channel).await;
         self.tasks.transfer_ended(index).await;
-        self.tasks.give_back(index, &mut unit, false).await;
+        self.tasks.stop(index, &mut unit).await;
     }
 
     async fn transfer(
@@ -967,7 +1021,7 @@ impl<'a> DestinationTasks<'a> {
                     .await?;
             }
             if unit.processors {
-                self.processors_ran.store(true, Ordering::Relaxed);
+                tasks.processors_ran.store(true, Ordering::Relaxed);
             }
             tasks
                 .run(&self.start, index, &unit.name, unit.control.start())

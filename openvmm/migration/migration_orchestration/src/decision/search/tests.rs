@@ -71,6 +71,17 @@ fn one_failure_of_a_paused_vm() {
     });
 }
 
+#[test]
+fn failed_return_is_found() {
+    let limits = Limits {
+        failures: 2,
+        kinds: &[Failure::Unit],
+        ..Limits::NONE
+    };
+    let mistake = Some(Mistake::IgnoresFailedStart);
+    explore([Pair::new(Setup::Equal, &limits, mistake)]).expect_err("this is not found");
+}
+
 /// Defines one test for each combination of failures, because all combinations
 /// together take too long.
 macro_rules! failure_tests {
@@ -93,6 +104,7 @@ fn two_failures(kinds: &'static [Failure]) {
 
 failure_tests! {
     two_failures,
+    failed_units: [Unit],
     failed_connection_and_transfer: [Connection, Transfer],
     failed_connection_and_unit: [Connection, Unit],
     failed_connection_and_worker: [Connection, Worker],
@@ -484,6 +496,11 @@ fn transitions_are_the_specified_ones() {
             kinds: &[Failure::Resource, Failure::Transfer],
             ..RESOURCE
         },
+        Limits {
+            failures: 2,
+            kinds: &[Failure::Unit],
+            ..Limits::NONE
+        },
     ];
     let any_setup = any_setup.iter().map(|limits| (&SETUPS[..], limits));
     let same_setup = same_setup.iter().map(|limits| (&SETUPS[..1], limits));
@@ -590,9 +607,11 @@ source Waiting Resume Returning
 source Returning ResourcesReopened =
 source Returning ReopenFailed Waiting
 source Returning AllReturned Cleanup
+source Returning ReturnFailed Cleanup
 source Recovering ResourcesReopened =
 source Recovering ReopenFailed Waiting
 source Recovering AllReturned Cleanup
+source Recovering ReturnFailed Cleanup
 source Cleanup CleanedUp Ended
 
 destination Protocol Offer{complete:true} Compare

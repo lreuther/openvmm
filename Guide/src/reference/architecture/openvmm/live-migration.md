@@ -168,6 +168,10 @@ file, and the properties of a network device. If a check fails, `RESUME` fails w
 continues. If this fails, the VM stays stopped, and the source waits for `FinalizeMigration`
 with the reason `RESOURCE_UNAVAILABLE`. Repair the resource, and send `RESUME` again.
 
+If a device or the processors do not start again, the VM is lost. `RESUME` fails with
+`INTERNAL`, and names the part. No action is possible any more, and the attempt ends together
+with the VM worker. Then boot the VM again.
+
 **The network learns the new location of the VM** after the VM runs. OpenVMM sends five RARP
 requests with the address of each adapter in the first 350 ms. Without them, the switches would
 continue to send packets to the source until the guest sends something.

@@ -198,7 +198,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                 Report::UnitTimeout(error) => {
                     destination.unit_failed(error, DestinationEvent::UnitTimeout)
                 }
-                Report::ResourcesReopened | Report::ReopenFailed(_) => {
+                Report::ResourcesReopened | Report::ReopenFailed(_) | Report::ReturnFailed(_) => {
                     unreachable!("only the source does this")
                 }
             },
@@ -520,7 +520,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                         if tasks_exist {
                             let ended = CancelContext::new()
                                 .with_timeout(UNITS_TIMEOUT)
-                                .until_cancelled(tasks.all_returned())
+                                .until_cancelled(tasks.all_stopped())
                                 .await;
                             if ended.is_err() {
                                 tracing::error!("a state unit does not answer any more");

@@ -24,6 +24,7 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ReadinessPolicy;
+use openvmm_defs::migration::ReturnResult;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::TransferResult;
 use openvmm_defs::migration::VmSettings;
@@ -712,9 +713,11 @@ pub(super) struct Attempt {
     vm_is_gone: bool,
     /// The VM could not run on this node.
     resume_failed: bool,
-    /// The VM cannot continue on the source, although the source was not ready for the
+    /// The VM cannot continue on the source now, although the source was not ready for the
     /// ownership transfer.
     cannot_return: bool,
+    /// The VM is lost on the source, and the worker ends.
+    is_lost: bool,
     /// The worker did not stop. This process is not usable any more.
     stop_error: Option<MigrationError>,
     /// Set if the VM can run on the destination before all of its memory has arrived.
@@ -749,6 +752,7 @@ impl Attempt {
             vm_is_gone: false,
             resume_failed: false,
             cannot_return: false,
+            is_lost: false,
             stop_error: None,
             post_copy_start: None,
             waiters: BTreeMap::new(),
@@ -1107,11 +1111,7 @@ impl Attempt {
                 self.status.ownership_transfer_ready = true;
                 Kind::OwnershipTransferReady
             }
-            // The end of the transfer follows, and describes the reason.
-            MigrationEventKind::VmCannotReturn => {
-                self.cannot_return = true;
-                return None;
-            }
+            MigrationEventKind::ReturnEnded(result) => return self.return_ended(result),
             MigrationEventKind::TransferEnded(result) => {
                 self.transfer_ended_with(result, time);
                 return None;
@@ -1126,11 +1126,9 @@ impl Attempt {
                     self.vm_runs_on_destination();
                 }
                 self.push(Kind::BlackoutEnded, time);
-                // The client of a destination waits until the source knows this.
-                if self.role == Role::Source {
-                    self.complete_resume();
-                }
-                return Some(VmChange::Continues { running });
+                // The source reports separately whether the VM continues.
+                let is_destination = self.role == Role::Destination;
+                return is_destination.then_some(VmChange::Continues { running });
             }
             MigrationEventKind::PeerBlackoutEnded { time: blackout } => {
                 self.set_blackout_time(blackout);
@@ -1155,6 +1153,39 @@ impl Attempt {
         };
         self.push(kind, time);
         None
+    }
+
+    /// The source has tried to continue the VM. Its end of the transfer can follow.
+    fn return_ended(&mut self, result: ReturnResult) -> Option<VmChange> {
+        self.resuming = false;
+        match result {
+            ReturnResult::Complete { running } => {
+                if let Some(response) = self.resume.take() {
+                    response.send(Ok(()));
+                }
+                return Some(VmChange::Continues { running });
+            }
+            ReturnResult::Retryable(error) => {
+                self.cannot_return = true;
+                self.return_failed(&error);
+                if self.transfer_ended() {
+                    self.status.phase = Phase::AwaitingFinalize as i32;
+                }
+            }
+            ReturnResult::Unusable(error) => {
+                self.is_lost = true;
+                // The worker knows this, and says it at its end.
+                self.status.vm_has_run = true;
+                self.return_failed(&error);
+            }
+        }
+        self.set_actions();
+        None
+    }
+
+    fn return_failed(&mut self, error: &MigrationError) {
+        self.set_error(error);
+        self.fail_resume(error);
     }
 
     /// A part of the memory can still be missing there. From now on, nothing can end the
@@ -1188,7 +1219,8 @@ impl Attempt {
             self.set_error(error);
         }
         self.status.result = outcome as i32;
-        let decided_by_client = self.status.ownership_transfer_ready || self.cannot_return;
+        let decided_by_client =
+            (self.status.ownership_transfer_ready || self.cannot_return) && !self.is_lost;
         let waits = error.is_none() || self.role == Role::Source && decided_by_client;
         if waits {
             self.status.phase = match self.resuming {
@@ -1207,13 +1239,6 @@ impl Attempt {
     /// whether it did if it terminates.
     fn can_run_on_source(&self) -> bool {
         self.role == Role::Source && self.resuming
-    }
-
-    fn complete_resume(&mut self) {
-        self.resuming = false;
-        if let Some(response) = self.resume.take() {
-            response.send(Ok(()));
-        }
     }
 
     /// Returns the error of an attempt that ends because a client stops the VM.
@@ -1253,10 +1278,11 @@ impl Attempt {
     }
 
     /// Whether the worker ends because of an error that was already reported. A
-    /// destination does this if it does not get the VM, or cannot run it.
+    /// destination does this if it does not get the VM, or cannot run it. A source does this if
+    /// the VM is lost.
     fn ends_by_design(&self) -> bool {
         let failed = self.transfer_ended() && self.status.result() != Outcome::Succeeded;
-        self.role == Role::Destination && (failed || self.resume_failed)
+        self.is_lost || self.role == Role::Destination && (failed || self.resume_failed)
     }
 
     /// Wakes all calls that wait for events, because the server ends.
@@ -1608,6 +1634,11 @@ mod tests {
         update(Event::TransferEnded(TransferResult::Ended(error)))
     }
 
+    /// The VM continues on the source.
+    fn returned(running: bool) -> MigrationUpdate {
+        update(Event::ReturnEnded(ReturnResult::Complete { running }))
+    }
+
     fn succeeded() -> MigrationUpdate {
         update(Event::TransferEnded(TransferResult::Succeeded))
     }
@@ -1690,8 +1721,9 @@ mod tests {
                 }),
                 Phase::Finalizing,
                 &[],
-                Some(running),
+                None,
             ),
+            (returned(true), Phase::Finalizing, &[], Some(running)),
             (update(Event::AttemptEnded), Phase::Ended, &[], None),
         ];
         let destination: Steps = vec![
@@ -1950,6 +1982,7 @@ mod tests {
                     running: true,
                     time: None,
                 }),
+                returned(true),
                 ended(Reason::ConnectionLost, None),
                 update(Event::AttemptEnded),
             ],
@@ -1965,7 +1998,9 @@ mod tests {
             [
                 update(Event::SetupDone),
                 update(Event::BlackoutStarted),
-                update(Event::VmCannotReturn),
+                update(Event::ReturnEnded(ReturnResult::Retryable(
+                    MigrationError::new(Reason::ResourceUnavailable, None, "no access"),
+                ))),
                 ended(Reason::ConnectionLost, None),
             ],
         );
@@ -2035,15 +2070,87 @@ mod tests {
     #[test]
     fn failed_resume_can_be_repeated() {
         let mut attempt = source_waits(succeeded());
-        let (send, resume) = mesh::oneshot();
-        attempt.resume(send);
-        attempt.apply(MigrationUpdate::Resuming);
         let error = MigrationError::new(Reason::ResourceUnavailable, None, "no access");
-        attempt.apply(MigrationUpdate::ResumeFailed(error.clone()));
-        assert_eq!(call_error(resume).reason, error.reason);
-        assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
-        assert!(!attempt.status.vm_has_run);
-        attempt.check_accepts(Action::Resume).unwrap();
+        for failure in [
+            MigrationUpdate::ResumeFailed(error.clone()),
+            update(Event::ReturnEnded(ReturnResult::Retryable(error.clone()))),
+        ] {
+            let (send, resume) = mesh::oneshot();
+            attempt.resume(send);
+            attempt.apply(MigrationUpdate::Resuming);
+            attempt.apply(failure);
+            assert_eq!(call_error(resume).reason, error.reason);
+            assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
+            assert!(!attempt.status.vm_has_run);
+            attempt.check_accepts(Action::Resume).unwrap();
+        }
+    }
+
+    /// Only one report of the worker is the result of RESUME. The blackout time is no proof.
+    #[test]
+    fn resume_of_the_source_completes_with_its_result() {
+        let gone = || MigrationUpdate::WorkerEnded(Some(Item::new("VM worker", "crashed")));
+        let blackout_ended = || {
+            update(Event::BlackoutEnded {
+                running: true,
+                time: None,
+            })
+        };
+        let start = |blackout_ended| {
+            let mut attempt = source_waits(ended(Reason::ConnectionLost, None));
+            let (send, mut resume) = mesh::oneshot();
+            attempt.resume(send);
+            attempt.apply(MigrationUpdate::Resuming);
+            assert_eq!(attempt.apply(blackout_ended), None);
+            assert!((&mut resume).now_or_never().is_none());
+            (attempt, resume)
+        };
+
+        // A later failure changes nothing.
+        let (mut attempt, resume) = start(blackout_ended());
+        attempt.apply(returned(true));
+        futures::executor::block_on(resume).unwrap().unwrap();
+        attempt.apply(gone());
+
+        // The worker terminates before it knows the result.
+        let (mut attempt, resume) = start(blackout_ended());
+        attempt.apply(gone());
+        assert_eq!(call_error(resume).reason, Reason::WorkerTerminated);
+        assert!(attempt.status.vm_has_run);
+
+        // A unit does not start. The worker ends because of this.
+        for processors_ran in [false, true] {
+            let (mut attempt, resume) = start(update(Event::Progress));
+            let error = MigrationError::new(Reason::Internal, None, "a unit does not start");
+            let lost = update(Event::ReturnEnded(ReturnResult::Unusable(error)));
+            assert_eq!(attempt.apply(lost), None);
+            assert_eq!(call_error(resume).reason, Reason::Internal);
+            assert_eq!(attempt.status.allowed_actions().count(), 0);
+            assert!(attempt.status.vm_has_run, "nobody knows this yet");
+            attempt.apply(update(Event::WorkerEnds { processors_ran }));
+            attempt.apply(gone());
+            assert_eq!(attempt.phase(), Phase::Ended);
+            assert_eq!(attempt.status.vm_has_run, processors_ran);
+            let expected = vmservice::MigrationErrorReason::Internal;
+            assert_eq!(reason(&attempt), Some(expected));
+        }
+    }
+
+    /// The source tries to continue the VM by itself, and loses it.
+    #[test]
+    fn lost_vm_does_not_wait_for_the_client() {
+        let error = MigrationError::new(Reason::Internal, None, "a unit does not start");
+        let attempt = attempt(
+            Role::Source,
+            [
+                update(Event::SetupDone),
+                update(Event::BlackoutStarted),
+                update(Event::ReturnEnded(ReturnResult::Unusable(error))),
+                ended(Reason::SaveFailed, None),
+            ],
+        );
+        assert_eq!(attempt.status.result(), Outcome::Failed);
+        assert_eq!(attempt.status.allowed_actions().count(), 0);
     }
 
     /// The worker can terminate in each phase.
@@ -2216,6 +2323,7 @@ mod tests {
             running: false,
             time: None,
         }));
+        moved.apply(returned(false));
         moved.check_stopped().unwrap();
         // The VM was paused, and runs later.
         assert!(!moved.status.vm_has_run);

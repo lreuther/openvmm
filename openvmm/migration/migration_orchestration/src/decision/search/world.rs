@@ -90,6 +90,8 @@ pub enum Mistake {
     ClosesEarly,
     /// The client learns of a failure while the resource is still open.
     ReportsBeforeClosing,
+    /// The source reports that the VM returned, although a unit did not start.
+    IgnoresFailedStart,
 }
 
 /// How the source sends the memory.
@@ -439,6 +441,7 @@ enum Report {
     Step(UnitStep),
     ResourcesReopened,
     ReopenFailed,
+    ReturnFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -468,6 +471,8 @@ struct SourceNode {
     cleans_up: bool,
     /// `Some(true)`: all units stop.
     returns: Option<bool>,
+    /// A unit did not start again, so all units stop.
+    start_failed: bool,
     aborted: bool,
     checks_guest: bool,
     owner_has_units: bool,
@@ -708,6 +713,7 @@ impl Pair {
                 prepares: false,
                 cleans_up: false,
                 returns: None,
+                start_failed: false,
                 aborted: false,
                 checks_guest: false,
                 owner_has_units: false,
@@ -977,8 +983,16 @@ impl Pair {
                     self.to_source.clear();
                 }
                 // The client can try again, unless it has removed the VM.
-                SourceAction::RejectResume => {
+                SourceAction::ReportCannotReturn => {
                     self.client.resumed_source = self.client.stopped_source;
+                }
+                SourceAction::ReportUnusable => {
+                    assert!(!source.units.iter().any(|unit| unit.running));
+                }
+                SourceAction::EndWorker => {
+                    source.life = Life::Gone;
+                    self.connected = false;
+                    self.to_source.clear();
                 }
                 SourceAction::ReportPeerBlackoutEnded => source.knows_blackout = true,
                 SourceAction::ReportSetupDone
@@ -987,7 +1001,7 @@ impl Pair {
                 | SourceAction::ReportOwnershipTransferReady
                 | SourceAction::ReportPostCopyStarted
                 | SourceAction::ReportBlackoutEnded
-                | SourceAction::AnswerResume => {}
+                | SourceAction::ReportReturned => {}
             }
         }
     }
@@ -1126,6 +1140,9 @@ impl Pair {
             Operation::Stop => return next(done(Stage::Stopped, false), Some(UnitStep::Stopped)),
             Operation::Start => return next(done(Stage::Returned, true), Some(UnitStep::Returned)),
             Operation::None | Operation::WaitsForPage | Operation::Failed => {}
+        }
+        if source.start_failed {
+            return None;
         }
         if let Some(stops) = source.returns {
             // No operation of the transfer is in progress any more.
@@ -1323,6 +1340,18 @@ impl Pair {
                 add(&|| format!("source: unit {index}"), true, next);
             }
         }
+        let runs = |unit: &Unit| unit.running || unit.operation == Operation::Failed;
+        if source.start_failed && source.units.iter().any(runs) {
+            let next = self.change(|next| {
+                for unit in &mut next.source.units {
+                    unit.operation = Operation::None;
+                    unit.running = false;
+                }
+                next.source.writes = false;
+                next.source.reports.push_back(Report::ReturnFailed);
+            });
+            add(&|| "source: the units stop again".into(), true, next);
+        }
         if let Some(report) = source.reports.front() {
             let next = self.change(|next| {
                 next.source.reports.pop_front();
@@ -1330,6 +1359,7 @@ impl Pair {
                     Report::Step(step) => SourceEvent::Unit(step),
                     Report::ResourcesReopened => SourceEvent::ResourcesReopened,
                     Report::ReopenFailed => SourceEvent::ReopenFailed,
+                    Report::ReturnFailed => SourceEvent::ReturnFailed,
                 });
             });
             add(&|| format!("source: a task reports {report:?}"), true, next);
@@ -1882,6 +1912,30 @@ impl Pair {
                     });
                     add(&|| format!("source: unit {index} fails"), false, next);
                 }
+            }
+        }
+        for index in 0..UNITS {
+            let starts = self.source.units[index].operation == Operation::Start;
+            if source_exists && starts && can(Failure::Unit) {
+                let next = self.change(|next| {
+                    let source = &mut next.source;
+                    if self.has(Mistake::IgnoresFailedStart) {
+                        source.units[index].operation = Operation::None;
+                        source.units[index].stage = Stage::Returned;
+                        let last = source.units.iter().all(|u| u.stage == Stage::Returned);
+                        let report = last.then_some(Report::Step(UnitStep::Returned));
+                        source.reports.extend(report);
+                        return;
+                    }
+                    source.units[index].operation = Operation::Failed;
+                    source.start_failed = true;
+                    next.loss_has_cause = true;
+                });
+                add(
+                    &|| format!("source: unit {index} does not start"),
+                    false,
+                    next,
+                );
             }
         }
         if can(Failure::Resource) {

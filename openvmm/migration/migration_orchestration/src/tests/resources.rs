@@ -77,16 +77,6 @@ fn item_names(error: &MigrationError) -> Vec<String> {
     error.items.iter().map(|item| item.name.clone()).collect()
 }
 
-/// Returns why the VM cannot run on the destination.
-async fn unusable(destination: &Node) -> MigrationError {
-    loop {
-        destination.returned().await;
-        if let Some(error) = destination.units.lock().unusable.clone() {
-            return error;
-        }
-    }
-}
-
 /// The VM must run on the source, with all of its resources.
 async fn runs_on_source(vm: &VmBuilder, nodes: &mut Nodes) {
     nodes.source.events().await;
@@ -227,7 +217,7 @@ async fn source_waits_if_a_resource_cannot_return() {
     let events = nodes.source.transfer().await;
     let [
         ..,
-        VmCannotReturn,
+        ReturnEnded(ReturnResult::Retryable(_)),
         TransferEnded(TransferResult::Ended(error)),
     ] = events.as_slice()
     else {
@@ -260,7 +250,8 @@ async fn closing_again_can_take_long() {
         .resource(Role::Source, 1, Release, Behavior::Delay(2 * STEP_LIMIT));
     let mut nodes = start(&vm);
     let events = nodes.source.transfer().await;
-    assert!(events.contains(&VmCannotReturn), "{events:?}");
+    let retryable = |e: &_| matches!(e, ReturnEnded(ReturnResult::Retryable(_)));
+    assert!(events.iter().any(retryable), "{events:?}");
     assert!(owned_by(&vm, None));
     nodes.source.resume().await.unwrap();
     runs_on_source(&vm, &mut nodes).await;

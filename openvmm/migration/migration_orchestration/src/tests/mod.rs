@@ -58,6 +58,7 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MigrationEventKind::*;
 use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::ReadinessPolicy;
+use openvmm_defs::migration::ReturnResult;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
@@ -111,9 +112,12 @@ struct Nodes {
 
 /// A node with its owner and its controller.
 struct Node {
+    role: Role,
     cancel: mesh::Cancel,
     /// The events, without the blackout time.
     events: mesh::Receiver<MigrationEventKind>,
+    /// The results of [`ReturnEnded`], which `events` also contains.
+    returns: futures::lock::Mutex<mesh::Receiver<ReturnResult>>,
     blackout: Arc<Mutex<Option<BlackoutTime>>>,
     memory: Arc<TestMemory>,
     units: Arc<Mutex<State>>,
@@ -188,6 +192,7 @@ impl Node {
         let node = node.with_current_subscriber();
         driver.spawn("node", node).detach();
         let (send, events) = mesh::channel();
+        let (send_return, returns) = mesh::channel();
         let can_start = Arc::new(AtomicBool::new(false));
         let blackout = Arc::new(Mutex::new(None));
         let controller = {
@@ -202,6 +207,9 @@ impl Node {
                             {
                                 *blackout.lock() = time.take();
                             }
+                            if let ReturnEnded(result) = &event.kind {
+                                send_return.send(result.clone());
+                            }
                             send.send(event.kind);
                         }
                         MigrationReport::ProcessorsCanStart(rpc) => {
@@ -214,8 +222,10 @@ impl Node {
         };
         driver.spawn("controller", controller).detach();
         Self {
+            role,
             cancel,
             events,
+            returns: returns.into(),
             blackout,
             memory,
             units,
@@ -253,7 +263,17 @@ impl Node {
 
     /// Runs the VM on this node.
     async fn resume(&self) -> Result<(), MigrationError> {
-        self.client.call(Call::Resume, ()).await.unwrap()
+        let mut returns = self.returns.lock().await;
+        // The source can have tried this by itself.
+        while returns.try_recv().is_ok() {}
+        self.client.call(Call::Resume, ()).await.unwrap()?;
+        if self.role == Role::Destination {
+            return Ok(());
+        }
+        match returns.next().await.expect("the source reports the result") {
+            ReturnResult::Complete { .. } => Ok(()),
+            ReturnResult::Retryable(error) | ReturnResult::Unusable(error) => Err(error),
+        }
     }
 
     async fn inspect(&self) -> String {
@@ -539,9 +559,77 @@ async fn vm_returns_after_a_success() {
                 running: true,
                 time: None
             },
+            ReturnEnded(ReturnResult::Complete { running: true }),
             AttemptEnded
         ]
     );
+}
+
+/// The VM is lost if a unit does not start again. No event may say that the VM continues, and no
+/// unit runs without the ones that it depends on.
+#[async_test]
+async fn failed_return_loses_the_vm() {
+    // The source returns by itself, or because the client wants it.
+    for by_itself in [true, false] {
+        for (unit, processors_ran) in [(0, false), (1, false), (2, true)] {
+            let failing = VmBuilder::default().with(unit, Operation::Start, Behavior::Fail);
+            let mut nodes = if by_itself {
+                Nodes::start(&failing.with(0, Operation::Save, Behavior::Fail))
+            } else {
+                let vm = VmBuilder::default().with(1, Operation::Restore, Behavior::Fail);
+                Nodes::start_with(&failing, &vm, |_, _| {})
+            };
+            let mut events = nodes.source.transfer().await;
+            let ended = events.pop().unwrap();
+            let reason = match by_itself {
+                true => MigrationErrorReason::SaveFailed,
+                false => {
+                    let error = nodes.source.resume().await.unwrap_err();
+                    assert_eq!(error.items, [Item::new(unit_name(unit), "not supported")]);
+                    MigrationErrorReason::RestoreFailed
+                }
+            };
+            assert!(
+                matches!(&ended, TransferEnded(TransferResult::Ended(e)) if e.reason == reason),
+                "{ended:?}"
+            );
+            events.extend(nodes.source.events().await);
+            let [
+                ..,
+                ReturnEnded(ReturnResult::Unusable(error)),
+                WorkerEnds {
+                    processors_ran: ran,
+                },
+            ] = events.as_slice()
+            else {
+                panic!("unexpected events: {events:?}");
+            };
+            assert_eq!(error.reason, MigrationErrorReason::Internal);
+            assert_eq!(error.items, [Item::new(unit_name(unit), "not supported")]);
+            assert_eq!(*ran, processors_ran);
+            let returned = |e: &MigrationEventKind| {
+                let complete = ReturnResult::Complete { running: true };
+                matches!(e, BlackoutEnded { .. }) || *e == ReturnEnded(complete)
+            };
+            assert!(!events.iter().any(returned), "{events:?}");
+            assert_eq!(nodes.source.returned().await, None);
+            assert_eq!(unusable(&nodes.source).await, *error);
+            let state = nodes.source.units.lock();
+            assert_eq!(state.running, [false; 3]);
+            let started = state.log.iter().filter(|(_, o)| *o == Operation::Start);
+            assert!(started.map(|(unit, _)| *unit).eq(0..=unit));
+        }
+    }
+}
+
+/// Returns why the VM cannot run on the node.
+async fn unusable(node: &Node) -> MigrationError {
+    loop {
+        node.returned().await;
+        if let Some(error) = node.units.lock().unusable.clone() {
+            return error;
+        }
+    }
 }
 
 /// The client allows the destination to run the VM, and does not know yet that the attempt has
@@ -663,8 +751,10 @@ async fn incompatible_vm_never_stops() {
     let mut nodes = Nodes::start_with(&source, &destination, |_, destination| {
         destination.settings.vmbus = false;
     });
-    let source = nodes.source.transfer().await;
+    let mut source = nodes.source.transfer().await;
     let destination = nodes.destination.transfer().await;
+    let returned = ReturnEnded(ReturnResult::Complete { running: true });
+    assert_eq!(source.remove(0), returned);
     assert_eq!(source, destination);
     let [TransferEnded(TransferResult::Ended(error))] = source.as_slice() else {
         panic!("unexpected events: {source:?}");
@@ -781,6 +871,9 @@ async fn paused_vm_stays_paused() {
     nodes.source.transfer().await;
     nodes.source.resume().await.unwrap();
     assert_eq!(nodes.source.returned().await, Some(false));
+    let events = nodes.source.events().await;
+    let returned = ReturnEnded(ReturnResult::Complete { running: false });
+    assert!(events.contains(&returned), "{events:?}");
 
     let mut nodes = Nodes::start(&vm.with(1, Operation::Save, Behavior::Fail));
     let events = nodes.source.events().await;

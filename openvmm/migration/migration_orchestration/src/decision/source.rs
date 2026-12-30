@@ -72,6 +72,8 @@ pub enum SourceEvent {
     ResourcesReopened,
     /// A resource cannot be opened again. All resources are closed.
     ReopenFailed,
+    /// A unit did not start again. All units are stopped, and the VM is lost.
+    ReturnFailed,
     /// The guest did not change its power state before the VM stopped.
     NoGuestEvent,
     /// The list of the missing pages is sent, and all other memory. The missing pages
@@ -136,6 +138,12 @@ pub enum SourceAction {
     ReportPeerBlackoutEnded,
     /// The units have the state from before the migration.
     ReportBlackoutEnded,
+    /// The VM continues on this node. The controller relies only on this.
+    ReportReturned,
+    /// The VM cannot continue on this node now. The client can try again.
+    ReportCannotReturn,
+    /// The VM is lost.
+    ReportUnusable,
     /// End the transfer, and tell the other node why.
     Abort,
     /// Report the result of the transfer.
@@ -149,13 +157,12 @@ pub enum SourceAction {
     StopUnits,
     /// Return the control of the units to the owner.
     ReturnUnits,
-    AnswerResume,
-    /// Tell the client that the VM cannot continue on this node now. It can try again.
-    RejectResume,
     /// End everything that the attempt started. The VM can already run.
     CleanUp,
     /// The attempt is over.
     End,
+    /// The attempt is over, and the VM does not exist any more.
+    EndWorker,
 }
 
 /// What the source waits for from the destination.
@@ -191,7 +198,7 @@ pub enum State {
     Returning,
     /// The attempt failed, or the VM ends. The units return.
     Recovering,
-    /// The owner controls the units. The rest of the attempt ends.
+    /// The owner controls the units, or the VM is lost. The rest of the attempt ends.
     Cleanup,
     Ended,
 }
@@ -234,6 +241,8 @@ pub struct Source {
     ran_on_destination: bool,
     result: Option<Outcome>,
     vm_is_gone: bool,
+    /// A unit did not start again.
+    is_lost: bool,
 }
 
 impl Source {
@@ -260,6 +269,7 @@ impl Source {
             ran_on_destination: false,
             result: None,
             vm_is_gone: false,
+            is_lost: false,
         }
     }
 
@@ -423,21 +433,26 @@ impl Source {
             (
                 State::Returning | State::Recovering,
                 Event::ResourcesReopened | Event::ReopenFailed,
-            ) if self.vm_is_gone => {
-                let mut actions = self.reject_resume();
-                actions.push(Action::StopUnits);
-                (State::Recovering, actions)
-            }
+            ) if self.vm_is_gone => (State::Recovering, vec![Action::StopUnits]),
             (State::Returning | State::Recovering, Event::ResourcesReopened) => {
                 (self.state, vec![Action::StartUnits])
             }
             // No node can run the VM. The client can repair the resource, and try again.
             (State::Returning | State::Recovering, Event::ReopenFailed) => {
-                let mut actions = self.reject_resume();
+                let mut actions = vec![Action::ReportCannotReturn];
                 if self.result.is_none() {
                     actions.push(self.finish(Outcome::Failed));
                 }
                 (State::Waiting, actions)
+            }
+            (State::Returning | State::Recovering, Event::ReturnFailed) => {
+                self.is_lost = true;
+                let mut actions = vec![Action::ReportUnusable];
+                if self.result.is_none() {
+                    actions.push(self.finish(Outcome::Failed));
+                }
+                actions.push(Action::CleanUp);
+                (State::Cleanup, actions)
             }
 
             (State::Returning, Event::Unit(UnitStep::Returned)) => {
@@ -448,7 +463,7 @@ impl Source {
                 let actions = vec![
                     Action::ReturnUnits,
                     Action::ReportBlackoutEnded,
-                    Action::AnswerResume,
+                    Action::ReportReturned,
                     Action::CleanUp,
                 ];
                 (State::Cleanup, actions)
@@ -459,8 +474,11 @@ impl Source {
                     return Vec::new();
                 }
                 let mut actions = vec![Action::ReturnUnits];
-                if self.blackout && !self.vm_is_gone {
-                    actions.push(Action::ReportBlackoutEnded);
+                if !self.vm_is_gone {
+                    if self.blackout {
+                        actions.push(Action::ReportBlackoutEnded);
+                    }
+                    actions.push(Action::ReportReturned);
                 }
                 if self.result.is_none() {
                     actions.push(self.finish(Outcome::Failed));
@@ -468,7 +486,13 @@ impl Source {
                 actions.push(Action::CleanUp);
                 (State::Cleanup, actions)
             }
-            (State::Cleanup, Event::CleanedUp) => (State::Ended, vec![Action::End]),
+            (State::Cleanup, Event::CleanedUp) => {
+                let end = match self.is_lost {
+                    true => Action::EndWorker,
+                    false => Action::End,
+                };
+                (State::Ended, vec![end])
+            }
 
             // The VM can end in each state.
             (
@@ -568,14 +592,6 @@ impl Source {
         assert_eq!(self.result, None, "the result is final");
         self.result = Some(outcome);
         SourceAction::Finish(outcome)
-    }
-
-    /// Answers the client, if it waits for the VM on this node.
-    fn reject_resume(&self) -> Vec<SourceAction> {
-        match self.state {
-            State::Returning => vec![SourceAction::RejectResume],
-            _ => Vec::new(),
-        }
     }
 
     /// The transfer failed after the ownership transfer.
