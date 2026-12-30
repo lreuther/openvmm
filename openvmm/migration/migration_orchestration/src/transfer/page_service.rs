@@ -10,6 +10,11 @@
 //!
 //! The memory of the source does not change any more, so a page can be sent twice. The
 //! destination drops the second copy.
+//!
+//! The list knows two facts about each page. A thread *claims* a page before it sends it, so
+//! that no other walker does the same. The page is *sent* when the first message with it has its
+//! place in a channel. The client only learns of the second one, because a thread can wait for a
+//! long time between both.
 
 use super::walkers::PassError;
 use super::walkers::send_pages;
@@ -42,8 +47,10 @@ const WORDS: usize = BLOCK_PAGES / 64;
 pub struct MissingList {
     /// In ascending order.
     blocks: Vec<MissingBlock>,
-    /// The pages that nobody has sent yet.
+    /// The number of pages that nobody has sent yet.
     unsent: AtomicU64,
+    /// Opens when `unsent` is 0.
+    all_sent: Gate,
     /// Where the next walker continues, or [`NO_POSITION`].
     preferred: AtomicU64,
     /// The next block that a walker looks at.
@@ -57,9 +64,11 @@ pub struct MissingList {
 struct MissingBlock {
     block: Block,
     listed: PageBitmap,
+    /// The part of `listed` that nobody has claimed yet, and its size.
+    unclaimed: Box<[AtomicU64]>,
+    unclaimed_count: AtomicU64,
     /// The part of `listed` that nobody has sent yet.
     unsent: Box<[AtomicU64]>,
-    count: AtomicU64,
 }
 
 /// A word in one of the blocks.
@@ -75,23 +84,28 @@ impl MissingList {
     pub fn new(mut blocks: Vec<(Block, PageBitmap)>) -> Self {
         blocks.sort_by_key(|&(block, _)| block);
         let blocks = blocks.into_iter().map(|(block, listed)| {
-            let mut unsent = vec![0; WORDS];
+            let mut pages = vec![0; WORDS];
             for (word, bits) in listed.words() {
-                unsent[word] = bits;
+                pages[word] = bits;
             }
+            let bitmap = || pages.iter().copied().map(AtomicU64::new).collect();
             MissingBlock {
                 block,
-                count: AtomicU64::new(listed.count() as u64),
+                unclaimed: bitmap(),
+                unclaimed_count: AtomicU64::new(listed.count() as u64),
+                unsent: bitmap(),
                 listed,
-                unsent: unsent.into_iter().map(AtomicU64::new).collect(),
             }
         });
         let blocks = blocks.collect::<Vec<_>>();
-        let count = blocks
-            .iter()
-            .map(|block| block.count.load(Ordering::Relaxed));
+        let count = blocks.iter().map(|block| block.listed.count() as u64).sum();
+        let all_sent = Gate::default();
+        if count == 0 {
+            all_sent.open();
+        }
         Self {
-            unsent: AtomicU64::new(count.sum()),
+            unsent: AtomicU64::new(count),
+            all_sent,
             blocks,
             preferred: AtomicU64::new(NO_POSITION),
             next: AtomicUsize::new(0),
@@ -103,6 +117,34 @@ impl MissingList {
     /// Returns the number of pages that nobody has sent yet.
     pub fn unsent(&self) -> u64 {
         self.unsent.load(Ordering::Relaxed)
+    }
+
+    /// Waits until each page was sent.
+    pub async fn all_sent(&self) {
+        self.all_sent.wait().await;
+    }
+
+    /// Whether somebody sends each page, or has already sent it.
+    pub fn all_claimed(&self) -> bool {
+        let mut blocks = self.blocks.iter();
+        blocks.all(|block| block.unclaimed_count.load(Ordering::Relaxed) == 0)
+    }
+
+    /// Records that a message with these pages has its place in a channel. A page can be a part
+    /// of several messages, but only the first one counts.
+    pub fn sent(&self, ranges: &[MemoryRange]) {
+        let mut count = 0;
+        for (block, range) in ranges
+            .iter()
+            .flat_map(|&range| Block::covering(range).map(move |block| (block, range)))
+        {
+            let index = self.blocks.binary_search_by_key(&block, |b| b.block);
+            let unsent = &self.blocks[index.expect("the page is in the list")].unsent;
+            count += clear(unsent, block.pages(range));
+        }
+        if count != 0 && self.unsent.fetch_sub(count, Ordering::Relaxed) == count {
+            self.all_sent.open();
+        }
     }
 
     /// Returns the number of pages that the destination has requested.
@@ -119,9 +161,8 @@ impl MissingList {
         }
     }
 
-    /// Returns at most `max` pages that nobody has sent, which the caller has to send.
-    /// `position` is the state of the caller. Usually, returns `None` when everything is
-    /// sent, but another thread can still have pages at this time.
+    /// Claims at most `max` pages, which the caller has to send. `position` is the state of the
+    /// caller. Usually, returns `None` when everything is claimed.
     ///
     /// `max` is a multiple of 64.
     pub fn next_group(
@@ -150,22 +191,22 @@ impl MissingList {
         }
     }
 
-    /// Returns the start of a block that is not completely sent.
+    /// Returns the start of a block that is not completely claimed.
     fn next_block(&self) -> Option<Position> {
         (0..self.blocks.len()).find_map(|_| {
             let block = self.next.fetch_add(1, Ordering::Relaxed) % self.blocks.len();
-            let unsent = self.blocks[block].count.load(Ordering::Relaxed) != 0;
-            unsent.then_some(Position { block, word: 0 })
+            let unclaimed = self.blocks[block].unclaimed_count.load(Ordering::Relaxed) != 0;
+            unclaimed.then_some(Position { block, word: 0 })
         })
     }
 
-    /// Takes the next pages of a block. Also returns the word that follows them.
+    /// Claims the next pages of a block. Also returns the word that follows them.
     fn take(&self, block: &MissingBlock, first: usize, max: usize) -> (Vec<MemoryRange>, usize) {
         let mut runs = Vec::<Range<usize>>::new();
         let mut count = 0;
         let mut next = first;
         while next < WORDS && count + 64 <= max {
-            let word = &block.unsent[next];
+            let word = &block.unclaimed[next];
             if word.load(Ordering::Relaxed) != 0 {
                 let bits = word.swap(0, Ordering::Relaxed);
                 count += bits.count_ones() as usize;
@@ -179,7 +220,7 @@ impl MissingList {
             }
             next += 1;
         }
-        self.sent(block, count as u64);
+        block.claimed(count as u64);
         let start = block.block.range().start();
         let gpa = |page| start + (page * PAGE_SIZE) as u64;
         let ranges = runs.into_iter();
@@ -187,16 +228,11 @@ impl MissingList {
         (ranges.collect(), next)
     }
 
-    fn sent(&self, block: &MissingBlock, count: u64) {
-        block.count.fetch_sub(count, Ordering::Relaxed);
-        self.unsent.fetch_sub(count, Ordering::Relaxed);
-    }
-
-    /// The destination waits for a range, which the caller has to send. Returns `false`
+    /// Claims a range that the destination waits for. The caller has to send it. Returns `false`
     /// if a page of the range was never missing.
     ///
-    /// The caller also has to send a page that a walker has already sent. The copy of the
-    /// walker can wait behind other data.
+    /// The caller also has to send a page that a walker has already claimed or sent. The copy of
+    /// the walker can wait behind other data.
     pub fn request(&self, range: MemoryRange) -> bool {
         let parts = Block::covering(range).map(|block| {
             let index = self
@@ -215,12 +251,7 @@ impl MissingList {
         };
         for (index, pages) in parts {
             let block = &self.blocks[index];
-            let mut count = 0;
-            for (word, mask) in masks(pages.clone()) {
-                let unsent = block.unsent[word].fetch_and(!mask, Ordering::Relaxed);
-                count += u64::from((unsent & mask).count_ones());
-            }
-            self.sent(block, count);
+            block.claimed(clear(&block.unclaimed, pages.clone()));
             self.requested
                 .fetch_add(pages.len() as u64, Ordering::Relaxed);
             let position = index * WORDS + (pages.end / 64).min(WORDS - 1);
@@ -228,6 +259,21 @@ impl MissingList {
         }
         true
     }
+}
+
+impl MissingBlock {
+    fn claimed(&self, count: u64) {
+        self.unclaimed_count.fetch_sub(count, Ordering::Relaxed);
+    }
+}
+
+/// Clears a range of a bitmap. Returns how many bits were set.
+fn clear(bitmap: &[AtomicU64], pages: Range<usize>) -> u64 {
+    let cleared = masks(pages).map(|(word, mask)| {
+        let before = bitmap[word].fetch_and(!mask, Ordering::Relaxed);
+        u64::from((before & mask).count_ones())
+    });
+    cleared.sum()
 }
 
 /// The thread that answers the requests. Dropping this ends it.
@@ -290,6 +336,7 @@ async fn serve(list: &MissingList, requests: Channel, urgent: Channel) -> Result
         for group in groups(&ranges, URGENT_PAGES) {
             // No time limit, because the VM can already run on the destination.
             let _ticket = send_pages(&sender, &group).await?;
+            list.sent(&group);
         }
     }
     Ok(())
@@ -366,9 +413,41 @@ mod tests {
             let count = numbers(&group).count();
             assert!((1..=128).contains(&count), "{group:?}");
             sent.extend(numbers(&group));
+            list.sent(&group);
         }
         assert_eq!(sent, expected);
         assert_eq!(list.unsent(), 0);
+    }
+
+    /// Between both, a thread can wait for a place in the channel, or fail.
+    #[test]
+    fn claimed_page_is_not_sent() {
+        let list = list(&[0..100, BLOCK..BLOCK + 28]);
+        let mut position = None;
+        let mut groups = Vec::new();
+        while let Some(group) = list.next_group(&mut position, 128) {
+            groups.push(group);
+        }
+        assert!(list.all_claimed());
+        assert_eq!(list.unsent(), 128);
+        assert!(list.all_sent().now_or_never().is_none());
+        // The answer of a request overtakes the walkers, so their copies do not count.
+        let requested = pages(50..70);
+        assert!(list.request(requested));
+        assert_eq!(list.unsent(), 128);
+        for expected in [108, 108] {
+            list.sent(&[requested]);
+            assert_eq!(list.unsent(), expected);
+        }
+        groups.iter().for_each(|group| list.sent(group));
+        assert_eq!(list.unsent(), 0);
+        list.sent(&groups[0]);
+        assert_eq!(list.unsent(), 0);
+        list.all_sent().now_or_never().unwrap();
+        MissingList::new(Vec::new())
+            .all_sent()
+            .now_or_never()
+            .unwrap();
     }
 
     #[test]
@@ -385,11 +464,12 @@ mod tests {
         // The end of a block.
         assert!(list.request(pages(BLOCK - 1..BLOCK)));
         assert_eq!(next(), Some(BLOCK - 64));
-        let mut sent = 3 * 64 + 2 * 63;
+        let mut claimed = 3 * 64 + 2 * 63;
         while let Some(group) = list.next_group(&mut position, 512) {
-            sent += numbers(&group).count() as u64;
+            claimed += numbers(&group).count() as u64;
         }
-        assert_eq!((sent, list.unsent()), (2 * BLOCK - 2, 0));
+        assert_eq!(claimed, 2 * BLOCK - 2);
+        assert!(list.all_claimed());
         // The first copy can still wait behind others.
         assert!(list.request(pages(0..1)));
         assert_eq!(list.requested(), 3);
@@ -401,9 +481,10 @@ mod tests {
         for range in [9..11, 19..21, 30..31, 0..1 << 40, 2 * BLOCK..2 * BLOCK + 1] {
             assert!(!list.request(pages(range.clone())), "{range:?}");
         }
-        assert_eq!(list.unsent(), 20);
         assert!(list.request(pages(10..20)));
-        assert_eq!(list.unsent(), 10);
+        assert!(!list.all_claimed());
+        assert!(list.request(pages(BLOCK..BLOCK + 10)));
+        assert!(list.all_claimed());
     }
 
     /// Several walkers and the page service share the list.
@@ -416,6 +497,7 @@ mod tests {
                     let mut sent = Vec::new();
                     let mut position = None;
                     while let Some(group) = list.next_group(&mut position, 256) {
+                        list.sent(&group);
                         sent.extend(numbers(&group));
                     }
                     sent
@@ -425,6 +507,7 @@ mod tests {
             let requested = (0..3 * BLOCK).step_by(1009);
             for page in requested.clone() {
                 assert!(list.request(pages(page..page + 1)));
+                list.sent(&[pages(page..page + 1)]);
             }
             let sent = walkers.into_iter().flat_map(|w| w.join().unwrap());
             sent.chain(requested).collect::<BTreeSet<_>>()
