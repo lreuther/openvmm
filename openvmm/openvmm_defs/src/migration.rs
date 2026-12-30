@@ -50,14 +50,12 @@ pub struct StartMigration {
 pub struct ReadinessPolicy {
     /// The VM stops as soon as the rest needs at most this time.
     pub target_transfer: Duration,
-    /// How often the source tries to reach the target while the VM runs. 0: the VM
-    /// stops before its memory is sent.
+    /// How often the source sends the changed memory while the VM runs. 0: the VM stops
+    /// before its memory is sent.
     pub max_passes: u32,
-    /// How long the source tries this.
-    pub max_brownout: Option<Duration>,
-    /// What happens if a limit is reached before the target.
+    /// What happens if the target is not reached after all passes.
     pub not_ready_action: NotReadyAction,
-    /// The attempt ends if a limit is reached, and the rest needs longer.
+    /// The attempt ends if the rest needs longer after all passes.
     pub max_transfer: Option<Duration>,
     /// As `max_transfer`, for the expected time in which pages are still missing on the
     /// destination. Only for [`NotReadyAction::PostCopy`].
@@ -75,7 +73,6 @@ impl Default for ReadinessPolicy {
         Self {
             target_transfer: Duration::from_millis(200),
             max_passes: 10,
-            max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,

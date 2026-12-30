@@ -592,7 +592,6 @@ fn readiness(
     };
     let target_transfer = duration("target_transfer_ms", policy.target_transfer_ms)
         .unwrap_or(default.target_transfer);
-    let max_brownout = duration("max_brownout_ms", policy.max_brownout_ms);
     let blackout_warning = duration("blackout_warning_ms", policy.blackout_warning_ms)
         .unwrap_or(default.blackout_warning);
     let max_post_copy = duration("max_post_copy_ms", policy.max_post_copy_ms);
@@ -620,7 +619,6 @@ fn readiness(
     Ok(ReadinessPolicy {
         target_transfer,
         max_passes: policy.max_passes.unwrap_or(default.max_passes),
-        max_brownout,
         not_ready_action,
         max_transfer,
         max_post_copy,
@@ -2844,7 +2842,6 @@ mod tests {
         let default = ReadinessPolicy {
             target_transfer: ms(200),
             max_passes: 10,
-            max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
@@ -2854,7 +2851,6 @@ mod tests {
         let all = MigrationReadinessPolicy {
             target_transfer_ms: Some(100),
             max_passes: Some(0),
-            max_brownout_ms: Some(1),
             not_ready_action: Action::Abort as i32,
             max_transfer_ms: Some(100),
             blackout_warning_ms: Some(50),
@@ -2864,7 +2860,6 @@ mod tests {
         let expected = ReadinessPolicy {
             target_transfer: ms(100),
             max_passes: 0,
-            max_brownout: Some(ms(1)),
             not_ready_action: NotReadyAction::Abort,
             max_transfer: Some(ms(100)),
             max_post_copy: None,
@@ -2943,7 +2938,6 @@ mod tests {
                     source(r).memory_walkers = Some(0);
                     source(r).readiness = Some(vmservice::MigrationReadinessPolicy {
                         target_transfer_ms: Some(0),
-                        max_brownout_ms: Some(0),
                         blackout_warning_ms: Some(0),
                         ..Default::default()
                     });
@@ -2951,7 +2945,6 @@ mod tests {
                 Api::InvalidValue,
                 &[
                     "source.readiness.target_transfer_ms",
-                    "source.readiness.max_brownout_ms",
                     "source.readiness.blackout_warning_ms",
                     "source.memory_walkers",
                 ],

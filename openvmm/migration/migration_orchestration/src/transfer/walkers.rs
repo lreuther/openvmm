@@ -124,8 +124,6 @@ pub struct PassResult {
     pub pages: u64,
     /// The time that all walkers together needed for the queries.
     pub query: Duration,
-    /// The pass ended early, so a part of the memory was not visited.
-    pub interrupted: bool,
 }
 
 /// Why a pass failed.
@@ -220,7 +218,7 @@ impl Walkers {
     /// Runs a pass with all threads. All of them are idle when this returns.
     ///
     /// If the future is dropped, they end the pass soon. The next pass waits for
-    /// this.
+    /// this. The result therefore always belongs to a pass that visited all memory.
     pub async fn run_pass(&self, pass: &Arc<Pass>) -> Result<PassResult, PassError> {
         struct StopOnDrop<'a>(&'a Pass);
         impl Drop for StopOnDrop<'_> {
@@ -235,15 +233,11 @@ impl Walkers {
         });
         let mut total = PassResult::default();
         for result in join_all(threads).await {
-            let PassResult {
-                pages,
-                query,
-                interrupted,
-            } = result?;
+            let PassResult { pages, query } = result?;
             total.pages += pages;
             total.query += query;
-            total.interrupted |= interrupted;
         }
+        assert!(!pass.is_stopped(), "only a failure ends a pass early");
         Ok(total)
     }
 
@@ -294,8 +288,8 @@ impl Walkers {
 }
 
 impl Pass {
-    /// Ends the pass early. The rest of the pages counts as changed.
-    pub fn stop(&self) {
+    /// Ends the pass early, because the attempt ends. The rest of the pages counts as changed.
+    fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
     }
 
@@ -308,7 +302,6 @@ impl Pass {
         while let Some(chunk) = self.chunks.get(self.next.fetch_add(1, Ordering::Relaxed)) {
             for &block in chunk {
                 if self.is_stopped() {
-                    result.interrupted = true;
                     return Ok(result);
                 }
                 // The other walkers do not have to continue after a failure.
@@ -332,7 +325,6 @@ impl Pass {
         }
         while let Some(group) = collected.next_group() {
             if self.is_stopped() {
-                result.interrupted = true;
                 return Ok(());
             }
             self.send(&group)?;

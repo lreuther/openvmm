@@ -1535,7 +1535,10 @@ message MigrationSourceOptions {
 // The source sends the guest memory while the VM runs, in several passes. Each one
 // contains what changed since the last. After a pass, the source estimates how
 // long the transfer of the rest would take. It stops the VM when this reaches the
-// target, or when a limit is reached.
+// target, or after the last pass.
+//
+// There is no time limit. A client that does not want to wait longer calls
+// CancelMigration.
 message MigrationReadinessPolicy {
     // The time for the rest of the memory. The VM does not run during it. The
     // default is 200.
@@ -1544,36 +1547,33 @@ message MigrationReadinessPolicy {
     // is the only possible value if MigrationCapabilities.memory_passes is false.
     // The default is 10.
     //
-    // The limit is also reached if the VM changes its memory as fast as the source
-    // can send it.
+    // Each pass counts, also while a device prepares for the stop of the VM. Each one
+    // visits all memory, unless the attempt ends.
     optional uint32 max_passes = 2;
-    // The time limit for all passes together. The default is no limit.
-    optional uint32 max_brownout_ms = 3;
-    // What happens if a limit is reached before the target.
-    MigrationNotReadyAction not_ready_action = 4;
-    // If a limit is reached, and the rest would need more than this time, the
-    // attempt ends, and the VM continues on the source. The default is no limit.
-    // With POST_COPY, this only includes what the destination needs before the VM can
-    // run.
-    optional uint32 max_transfer_ms = 5;
+    // What happens if the target is not reached after the last pass.
+    MigrationNotReadyAction not_ready_action = 3;
+    // If the rest would need more than this time after the last pass, the attempt
+    // ends, and the VM continues on the source. The default is no limit. With
+    // POST_COPY, this only includes what the destination needs before the VM can run.
+    optional uint32 max_transfer_ms = 4;
     // If the VM did not run for longer than this time, both nodes write a warning to
     // their logs. This has no other effect. The default is 8000, because the TCP
     // connections of the guest can break after about this time. 0 is invalid.
-    optional uint32 blackout_warning_ms = 6;
+    optional uint32 blackout_warning_ms = 5;
     // Only for POST_COPY. If memory would be missing on the destination for more than
     // this time, the attempt ends with NOT_CONVERGED instead. This is an estimate before
     // the VM stops. Nothing ends the transfer after the VM runs on the destination. The
     // default is no limit.
-    optional uint32 max_post_copy_ms = 7;
-    // Only for POST_COPY. By default, the source only uses it if a limit is reached before
-    // the target, and if this makes the blackout shorter. If this is true, the source
+    optional uint32 max_post_copy_ms = 6;
+    // Only for POST_COPY. By default, the source only uses it if the target is not reached
+    // after the last pass, and if this makes the blackout shorter. If this is true, the source
     // always uses it, also if the VM is at risk without an advantage.
     //
     // max_transfer_ms and max_post_copy_ms still apply, also if the target is reached. If
     // post-copy exceeds one of them, the source tries more passes, and then ends the
     // attempt with NOT_CONVERGED. The memory of a paused VM is always complete before the
     // VM can run.
-    bool force_post_copy = 8;
+    bool force_post_copy = 7;
 }
 
 enum MigrationNotReadyAction {

@@ -490,14 +490,19 @@ async fn passes_wait_for_the_preparation() {
         Behavior::Delay(PREPARATION),
     );
     let vm = without_limit(vm);
-    let mut nodes = Nodes::start_with(&vm, &vm, |source, _| source.readiness.max_passes = 10);
-    let start = Instant::now();
-    nodes.destination.resume().await.unwrap();
-    assert!(start.elapsed() >= PREPARATION);
-    let timeline = nodes.source.inspect().await;
-    // The second one starts when the unit is prepared.
-    assert_eq!(timeline.matches("memory pass").count(), 2, "{timeline}");
-    nodes.source.transfer().await;
+    // The second pass starts when the unit is prepared, but only if the client allows it.
+    for (max_passes, passes) in [(10, 2), (1, 1)] {
+        let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
+            source.readiness.max_passes = max_passes;
+        });
+        let start = Instant::now();
+        nodes.destination.resume().await.unwrap();
+        assert!(start.elapsed() >= PREPARATION);
+        let timeline = nodes.source.inspect().await;
+        let count = timeline.matches("memory pass").count();
+        assert_eq!(count, passes, "{timeline}");
+        nodes.source.transfer().await;
+    }
 }
 
 /// The unit decides whether the VM can stop without its preparation.

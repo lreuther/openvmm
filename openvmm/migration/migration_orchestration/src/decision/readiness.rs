@@ -24,7 +24,6 @@ use crate::vm::PassEstimate;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ReadinessPolicy;
-use std::collections::BTreeSet;
 use std::time::Duration;
 use virt::dirty_tracking::DirtyTrackingCapabilities;
 use virt::dirty_tracking::FinalQuery;
@@ -39,12 +38,11 @@ const BLOCK_RANGES: u64 = guestmem::page_bitmap::BLOCK_PAGES as u64 / RANGE_PAGE
 const STOP_TIME: Duration = Duration::from_millis(10);
 /// The time to query the pages of 2 MiB, until a pass has measured it.
 const QUERY_TIME: Duration = Duration::from_micros(12);
-/// A pass makes progress if it reduces the rest at least by this factor.
+/// A pass makes progress if it reduces the rest at least by this factor. This is only
+/// information, because the client decides how many passes it wants.
 const PROGRESS: f64 = 0.9;
-/// So many passes in a row without progress reach the limit.
-const MAX_WITHOUT_PROGRESS: u32 = 3;
 
-/// What a pass did.
+/// What a complete pass did.
 #[derive(Debug, Copy, Clone)]
 pub struct PassReport {
     /// The pages that were sent.
@@ -59,17 +57,13 @@ pub struct PassReport {
     pub refresh: Duration,
     /// What is left.
     pub next: PassEstimate,
-    /// The pass did not have to reach the target.
-    pub paced: bool,
-    /// The pass ended early, so it only processed a part of `expected`.
-    pub interrupted: bool,
 }
 
 /// The result for a pass.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Assessment {
     pub estimate: Estimate,
-    /// More passes would not help, or there were too many.
+    /// The policy does not allow another pass.
     pub limit: bool,
     /// The memory that is left, in bytes.
     pub rest: u64,
@@ -115,13 +109,15 @@ pub struct Readiness {
     walkers: u32,
     /// The size of the RAM.
     pages: u64,
-    /// The passes that counted.
+    /// The complete passes.
     passes: u32,
+    /// The last ones of them that did not make the rest smaller.
     without_progress: u32,
     /// The pages that were left after the pass before.
     rest: u64,
+    /// How long the last pass took.
+    duration: Duration,
     rates: Option<Rates>,
-    limits: BTreeSet<&'static str>,
     /// How many bytes per second the destination can add to the memory of a running VM,
     /// if this is limited.
     installation_rate: Option<f64>,
@@ -144,8 +140,8 @@ impl Readiness {
             passes: 0,
             without_progress: 0,
             rest: pages,
+            duration: Duration::ZERO,
             rates: None,
-            limits: BTreeSet::new(),
             installation_rate: None,
         }
     }
@@ -156,9 +152,9 @@ impl Readiness {
         self.installation_rate = (rate != 0).then_some(rate as f64);
     }
 
-    /// The time for the passes is over.
-    pub fn time_expired(&mut self) {
-        self.limits.insert("the time limit is reached");
+    /// Returns how many of the last passes did not make the rest smaller.
+    pub fn without_progress(&self) -> u32 {
+        self.without_progress
     }
 
     /// Returns how many pages of a pass would be sent.
@@ -179,38 +175,36 @@ impl Readiness {
         })
     }
 
+    /// Evaluates what a complete pass has left.
     pub fn pass_done(&mut self, report: &PassReport) -> Assessment {
         self.measure(report);
-        let hypervisor = report.next.hypervisor;
-        let ranges = hypervisor.ranges + hypervisor.blocks * BLOCK_RANGES;
+        self.passes += 1;
         let rest = self.pages(&report.next);
-
-        if !report.paced {
-            self.passes += 1;
-            if self.passes >= self.policy.max_passes {
-                self.limits
-                    .insert("the largest number of passes is reached");
-            }
-            if rest as f64 > self.rest as f64 * PROGRESS {
-                self.without_progress += 1;
-            } else {
-                self.without_progress = 0;
-            }
-            if self.without_progress >= MAX_WITHOUT_PROGRESS {
-                self.limits
-                    .insert("the VM changes its memory as fast as it can be sent");
-            }
+        match rest as f64 > self.rest as f64 * PROGRESS {
+            true => self.without_progress += 1,
+            false => self.without_progress = 0,
         }
         self.rest = rest;
+        self.duration = report.duration;
+        self.assess(&report.next, report.refresh, Duration::ZERO)
+    }
+
+    /// Evaluates what is left. `refresh` is the time that it took to create `next`, and
+    /// `waited` the time since the last pass.
+    pub fn assess(&self, next: &PassEstimate, refresh: Duration, waited: Duration) -> Assessment {
+        let hypervisor = next.hypervisor;
+        let ranges = hypervisor.ranges + hypervisor.blocks * BLOCK_RANGES;
+        let rest = self.pages(next);
 
         // A pass that sent nothing says nothing.
         let times = self.rates.map(|rates| {
             // The changes since the last visit of a page, i.e. on average for half
             // of the pass. They continue until the VM has stopped.
-            let growth = 1.0 + STOP_TIME.div_duration_f64(report.duration.max(MIN_PASS) / 2);
+            let age = self.duration.max(MIN_PASS) / 2 + waited;
+            let growth = 1.0 + STOP_TIME.div_duration_f64(age);
             let pages = self.pages.min((rest as f64 * growth) as u64);
             let transfer = (pages * PAGE_SIZE) as f64 / rates.bytes_per_second;
-            let refresh = report.refresh.as_secs_f64();
+            let refresh = refresh.as_secs_f64();
             let (search, preparation) = match self.tracking.final_query {
                 FinalQuery::Ranges => (ranges as f64 * growth * rates.query, refresh),
                 FinalQuery::AllMemory => (refresh, 0.0),
@@ -222,7 +216,7 @@ impl Readiness {
             let search = search / f64::from(walkers);
             let duration = |seconds| Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
             // The source sends these before the restore starts.
-            let needed = report.next.held_pages.min(pages);
+            let needed = next.held_pages.min(pages);
             let missing = pages - needed;
             let blocks = self
                 .pages
@@ -244,8 +238,8 @@ impl Readiness {
         let above = |time: Option<Duration>, limit| time.is_none_or(|time| time > limit);
         let above_max = |time, limit: Option<Duration>| limit.is_some_and(|max| above(time, max));
         // The search for the changes is a part of both blackouts. If it needs longer than the
-        // transfer, missing pages would only be a risk.
-        let is_shorter = times.is_none_or(|(time, post_copy)| post_copy.blackout < time);
+        // transfer, or if nobody knows the times, missing pages would only be a risk.
+        let is_shorter = times.is_some_and(|(time, post_copy)| post_copy.blackout < time);
         let action = self.policy.not_ready_action;
         let force = self.policy.force_post_copy && action == NotReadyAction::PostCopy;
         let action = match action {
@@ -273,7 +267,7 @@ impl Readiness {
                 (false, _) if !force => Estimate::Fits,
                 (_, otherwise) => otherwise,
             },
-            limit: !self.limits.is_empty(),
+            limit: self.passes >= self.policy.max_passes,
             rest: rest * PAGE_SIZE,
             exact: hypervisor.pages.is_some(),
             time,
@@ -293,8 +287,7 @@ impl Readiness {
             held_pages: _,
         } = report.expected;
         let ranges = (hypervisor.ranges + hypervisor.blocks * BLOCK_RANGES) as f64;
-        // Nobody knows how many ranges an interrupted pass has queried.
-        let known = ranges != 0.0 && !report.interrupted;
+        let known = ranges != 0.0;
         let query = match known {
             false => self.rates.map(|rates| rates.query),
             true => Some(report.query.as_secs_f64() / ranges),
@@ -304,12 +297,9 @@ impl Readiness {
             false => self.rates.map(|rates| rates.density),
             true => Some(report.pages.saturating_sub(marked_pages) as f64 / ranges),
         };
-        // The end of a pass takes some time, which matters more for a short one.
-        let last = self.rates.filter(|_| report.interrupted);
-        let measured = (report.pages * PAGE_SIZE) as f64;
-        let measured = measured / report.duration.max(MIN_PASS).as_secs_f64();
+        let sent = (report.pages * PAGE_SIZE) as f64;
         self.rates = Some(Rates {
-            bytes_per_second: last.map_or(measured, |rates| rates.bytes_per_second),
+            bytes_per_second: sent / report.duration.max(MIN_PASS).as_secs_f64(),
             query: query.unwrap_or(QUERY_TIME.as_secs_f64()),
             density: density
                 .unwrap_or(RANGE_PAGES as f64)
@@ -326,10 +316,13 @@ impl Readiness {
         let target = self.policy.target_transfer.as_millis();
         let rest = assessment.rest.div_ceil(1 << 20);
         let about = if assessment.exact { "" } else { "about " };
-        let limits = self.limits.iter().copied().collect::<Vec<_>>();
+        let passes = match self.without_progress {
+            0 => self.passes.to_string(),
+            last => format!("{}, the last {last} without progress", self.passes),
+        };
         let mut items = vec![
-            ("limit", limits.join(", ")),
-            ("passes", self.passes.to_string()),
+            ("limit", "the largest number of passes is reached".into()),
+            ("passes", passes),
             ("remaining memory", format!("{about}{rest} MiB")),
             (
                 "estimated transfer time",
@@ -374,7 +367,6 @@ mod tests {
         ReadinessPolicy {
             target_transfer: ms(200),
             max_passes: 10,
-            max_brownout: None,
             not_ready_action: NotReadyAction::StartBlackout,
             max_transfer: None,
             max_post_copy: None,
@@ -426,8 +418,6 @@ mod tests {
             expected: exact(pages),
             refresh: ms(3),
             next,
-            paced: false,
-            interrupted: false,
         }
     }
 
@@ -508,16 +498,6 @@ mod tests {
             assert!(!next.exact);
             // Sending the pages would take 50 s.
             check_time(next, ms(50_000 * 1002 / 1000));
-            // An interrupted pass does not show how many pages changed.
-            let mut interrupted = readiness.clone();
-            let after = interrupted.pass_done(&PassReport {
-                pages: 101,
-                query: Duration::ZERO,
-                interrupted: true,
-                ..report
-            });
-            assert_eq!(after.rest / 4096, 800_010);
-            assert_eq!(after.throughput, next.throughput);
             // With a fast transfer, the queries define the time.
             report.duration = ms(20);
             report.next = ranges(50_000, 0);
@@ -681,39 +661,54 @@ mod tests {
         }
     }
 
+    /// Only the number of passes is a limit. The client learns that more of them would not help.
     #[test]
-    fn limits_stay_reached() {
+    fn passes_without_progress_are_no_limit() {
         let log = tracking(FinalQuery::Ranges, false);
         let large = pass(4 * GIB / 4096, exact(GIB / 1024));
-        // Each pass leaves the same.
+        // Each pass after the first one leaves the same.
         let mut readiness = Readiness::new(policy(), log, 4, 16 * GIB);
-        let limits = [(); 4].map(|()| readiness.pass_done(&large).limit);
-        assert_eq!(limits, [false, false, false, true]);
+        let limits = [(); 10].map(|()| readiness.pass_done(&large).limit);
+        let mut expected = [false; 10];
+        expected[9] = true;
+        assert_eq!(limits, expected);
         let result = readiness.pass_done(&large);
         let items = readiness.describe(&result);
-        assert!(items[0].error.contains("as fast as"), "{items:?}");
-        let small = pass(1000, exact(10));
-        assert!(readiness.pass_done(&small).limit);
-
+        assert_eq!(items[1].error, "11, the last 10 without progress");
         // One with progress starts the count again.
-        let mut readiness = Readiness::new(policy(), log, 4, 16 * GIB);
-        for pages in [262_144, 262_000, 261_000, 200_000, 199_999, 199_998] {
-            assert!(!readiness.pass_done(&pass(262_144, exact(pages))).limit);
+        let result = readiness.pass_done(&pass(1000, exact(10)));
+        assert!(result.limit);
+        assert_eq!(readiness.describe(&result)[1].error, "12");
+    }
+
+    /// The VM continues to run while the units prepare after the last pass.
+    #[test]
+    fn estimate_can_follow_the_last_pass() {
+        let log = tracking(FinalQuery::Ranges, false);
+        let mut readiness = Readiness::new(policy(), log, 4, 4 * GIB);
+        let last = readiness.pass_done(&pass(GIB / 4096, exact(1000)));
+        assert_eq!(last.estimate, Estimate::Fits);
+        let later = readiness.assess(&exact(256 * 1024), ms(3), ms(2000));
+        assert_eq!((later.estimate, later.rest), (Estimate::Above, GIB));
+        // The changes of 10 ms are small after 2 s.
+        check_time(later, ms(251 + 3));
+    }
+
+    /// Without the times, nobody knows whether missing pages have an advantage.
+    #[test]
+    fn unknown_time_is_no_reason_for_missing_pages() {
+        let log = tracking(FinalQuery::Ranges, false);
+        for (force_post_copy, expected) in [(false, Estimate::Above), (true, Estimate::PostCopy)] {
+            let policy = ReadinessPolicy {
+                not_ready_action: NotReadyAction::PostCopy,
+                force_post_copy,
+                ..policy()
+            };
+            let mut readiness = Readiness::new(policy, log, 4, 4 * GIB);
+            assert_eq!(
+                readiness.pass_done(&pass(0, exact(1024))).estimate,
+                expected
+            );
         }
-
-        let short = ReadinessPolicy {
-            max_passes: 2,
-            ..policy()
-        };
-        let mut readiness = Readiness::new(short, log, 4, 16 * GIB);
-        let mut paced = large;
-        paced.paced = true;
-        let reports = [large, paced, paced, large];
-        let limits = reports.map(|report| readiness.pass_done(&report).limit);
-        assert_eq!(limits, [false, false, false, true]);
-
-        let mut readiness = Readiness::new(policy(), log, 4, 16 * GIB);
-        readiness.time_expired();
-        assert!(readiness.pass_done(&large).limit);
     }
 }

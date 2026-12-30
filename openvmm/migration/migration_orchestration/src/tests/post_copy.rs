@@ -203,6 +203,29 @@ async fn vm_waits_for_its_memory_if_this_is_fast() {
     assert_eq!(nodes.source.returned().await, Some(true));
 }
 
+/// However long the start of the tracking needs, the first pass sends all memory before the VM can
+/// stop. Otherwise, the complete memory would be missing.
+#[async_test]
+async fn slow_start_does_not_shorten_the_first_pass() {
+    let gate = Arc::new(Gate::default());
+    let prepare = |memory: &TestMemory| {
+        let mut state = memory.state();
+        state.start = Some(gate.clone());
+        state.rewritten = (0..100).collect();
+    };
+    let vm = vm();
+    let mut nodes = Nodes::start_prepared(&vm, &vm, prepare, |source, _| {
+        source.readiness = policy();
+    });
+    let mut wait = CancelContext::new().with_timeout(Duration::from_millis(300));
+    wait.cancelled().await;
+    gate.open();
+    nodes.destination.resume().await.unwrap();
+    assert_eq!(missing(&nodes.destination.events().await), Some(100));
+    assert_eq!(missing(&nodes.source.transfer().await), Some(100));
+    check_memory(&nodes);
+}
+
 /// The client can require missing pages, also if nothing is missing. The passes end when
 /// the target is reached.
 #[async_test]

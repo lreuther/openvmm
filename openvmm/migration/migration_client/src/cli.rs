@@ -139,10 +139,7 @@ struct MemoryOptions {
     /// VM first
     #[clap(long, value_name = "COUNT")]
     max_passes: Option<u32>,
-    /// How long the passes can take
-    #[clap(long, value_name = "MS")]
-    max_brownout_ms: Option<u32>,
-    /// What happens if a limit is reached before the target
+    /// What happens if the target is not reached after the last pass
     #[clap(long, value_enum)]
     not_ready: Option<NotReady>,
     /// Do not stop the VM if the rest of its memory needs more than this time. With
@@ -188,7 +185,6 @@ impl MemoryOptions {
         vmservice::MigrationReadinessPolicy {
             target_transfer_ms: self.target_ms,
             max_passes: self.max_passes,
-            max_brownout_ms: self.max_brownout_ms,
             not_ready_action: action as i32,
             max_transfer_ms: self.max_transfer_ms,
             blackout_warning_ms: self.blackout_warning_ms,
