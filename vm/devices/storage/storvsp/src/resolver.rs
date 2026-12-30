@@ -67,7 +67,7 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
     ) -> Result<Self::Output, Self::Error> {
         let controller =
             ScsiController::new_with_poll_mode_queue_depth(resource.poll_mode_queue_depth);
-        let device = StorageDevice::build_scsi(
+        let mut device = StorageDevice::build_scsi(
             input.driver_source,
             &controller,
             resource.instance_id,
@@ -94,17 +94,16 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, ScsiControllerHandle> for Storv
 
         let driver = input.driver_source.simple();
         if let Some(requests) = resource.requests {
-            driver
-                .spawn(
-                    "storvsp-requests",
-                    handle_requests(
-                        input.driver_source.clone(),
-                        Arc::downgrade(&controller.state),
-                        resolver.clone(),
-                        requests,
-                    ),
-                )
-                .detach();
+            let task = driver.spawn(
+                "storvsp-requests",
+                handle_requests(
+                    input.driver_source.clone(),
+                    Arc::downgrade(&controller.state),
+                    resolver.clone(),
+                    requests,
+                ),
+            );
+            device.set_request_task(task);
         }
 
         Ok(device.into())
@@ -209,5 +208,53 @@ impl AsyncResolveResource<VmbusDeviceHandleKind, StorvspIdeDeviceHandle> for Sto
         );
 
         Ok(device.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use guid::Guid;
+    use mesh::rpc::RpcError;
+    use mesh::rpc::RpcSend;
+    use pal_async::DefaultDriver;
+    use pal_async::async_test;
+    use test_with_tracing::test;
+    use vmcore::vm_task::SingleDriverBackend;
+
+    /// The VM worker cannot end as long as one of its tasks waits for the main process.
+    #[async_test]
+    async fn requests_end_with_the_device(driver: DefaultDriver) {
+        let driver_source = VmTaskDriverSource::new(SingleDriverBackend::new(driver));
+        let (sender, requests) = mesh::channel();
+        let handle = ScsiControllerHandle {
+            instance_id: Guid::new_random(),
+            max_sub_channel_count: 0,
+            io_queue_depth: None,
+            devices: Vec::new(),
+            requests: Some(requests),
+            poll_mode_queue_depth: None,
+        };
+        let input = ResolveVmbusDeviceHandleParams {
+            driver_source: &driver_source,
+        };
+        let device = StorvspResolver
+            .resolve(&ResourceResolver::new(), handle, input)
+            .await
+            .unwrap();
+        let remove = || {
+            let path = ScsiPath {
+                path: 0,
+                target: 0,
+                lun: 0,
+            };
+            sender.call_failable(ScsiControllerRequest::RemoveDevice, path)
+        };
+        let error = remove().await.unwrap_err();
+        assert!(matches!(error, RpcError::Call(_)), "{error:?}");
+
+        drop(device);
+        let error = remove().await.unwrap_err();
+        assert!(matches!(error, RpcError::Channel(_)), "{error:?}");
     }
 }
