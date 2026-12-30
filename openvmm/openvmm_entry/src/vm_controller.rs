@@ -320,6 +320,13 @@ impl VmController {
                     deferred_halt = self.handle_migration_report(report, &event_send);
                 }
                 Event::Resumed(result) => {
+                    // The reports that precede this say whether the VM ran.
+                    while let Some(migration) = &mut self.migration
+                        && let Ok(report) = migration.reports.try_recv()
+                    {
+                        let halt = self.handle_migration_report(report, &event_send);
+                        deferred_halt = deferred_halt.or(halt);
+                    }
                     if let Some(migration) = &mut self.migration {
                         migration.resume = None;
                         match result {

@@ -8,6 +8,7 @@ use super::ResourceRegistry;
 use super::Status;
 use super::guest_hardware;
 use super::host_resources;
+use super::host_resources::Openings;
 use crate::vm_controller::migration::MigrationUpdate;
 use anyhow::Context as _;
 use mesh::payload::Timestamp;
@@ -38,7 +39,10 @@ use vmservice::MigrationEventKind as Kind;
 use vmservice::MigrationFinalizeAction as Action;
 use vmservice::MigrationPhase as Phase;
 use vmservice::MigrationRecoveryState as Recovery;
+use vmservice::MigrationResourceState as ResourceState;
 use vmservice::MigrationResult as Outcome;
+use vmservice::MigrationVmExecution as Execution;
+use vmservice::MigrationWorkerState as WorkerState;
 
 const MAX_ID_LEN: usize = 128;
 const MAX_CONNECTIONS: usize = 8;
@@ -52,6 +56,15 @@ pub(super) struct CallError {
     error: MigrationError,
     /// The phase of the attempt.
     phase: Phase,
+    facts: Facts,
+}
+
+/// What a node knows about its VM.
+#[derive(Debug, Clone, Default)]
+struct Facts {
+    execution: Execution,
+    worker: WorkerState,
+    unresolved: Vec<vmservice::MigrationUnresolvedResource>,
 }
 
 impl std::error::Error for CallError {}
@@ -67,21 +80,30 @@ impl From<MigrationError> for CallError {
         Self {
             error,
             phase: Phase::Unspecified,
+            facts: Facts::default(),
         }
     }
 }
 
 impl CallError {
     pub fn status(&self) -> Status {
+        let Facts {
+            execution,
+            worker,
+            unresolved,
+        } = self.facts.clone();
+        let details = vmservice::MigrationError {
+            vm_execution: execution as i32,
+            worker_state: worker as i32,
+            unresolved_resources: unresolved,
+            ..to_proto(&self.error, self.phase)
+        };
         Status {
             code: code(self.error.reason).into(),
             message: self.to_string(),
             details: Vec::new(),
         }
-        .with_detail(
-            "vmservice.MigrationError",
-            &to_proto(&self.error, self.phase),
-        )
+        .with_detail("vmservice.MigrationError", &details)
     }
 }
 
@@ -130,15 +152,18 @@ fn code(reason: Reason) -> Code {
     }
 }
 
+fn node(role: Role) -> vmservice::MigrationNode {
+    match role {
+        Role::Source => vmservice::MigrationNode::Source,
+        Role::Destination => vmservice::MigrationNode::Destination,
+    }
+}
+
+/// Returns the error without what the node knows about its VM.
 fn to_proto(error: &MigrationError, phase: Phase) -> vmservice::MigrationError {
-    let node = match error.node {
-        None => vmservice::MigrationNode::Unspecified,
-        Some(Role::Source) => vmservice::MigrationNode::Source,
-        Some(Role::Destination) => vmservice::MigrationNode::Destination,
-    };
     vmservice::MigrationError {
         reason: error.reason as i32,
-        node: node as i32,
+        node: error.node.map_or(0, |role| node(role) as i32),
         phase: phase as i32,
         message: error.message.clone(),
         items: error
@@ -154,6 +179,9 @@ fn to_proto(error: &MigrationError, phase: Phase) -> vmservice::MigrationError {
             .collect(),
         omitted_items: error.omitted_items,
         guest_event: error.guest_event.map_or(0, |event| event as i32),
+        vm_execution: Execution::Unspecified as i32,
+        worker_state: WorkerState::Unspecified as i32,
+        unresolved_resources: Vec::new(),
     }
 }
 
@@ -702,7 +730,10 @@ type Response = mesh::OneshotSender<anyhow::Result<()>>;
 /// The latest attempt. It stays available after the VM is gone.
 pub(super) struct Attempt {
     pub role: Role,
+    /// Without the resources that are not resolved.
     status: vmservice::MigrationStatus,
+    /// What this process opens for the worker. This can outlive the worker.
+    openings: Openings,
     events: Vec<vmservice::MigrationEvent>,
     /// The worker was asked to run the VM, and the result is unknown.
     resuming: bool,
@@ -735,9 +766,10 @@ pub(super) enum VmChange {
 }
 
 impl Attempt {
-    pub fn new(id: String, role: Role) -> Self {
+    pub fn new(id: String, role: Role, openings: Openings) -> Self {
         let mut attempt = Self {
             role,
+            openings,
             status: vmservice::MigrationStatus {
                 migration_id: id,
                 phase: Phase::Setup as i32,
@@ -758,6 +790,10 @@ impl Attempt {
             resume: None,
         };
         attempt.status.last_progress_unix_ms = unix_ms(SystemTime::now().into());
+        attempt.status.worker_state = WorkerState::Active as i32;
+        if role == Role::Destination {
+            attempt.set_execution(Execution::MayStart);
+        }
         attempt.set_actions();
         attempt
     }
@@ -767,7 +803,55 @@ impl Attempt {
     }
 
     pub fn status(&self) -> vmservice::MigrationStatus {
-        self.status.clone()
+        vmservice::MigrationStatus {
+            unresolved_resources: self.unresolved_resources(),
+            ..self.status.clone()
+        }
+    }
+
+    /// Returns what this node can still use, although the attempt does not need it any more, or
+    /// does not have it yet.
+    fn unresolved_resources(&self) -> Vec<vmservice::MigrationUnresolvedResource> {
+        let openings = self.openings.names().into_iter();
+        let resources = openings.map(|name| vmservice::MigrationUnresolvedResource {
+            node: node(self.role) as i32,
+            name,
+            state: ResourceState::Acquiring as i32,
+        });
+        resources.collect()
+    }
+
+    fn set_execution(&mut self, execution: Execution) {
+        self.status.vm_execution = execution as i32;
+        self.status.vm_has_run = matches!(execution, Execution::Ran | Execution::Unknown);
+    }
+
+    fn set_worker(&mut self, state: WorkerState) {
+        self.status.worker_state = state as i32;
+    }
+
+    /// The worker of the VM does not exist any more, also after the end of the attempt.
+    pub fn worker_stopped(&mut self) {
+        if self.stop_error.is_none() {
+            self.set_worker(WorkerState::Stopped);
+            if self.status.vm_execution() == Execution::MayStart {
+                self.set_execution(Execution::NeverRan);
+            }
+        }
+    }
+
+    /// Fails if this node can still use a resource of the VM, after its worker has ended.
+    pub fn check_released(&self) -> Result<(), CallError> {
+        let unresolved = self.unresolved_resources();
+        if unresolved.is_empty() {
+            return Ok(());
+        }
+        let message = "external resources of the VM can still be in use";
+        let mut error = rejected(Reason::ReleaseFailed, message);
+        error.items = (unresolved.into_iter())
+            .map(|resource| Item::new(resource.name, "not closed yet"))
+            .collect();
+        Err(self.call_error(error))
     }
 
     pub fn is_ended(&self) -> bool {
@@ -786,7 +870,7 @@ impl Attempt {
 
     /// Records that a client resumed a VM that stayed paused after the attempt.
     pub fn vm_resumed(&mut self) {
-        self.status.vm_has_run = true;
+        self.set_execution(Execution::Ran);
     }
 
     /// Whether the VM is stopped until the client decides.
@@ -808,6 +892,11 @@ impl Attempt {
         CallError {
             error,
             phase: self.phase(),
+            facts: Facts {
+                execution: self.status.vm_execution(),
+                worker: self.status.worker_state(),
+                unresolved: self.unresolved_resources(),
+            },
         }
     }
 
@@ -898,6 +987,7 @@ impl Attempt {
 
     /// Accepts STOP, or the teardown of the VM.
     pub fn stop(&mut self, call: &'static str) {
+        self.set_worker(WorkerState::Stopping);
         if !self.is_ended() {
             self.stopping = true;
             self.ended_by = Some(call);
@@ -948,6 +1038,8 @@ impl Attempt {
             }
             let message = "the VM ran on the destination before the transfer failed";
             Err(self.call_error(rejected(Reason::TransferCompleted, message)))
+        } else if let (Role::Destination, Err(error)) = (self.role, self.check_released()) {
+            Err(error)
         } else if let Some(error) = &self.return_error {
             // The transfer is cancelled, but the VM does not run.
             Err(self.call_error(error.clone()))
@@ -997,7 +1089,7 @@ impl Attempt {
             sequence: self.status.last_sequence,
             kind: kind as i32,
             time_unix_ms: unix_ms(time),
-            status: Some(self.status.clone()),
+            status: Some(self.status()),
         });
         // The record is complete before anybody learns of it.
         for waiter in std::mem::take(&mut self.waiters).into_values() {
@@ -1037,7 +1129,8 @@ impl Attempt {
                 }
                 self.set_actions();
             }
-            MigrationUpdate::ProcessorsCanStart => self.status.vm_has_run = true,
+            // If the worker terminates later, nobody knows whether they ran.
+            MigrationUpdate::ProcessorsCanStart => self.set_execution(Execution::Unknown),
             MigrationUpdate::ResumeFailed(error) => {
                 self.resuming = false;
                 self.resume_failed = true;
@@ -1059,11 +1152,14 @@ impl Attempt {
     fn stop_failed(&mut self, mut error: MigrationError) {
         error.node.get_or_insert(self.role);
         self.stop_error = Some(error.clone());
+        self.set_worker(WorkerState::Unknown);
         if self.is_ended() {
             return;
         }
         let time = SystemTime::now().into();
-        self.status.vm_has_run |= self.can_run_on_source();
+        if self.can_run_on_source() {
+            self.set_execution(Execution::Unknown);
+        }
         for response in std::mem::take(&mut self.cancels) {
             response.send(Err(self.call_error(error.clone()).into()));
         }
@@ -1114,6 +1210,7 @@ impl Attempt {
             MigrationEventKind::FirstMemoryPassDone => Kind::FirstMemoryPassDone,
             MigrationEventKind::BlackoutStarted => {
                 self.status.phase = Phase::Blackout as i32;
+                self.set_execution(Execution::MayStart);
                 self.push(Kind::BlackoutStarted, time);
                 return Some(VmChange::Stopped);
             }
@@ -1123,6 +1220,14 @@ impl Attempt {
             }
             MigrationEventKind::ReturnEnded(result) => return self.return_ended(result),
             MigrationEventKind::TransferEnded(result) => {
+                let failed = matches!(result, TransferResult::Ended(_));
+                if failed && self.role == Role::Destination {
+                    // The worker has stopped the VM before it reports this.
+                    self.set_worker(WorkerState::Stopping);
+                    if self.status.vm_execution() == Execution::MayStart {
+                        self.set_execution(Execution::NeverRan);
+                    }
+                }
                 self.transfer_ended_with(result, time);
                 return None;
             }
@@ -1130,7 +1235,9 @@ impl Attempt {
                 running,
                 time: blackout,
             } => {
-                self.status.vm_has_run |= running;
+                if running {
+                    self.set_execution(Execution::Ran);
+                }
                 self.set_blackout_time(blackout);
                 if self.role == Role::Destination {
                     self.vm_runs_on_destination();
@@ -1157,7 +1264,11 @@ impl Attempt {
             // The worker knows more than this process. It can have failed after
             // it reported that the processors can start.
             MigrationEventKind::WorkerEnds { processors_ran } => {
-                self.status.vm_has_run = processors_ran;
+                self.set_execution(match processors_ran {
+                    true => Execution::Ran,
+                    false => Execution::NeverRan,
+                });
+                self.set_worker(WorkerState::Stopping);
                 return None;
             }
         };
@@ -1189,7 +1300,8 @@ impl Attempt {
             }
             ReturnResult::Unusable(error) => {
                 // The worker knows this, and says it at its end.
-                self.status.vm_has_run = true;
+                self.set_execution(Execution::Unknown);
+                self.set_worker(WorkerState::Unusable);
                 self.return_failed(Recovery::Unusable, error);
             }
         }
@@ -1258,8 +1370,13 @@ impl Attempt {
 
     /// Whether the worker of a source was about to run the VM. Nobody knows
     /// whether it did if it terminates.
+    ///
+    /// Before the ownership transfer, the source does this by itself.
     fn can_run_on_source(&self) -> bool {
-        self.role == Role::Source && self.resuming
+        let by_itself = self.status.vm_execution() == Execution::MayStart
+            && !self.status.ownership_transfer_ready
+            && self.recovery() == Recovery::Unspecified;
+        self.role == Role::Source && (self.resuming || by_itself)
     }
 
     /// Returns the error of an attempt that ends because a client stops the VM.
@@ -1271,7 +1388,10 @@ impl Attempt {
     fn worker_ended(&mut self, item: Option<Item>) {
         let time = SystemTime::now().into();
         self.vm_is_gone = true;
-        self.status.vm_has_run |= self.can_run_on_source();
+        if self.can_run_on_source() {
+            self.set_execution(Execution::Unknown);
+        }
+        self.worker_stopped();
         // A worker that failed did so before this process could stop it.
         if self.stopping && item.is_none() {
             if !self.transfer_ended() {
@@ -1613,6 +1733,11 @@ mod tests {
         let status = CallError {
             error,
             phase: Phase::Transfer,
+            facts: Facts {
+                execution: Execution::Ran,
+                worker: WorkerState::Active,
+                unresolved: Vec::new(),
+            },
         }
         .status();
         assert_eq!(status.code, Code::Aborted as i32);
@@ -1636,6 +1761,9 @@ mod tests {
                 }],
                 omitted_items: 2,
                 guest_event: vmservice::MigrationGuestEvent::Crash as i32,
+                vm_execution: Execution::Ran as i32,
+                worker_state: WorkerState::Active as i32,
+                unresolved_resources: Vec::new(),
             }
         );
     }
@@ -1671,8 +1799,12 @@ mod tests {
         update(Event::TransferEnded(TransferResult::Succeeded))
     }
 
+    fn new_attempt(role: Role) -> Attempt {
+        Attempt::new("m".into(), role, Openings::default())
+    }
+
     fn attempt(role: Role, updates: impl IntoIterator<Item = MigrationUpdate>) -> Attempt {
-        let mut attempt = Attempt::new("m".into(), role);
+        let mut attempt = new_attempt(role);
         for update in updates {
             attempt.apply(update);
         }
@@ -1776,7 +1908,7 @@ mod tests {
             (update(Event::AttemptEnded), Phase::Ended, &[], None),
         ];
         for (role, steps) in [(Role::Source, source), (Role::Destination, destination)] {
-            let mut attempt = Attempt::new("m".into(), role);
+            let mut attempt = new_attempt(role);
             assert_eq!(attempt.phase(), Phase::Setup);
             assert_eq!(
                 attempt.status.allowed_actions().collect::<Vec<_>>(),
@@ -2344,6 +2476,191 @@ mod tests {
         }
     }
 
+    /// The client must not confuse "not yet" or "not known" with "never".
+    #[test]
+    fn execution_is_never_only_missing() {
+        use Execution::*;
+        let gone = || MigrationUpdate::WorkerEnded(Some(Item::new("VM worker", "crashed")));
+        let hangs = || {
+            let error = MigrationError::new(Reason::WorkerNotStopped, None, "did not stop");
+            MigrationUpdate::StopFailed(error)
+        };
+        let ends = |processors_ran| update(Event::WorkerEnds { processors_ran });
+        let can_start = || MigrationUpdate::ProcessorsCanStart;
+        let runs = |running| {
+            update(Event::BlackoutEnded {
+                running,
+                time: None,
+            })
+        };
+        let failed = || ended(Reason::SaveFailed, None);
+        let stops = || update(Event::BlackoutStarted);
+        let ready = || update(Event::OwnershipTransferReady);
+        let retryable = || {
+            let error = MigrationError::new(Reason::ResourceUnavailable, None, "no access");
+            update(Event::ReturnEnded(ReturnResult::Retryable(error)))
+        };
+        type Case = (Role, Vec<MigrationUpdate>, Execution, WorkerState);
+        let cases: Vec<Case> = vec![
+            // Not yet.
+            (Role::Destination, vec![], MayStart, WorkerState::Active),
+            (
+                Role::Destination,
+                vec![succeeded()],
+                MayStart,
+                WorkerState::Active,
+            ),
+            // Also if nobody knows what a hung worker does.
+            (
+                Role::Destination,
+                vec![hangs()],
+                MayStart,
+                WorkerState::Unknown,
+            ),
+            // The worker has stopped the VM.
+            (
+                Role::Destination,
+                vec![failed()],
+                NeverRan,
+                WorkerState::Stopping,
+            ),
+            (
+                Role::Destination,
+                vec![succeeded(), can_start(), ends(false)],
+                NeverRan,
+                WorkerState::Stopping,
+            ),
+            // It terminates before and after it asks for permission.
+            (
+                Role::Destination,
+                vec![succeeded(), gone()],
+                NeverRan,
+                WorkerState::Stopped,
+            ),
+            (
+                Role::Destination,
+                vec![succeeded(), can_start()],
+                Unknown,
+                WorkerState::Active,
+            ),
+            (
+                Role::Destination,
+                vec![succeeded(), can_start(), gone()],
+                Unknown,
+                WorkerState::Stopped,
+            ),
+            // The VM is lost after it ran.
+            (
+                Role::Destination,
+                vec![can_start(), runs(true), ended(Reason::PagesLost, None)],
+                Ran,
+                WorkerState::Stopping,
+            ),
+            (
+                Role::Destination,
+                vec![can_start(), runs(true), hangs()],
+                Ran,
+                WorkerState::Unknown,
+            ),
+            // A paused VM can run later.
+            (
+                Role::Destination,
+                vec![succeeded(), runs(false), update(Event::AttemptEnded)],
+                MayStart,
+                WorkerState::Active,
+            ),
+            // The VM did not stop.
+            (Role::Source, vec![], Unspecified, WorkerState::Active),
+            // Until the ownership transfer, the source continues the VM by itself.
+            (Role::Source, vec![stops()], MayStart, WorkerState::Active),
+            (
+                Role::Source,
+                vec![stops(), gone()],
+                Unknown,
+                WorkerState::Stopped,
+            ),
+            (
+                Role::Source,
+                vec![stops(), ready(), failed(), gone()],
+                NeverRan,
+                WorkerState::Stopped,
+            ),
+            (
+                Role::Source,
+                vec![stops(), retryable(), failed(), gone()],
+                NeverRan,
+                WorkerState::Stopped,
+            ),
+            (
+                Role::Source,
+                vec![
+                    stops(),
+                    ready(),
+                    failed(),
+                    MigrationUpdate::Resuming,
+                    gone(),
+                ],
+                Unknown,
+                WorkerState::Stopped,
+            ),
+        ];
+        for (index, (role, updates, execution, worker)) in cases.into_iter().enumerate() {
+            let attempt = attempt(role, updates);
+            let status = attempt.status();
+            assert_eq!(status.vm_execution(), execution, "case {index}");
+            assert_eq!(status.worker_state(), worker, "case {index}");
+            let has_run = matches!(execution, Ran | Unknown);
+            assert_eq!(status.vm_has_run, has_run, "case {index}");
+            // A failed call contains the same.
+            let error = attempt.call_error(no_vm());
+            let error = decode_details(&error.status());
+            assert_eq!(error.vm_execution(), execution, "case {index}");
+            assert_eq!(error.worker_state(), worker, "case {index}");
+            // The status contains newer values than its error.
+            if let Some(error) = status.error {
+                assert_eq!(error.vm_execution(), Unspecified);
+            }
+        }
+    }
+
+    /// This process can still open a disk after its worker is gone.
+    #[test]
+    fn late_opening_is_not_hidden() {
+        let openings = Openings::default();
+        let mut attempt = Attempt::new("m".into(), Role::Destination, openings.clone());
+        let mut opening = Some(openings.start_for_test("scsi0/1"));
+        attempt.apply(update(Event::SetupDone));
+        let gone = MigrationUpdate::WorkerEnded(Some(Item::new("VM worker", "crashed")));
+        attempt.apply(gone);
+        for released in [false, true] {
+            if released {
+                opening.take();
+            }
+            let unresolved = match released {
+                true => vec![],
+                false => vec![vmservice::MigrationUnresolvedResource {
+                    node: vmservice::MigrationNode::Destination as i32,
+                    name: "scsi0/1".into(),
+                    state: ResourceState::Acquiring as i32,
+                }],
+            };
+            assert_eq!(attempt.status().unresolved_resources, unresolved);
+            assert_eq!(attempt.status().vm_execution(), Execution::NeverRan);
+            let (send, cancel) = mesh::oneshot();
+            assert!(!attempt.cancel(send));
+            let result = futures::executor::block_on(cancel).unwrap();
+            assert_eq!(result.is_ok(), released);
+            assert_eq!(attempt.check_released().is_ok(), released);
+            if let Err(error) = result {
+                let error = error.downcast_ref::<CallError>().unwrap();
+                assert_eq!(error.error.reason, Reason::ReleaseFailed);
+                assert_eq!(item_names(&error.error), ["scsi0/1"]);
+                let details = decode_details(&error.status());
+                assert_eq!(details.unresolved_resources, unresolved);
+            }
+        }
+    }
+
     /// The client stops the VM directly after it could not run.
     #[test]
     fn failed_resume_keeps_its_error() {
@@ -2420,7 +2737,7 @@ mod tests {
 
     #[async_test]
     async fn number_of_waiting_calls_is_limited() {
-        let attempt = Arc::new(Mutex::new(Attempt::new("m".into(), Role::Source)));
+        let attempt = Arc::new(Mutex::new(new_attempt(Role::Source)));
         let wait = |after_sequence, max_wait_ms| {
             let request = vmservice::WaitMigrationEventsRequest {
                 migration_id: "m".into(),
@@ -2851,7 +3168,7 @@ mod tests {
             service.new_vmgs = host_resources::HostResources::new(&config)
                 .new_vmgs()
                 .unwrap();
-            let mut attempt = Attempt::new("m".into(), Role::Destination);
+            let mut attempt = new_attempt(Role::Destination);
             attempt.apply(MigrationUpdate::Resuming);
             for update in updates {
                 attempt.apply(update);

@@ -76,13 +76,13 @@ impl HostResources {
     async fn open(&self, name: &str) -> anyhow::Result<HostResource> {
         let requests = self.requests()?;
         let result = requests.call_failable(HostResourceRequest::OpenResource, name.into());
-        Ok(result.await?)
+        Ok(result.await?.adopt())
     }
 
     async fn create_vmgs(&self, size: u64) -> anyhow::Result<Resource<DiskHandleKind>> {
         let requests = self.requests()?;
         let result = requests.call_failable(HostResourceRequest::CreateVmgs, size);
-        Ok(result.await?)
+        Ok(result.await?.adopt())
     }
 }
 

@@ -21,6 +21,7 @@ pub enum FileLock {
     /// Nobody else can lock the file, or write to it. An error if this is not possible.
     Required,
     /// As [`Self::Required`], but the file has no lock if its file system does not support this.
+    /// Any other error is one, because the next try could lock the file.
     IfSupported,
 }
 
@@ -48,7 +49,7 @@ pub fn open_locked(
                     "another process uses the file",
                 ));
             }
-            Err(error) if lock == FileLock::Required => {
+            Err(error) if lock == FileLock::Required || !is_not_supported(&error) => {
                 let text = format!("cannot lock the file: {error}");
                 return Err(io::Error::new(error.kind(), text));
             }
@@ -64,6 +65,18 @@ pub fn open_locked(
         file.set_len(size)?;
     }
     Ok(file)
+}
+
+/// Whether nobody can lock the file, now or later.
+fn is_not_supported(error: &io::Error) -> bool {
+    // `ENOLCK` does not prove this. A network file system also returns it if its server does not
+    // answer.
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EINVAL) {
+        return true;
+    }
+    // `ENOSYS` and `EOPNOTSUPP`.
+    error.kind() == io::ErrorKind::Unsupported
 }
 
 /// Returns [`io::ErrorKind::WouldBlock`] if somebody else has locked the file.
@@ -106,6 +119,25 @@ mod tests {
     fn open(path: &Path, size: Option<u64>, lock: FileLock) -> io::Result<File> {
         let mut options = OpenOptions::new();
         open_locked(options.read(true).write(true), path, size, lock)
+    }
+
+    /// If a lock server does not answer, another node can have the lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn temporary_error_does_not_mean_that_locks_are_not_supported() {
+        for (error, expected) in [
+            (libc::ENOSYS, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EINVAL, true),
+            (libc::ENOLCK, false),
+            (libc::EIO, false),
+            (libc::ESTALE, false),
+            (libc::ETIMEDOUT, false),
+            (libc::EINTR, false),
+        ] {
+            let error = io::Error::from_raw_os_error(error);
+            assert_eq!(is_not_supported(&error), expected, "{error}");
+        }
     }
 
     #[test]

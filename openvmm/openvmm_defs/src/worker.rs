@@ -79,10 +79,37 @@ pub enum HostResourceRequest {
     /// The resource must exist. The request never creates, empties, or formats a file.
     /// The other process does not keep a copy of the handle, because a file lock would
     /// not end otherwise.
-    OpenResource(FailableRpc<String, HostResource>),
+    OpenResource(FailableRpc<String, Opened<HostResource>>),
     /// Create the VMGS file of a migration destination with this size in bytes, if each node
     /// has its own one. It contains only zeros.
-    CreateVmgs(FailableRpc<u64, Resource<DiskHandleKind>>),
+    CreateVmgs(FailableRpc<u64, Opened<Resource<DiskHandleKind>>>),
+}
+
+/// An external resource that another process has opened for the VM worker.
+///
+/// The worker can be gone, or not wait any more. The other process must know whether somebody
+/// still uses the resource, so the worker confirms that it has it.
+#[derive(Debug, MeshPayload)]
+#[mesh(bound = "T: 'static + MeshPayload + Send")]
+pub struct Opened<T> {
+    // This precedes the end of the channel if nobody uses the resource.
+    resource: T,
+    adopted: mesh::OneshotSender<()>,
+}
+
+impl<T> Opened<T> {
+    /// The receiver completes when the worker is responsible for the resource, or when the
+    /// resource is closed again.
+    pub fn new(resource: T) -> (Self, mesh::OneshotReceiver<()>) {
+        let (adopted, receiver) = mesh::oneshot();
+        (Self { resource, adopted }, receiver)
+    }
+
+    /// The worker is responsible for the resource from now on.
+    pub fn adopt(self) -> T {
+        self.adopted.send(());
+        self.resource
+    }
 }
 
 /// An external resource that was opened for the VM worker.

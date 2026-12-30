@@ -1714,7 +1714,8 @@ message MigrationStatus {
     bool ownership_transfer_ready = 6;
     // The virtual processors have run on this node since the VM was stopped on
     // the source, or this is unknown. If set on the destination, the client
-    // must not resume the VM on the source.
+    // must not resume the VM on the source. If not set, they can still start:
+    // see `vm_execution`.
     bool vm_has_run = 7;
     // The first error of the attempt. Later errors do not replace it. Always set if
     // the result is not SUCCEEDED, also after a cancellation. If the source then
@@ -1733,6 +1734,62 @@ message MigrationStatus {
     // Set on the source as soon as it is known whether the VM continues there, after a
     // failure, a cancellation, or RESUME.
     optional MigrationRecovery recovery = 13;
+    // Whether the virtual processors ran on this node. This is exact, and `vm_has_run`
+    // follows from it.
+    MigrationVmExecution vm_execution = 14;
+    MigrationWorkerState worker_state = 15;
+    // The external resources that can be in use on this node, although the attempt does
+    // not need them any more, or does not have them yet. The list can become empty after
+    // the end of the attempt, and without an event.
+    repeated MigrationUnresolvedResource unresolved_resources = 16;
+}
+
+// Whether the virtual processors ran on a node since the VM stopped on the source.
+//
+// Only NEVER_RAN on the destination proves that the client can resume the VM on the
+// source. An unknown value or a missing one is never a proof.
+enum MigrationVmExecution {
+    // Not known. Also on the source before the VM stops.
+    MIGRATION_VM_EXECUTION_UNSPECIFIED = 0;
+    // They did not run, but they can still start.
+    MIGRATION_VM_EXECUTION_MAY_START = 1;
+    // They did not run, and cannot start any more.
+    MIGRATION_VM_EXECUTION_NEVER_RAN = 2;
+    MIGRATION_VM_EXECUTION_RAN = 3;
+    // They were allowed to run, and it is not known whether they did. Treat this as RAN.
+    MIGRATION_VM_EXECUTION_UNKNOWN = 4;
+}
+
+enum MigrationWorkerState {
+    MIGRATION_WORKER_STATE_UNSPECIFIED = 0;
+    MIGRATION_WORKER_STATE_ACTIVE = 1;
+    // The worker ends, because a client wants this, or because it has no VM any more.
+    MIGRATION_WORKER_STATE_STOPPING = 2;
+    // The worker has ended.
+    MIGRATION_WORKER_STATE_STOPPED = 3;
+    // The VM is lost, but its worker still exists.
+    MIGRATION_WORKER_STATE_UNUSABLE = 4;
+    // The worker did not stop in time. It can still exist.
+    MIGRATION_WORKER_STATE_UNKNOWN = 5;
+}
+
+enum MigrationResourceState {
+    MIGRATION_RESOURCE_STATE_UNSPECIFIED = 0;
+    // The resource is being opened. This can still succeed, also after the end of the
+    // VM worker. OpenVMM then closes the resource at once.
+    MIGRATION_RESOURCE_STATE_ACQUIRING = 1;
+    // A part of the VM can use the resource.
+    MIGRATION_RESOURCE_STATE_IN_USE = 2;
+    // The resource is being closed, for example because a write has not ended.
+    MIGRATION_RESOURCE_STATE_CLOSING = 3;
+    MIGRATION_RESOURCE_STATE_UNKNOWN = 4;
+}
+
+message MigrationUnresolvedResource {
+    MigrationNode node = 1;
+    // The name of the resource, as in the items of an error.
+    string name = 2;
+    MigrationResourceState state = 3;
 }
 
 // Whether the VM continues on the source.
@@ -1923,6 +1980,11 @@ message MigrationError {
     uint32 omitted_items = 6;
     // Only for the reason GUEST_INITIATED.
     MigrationGuestEvent guest_event = 7;
+    // What this node knew about the VM when a call failed, see MigrationStatus. Only set
+    // in the details of a failed call. The status contains the current values.
+    MigrationVmExecution vm_execution = 8;
+    MigrationWorkerState worker_state = 9;
+    repeated MigrationUnresolvedResource unresolved_resources = 10;
 }
 
 // A part that failed.

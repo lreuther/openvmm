@@ -534,6 +534,11 @@ mod tests {
         test.controller.send(VmControllerRpc::ResumeMigratedVm);
         let rpc = test.expect_resume().await;
         let error = MigrationError::new(MigrationErrorReason::RestoreFailed, None, "invalid");
+        // The client must know whether the VM ran as soon as it learns of the failure.
+        let ends = MigrationEvent::now(MigrationEventKind::WorkerEnds {
+            processors_ran: false,
+        });
+        params.reports.send(MigrationReport::Event(ends.clone()));
         rpc.complete(Err(error.clone()));
         drop((params, test.alive));
         // The controller uses this thread, so it sees both messages together.
@@ -548,8 +553,11 @@ mod tests {
         assert!(
             matches!(
                 updates.as_slice(),
-                [MigrationUpdate::ResumeFailed(e), MigrationUpdate::WorkerEnded(Some(_))]
-                    if *e == error
+                [
+                    MigrationUpdate::Event(event),
+                    MigrationUpdate::ResumeFailed(e),
+                    MigrationUpdate::WorkerEnded(Some(_))
+                ] if *e == error && *event == ends
             ),
             "{updates:?}"
         );
