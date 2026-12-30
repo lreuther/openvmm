@@ -438,7 +438,7 @@ fn unsupported_adapters(config: &vmservice::VmConfig) -> Vec<Item> {
     items
 }
 
-pub(super) fn is_network_adapter(device: &vmservice::PcieDeviceKind) -> bool {
+fn is_network_adapter(device: &vmservice::PcieDeviceKind) -> bool {
     use vmservice::pcie_device_kind::Kind;
     use vmservice::virtio_device::Kind as Virtio;
     matches!(

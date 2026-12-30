@@ -129,6 +129,14 @@ disk_info() {
     echo "disk end"
 }
 
+# Stops using the last virtio disk. Linux cannot remove a virtio device that has disappeared, and
+# would never use its slot again.
+release_disk() {
+    for disk in /sys/block/vd*; do :; done
+    device=$(/bin/busybox readlink -f $disk/device/..)
+    echo ${device##*/} > /sys/bus/pci/drivers/virtio-pci/unbind
+}
+
 # Uses all network adapters. The last byte of its address is the number of an adapter. The guest
 # knows the address of the host, so it has no reason to send anything.
 net_up() {
@@ -193,6 +201,7 @@ gateway() {
         net-up) net_up ;;
         disk-load) disk_loads ;;
         disk-info) disk_info ;;
+        release-disk) release_disk ;;
         checksum) echo "checksum $(/bin/busybox md5sum < /tmp/data)" ;;
         write-load) write_load & ;;
         fast-load) fast_load & ;;
