@@ -139,8 +139,6 @@ pub struct Limits {
     pub preparation: bool,
     /// The policy can end the attempt after a pass.
     pub can_give_up: bool,
-    /// The time for the passes can expire.
-    pub time_limit: bool,
 }
 
 impl Limits {
@@ -164,7 +162,6 @@ impl Limits {
         memory: Transfer::Once,
         preparation: false,
         can_give_up: false,
-        time_limit: false,
     };
 }
 
@@ -205,11 +202,15 @@ enum Waiting {
     PassIsAbove,
     PassNeedsPostCopy,
     PassIsTooLong,
-    LimitReached,
+    EstimateFits,
+    EstimateFitsPostCopy,
+    EstimateIsAbove,
+    EstimateNeedsPostCopy,
+    EstimateIsTooLong,
     Prepared,
 }
 
-const EVENTS: [Waiting; 23] = [
+const EVENTS: [Waiting; 27] = [
     Waiting::ChannelsOpen,
     Waiting::MapComplete,
     Waiting::MemoryComplete,
@@ -231,7 +232,11 @@ const EVENTS: [Waiting; 23] = [
     Waiting::PassIsAbove,
     Waiting::PassNeedsPostCopy,
     Waiting::PassIsTooLong,
-    Waiting::LimitReached,
+    Waiting::EstimateFits,
+    Waiting::EstimateFitsPostCopy,
+    Waiting::EstimateIsAbove,
+    Waiting::EstimateNeedsPostCopy,
+    Waiting::EstimateIsTooLong,
     Waiting::Prepared,
 ];
 
@@ -453,13 +458,13 @@ struct SourceNode {
     release_allowed: bool,
     tracking: Tracking,
     walkers: Walkers,
-    /// Passes that did not reach the target. More of them do not add anything.
     passes: u8,
+    /// No pass is left, so the source only estimates what is left.
+    estimates: bool,
     final_pass_allowed: bool,
     /// The final pass leaves pages for later.
     post_copy: bool,
     prepares: bool,
-    limit_was_reached: bool,
     cleans_up: bool,
     /// `Some(true)`: all units stop.
     returns: Option<bool>,
@@ -553,7 +558,6 @@ pub struct Pair {
     loses_reports: bool,
     halts: bool,
     can_give_up: bool,
-    time_limit: bool,
     transfer: Transfer,
     failures: u8,
     kinds: &'static [Failure],
@@ -698,10 +702,10 @@ impl Pair {
                     Transfer::PostCopy => MAX_PASSES - 1,
                     _ => 0,
                 },
+                estimates: false,
                 final_pass_allowed: false,
                 post_copy: false,
                 prepares: false,
-                limit_was_reached: false,
                 cleans_up: false,
                 returns: None,
                 aborted: false,
@@ -755,7 +759,6 @@ impl Pair {
             loses_reports: limits.loses_reports,
             halts: limits.halts,
             can_give_up: limits.can_give_up,
-            time_limit: limits.time_limit,
             transfer: limits.memory,
             failures: limits.failures,
             kinds: limits.kinds,
@@ -790,7 +793,7 @@ impl Pair {
             source.passes = 0;
             source.final_pass_allowed = false;
             source.prepares = false;
-            source.limit_was_reached = false;
+            source.estimates = false;
             source.cleans_up = false;
             source.reopens = false;
             source.writes = false;
@@ -873,6 +876,7 @@ impl Pair {
             SourceEvent::Peer(message) => format!("{message:?}"),
             SourceEvent::Unit(step) => format!("All{step:?}"),
             SourceEvent::PassDone { estimate, .. } => format!("Pass{estimate:?}"),
+            SourceEvent::Estimated(estimate) => format!("Estimate{estimate:?}"),
             event => format!("{event:?}"),
         };
         let state = self.source.core.state();
@@ -920,10 +924,16 @@ impl Pair {
                 }
                 SourceAction::StartPass { .. } => {
                     assert_eq!(source.walkers, Walkers::Idle);
+                    assert!(
+                        source.passes < MAX_PASSES,
+                        "the policy allows no other pass"
+                    );
                     source.walkers = Walkers::Pass;
                 }
-                // Each pass can end at any time.
-                SourceAction::EndPass => {}
+                SourceAction::Estimate => {
+                    assert_eq!(source.walkers, Walkers::Idle);
+                    source.estimates = true;
+                }
                 SourceAction::Prepare => source.prepares = true,
                 SourceAction::SendMemory { post_copy } => {
                     source.final_pass_allowed = true;
@@ -1373,7 +1383,11 @@ impl Pair {
                 Waiting::PassIsAbove => pass(Estimate::Above),
                 Waiting::PassNeedsPostCopy => pass(Estimate::PostCopy),
                 Waiting::PassIsTooLong => pass(Estimate::TooLong),
-                Waiting::LimitReached => SourceEvent::LimitReached,
+                Waiting::EstimateFits => SourceEvent::Estimated(Estimate::Fits),
+                Waiting::EstimateFitsPostCopy => SourceEvent::Estimated(Estimate::FitsPostCopy),
+                Waiting::EstimateIsAbove => SourceEvent::Estimated(Estimate::Above),
+                Waiting::EstimateNeedsPostCopy => SourceEvent::Estimated(Estimate::PostCopy),
+                Waiting::EstimateIsTooLong => SourceEvent::Estimated(Estimate::TooLong),
                 Waiting::Prepared => SourceEvent::Prepared,
                 waiting => unreachable!("{waiting:?}"),
             };
@@ -1417,6 +1431,17 @@ impl Pair {
         self.memory_steps(add);
     }
 
+    /// Returns the possible results of an estimate, in the order of [`Estimate`]. The flag
+    /// means that the result needs no help from outside.
+    fn estimates(&self, results: [Waiting; 5]) -> impl Iterator<Item = (Waiting, bool)> + use<> {
+        let post_copy = self.transfer == Transfer::PostCopy;
+        let possible = [true, post_copy, !post_copy, post_copy, self.can_give_up];
+        // The policy wants to end the attempt only if the guest changes too much memory.
+        let inside = [true, true, true, true, false];
+        let results = results.into_iter().zip(possible).zip(inside);
+        results.filter_map(|((result, possible), inside)| possible.then_some((result, inside)))
+    }
+
     /// The tracking of the changes, and the walkers.
     fn memory_steps(&self, add: &mut Add<'_>) {
         let source = &self.source;
@@ -1447,39 +1472,23 @@ impl Pair {
                 let next = self.change(|next| next.source.walkers = Walkers::Idle);
                 add(&|| "source: the walkers end".into(), true, next);
             }
-            // Passes that wait for the preparation do not add anything.
-            Walkers::Pass
-                if source.passes == MAX_PASSES
-                    && (source.prepares
-                        || source
-                            .waiting
-                            .iter()
-                            .any(|event| event == Waiting::Prepared)) => {}
             Walkers::Pass => {
                 let next = self.change(|next| next.source.walkers = Walkers::Flush);
                 add(&|| "source: the walkers are idle".into(), true, next);
             }
             Walkers::Flush => {
-                let post_copy = self.transfer == Transfer::PostCopy;
-                for (result, possible) in [
-                    (Waiting::PassFits, true),
-                    (Waiting::PassFitsPostCopy, post_copy),
-                    (Waiting::PassIsAbove, !post_copy),
-                    (Waiting::PassNeedsPostCopy, post_copy),
-                    (Waiting::PassIsTooLong, self.can_give_up),
-                ] {
-                    if !possible {
-                        continue;
-                    }
+                for (result, inside) in self.estimates([
+                    Waiting::PassFits,
+                    Waiting::PassFitsPostCopy,
+                    Waiting::PassIsAbove,
+                    Waiting::PassNeedsPostCopy,
+                    Waiting::PassIsTooLong,
+                ]) {
                     let next = self.change(|next| {
                         next.source.walkers = Walkers::Idle;
                         next.source.waiting.insert(result);
-                        let passes = &mut next.source.passes;
-                        *passes = MAX_PASSES.min(*passes + 1);
+                        next.source.passes += 1;
                     });
-                    // The policy wants to end the attempt only if the guest changes
-                    // too much memory.
-                    let inside = result != Waiting::PassIsTooLong;
                     add(&|| format!("source: {result:?}"), inside, next);
                 }
             }
@@ -1497,6 +1506,23 @@ impl Pair {
                     next.memory_sent = Memory::Complete;
                 });
                 add(&|| "source: the memory is sent".into(), true, next);
+            }
+        }
+        if source.estimates {
+            for (result, inside) in self.estimates([
+                Waiting::EstimateFits,
+                Waiting::EstimateFitsPostCopy,
+                Waiting::EstimateIsAbove,
+                Waiting::EstimateNeedsPostCopy,
+                Waiting::EstimateIsTooLong,
+            ]) {
+                let next = self.change(|next| {
+                    next.source.estimates = false;
+                    if !source.aborted {
+                        next.source.waiting.insert(result);
+                    }
+                });
+                add(&|| format!("source: {result:?}"), inside, next);
             }
         }
         let allowed = match self.has(Mistake::SendsMemoryEarly) {
@@ -1756,14 +1782,6 @@ impl Pair {
                 }
             });
             add(&|| "guest: halts".into(), false, next);
-        }
-        let brownout = self.source.core.state() == SourceState::Brownout;
-        if self.time_limit && source_exists && brownout && !self.source.limit_was_reached {
-            let next = self.change(|next| {
-                next.source.limit_was_reached = true;
-                next.source.waiting.insert(Waiting::LimitReached);
-            });
-            add(&|| "the time limit is reached".into(), false, next);
         }
         if self.cancellations != 0 {
             let cancelled = self.change(|next| next.cancellations -= 1);

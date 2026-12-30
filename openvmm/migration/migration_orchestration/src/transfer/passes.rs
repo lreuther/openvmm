@@ -69,14 +69,11 @@ use vmcore::migration::PendingIoAfterStop;
 
 /// How often the source looks whether a pass is useful, as long as the units are not prepared.
 const PACE: Duration = Duration::from_millis(100);
-/// The longest pause between two passes. Without it, a late change of a limit could leave too
-/// much for the last pass.
-const MAX_PAUSE: Duration = Duration::from_secs(1);
 
 /// The memory of the source, and everything that sends it.
 ///
-/// The operations run one after the other. Only [`end_pass`](Self::end_pass) can
-/// happen at any time.
+/// The operations run one after the other. Only [`units_prepared`](Self::units_prepared) can
+/// happen at any time. A pass always visits all memory, unless the attempt ends.
 pub struct MemorySource<'a> {
     session: &'a Session,
     timeline: &'a Timeline,
@@ -122,19 +119,17 @@ struct State {
     /// The pages that all passes have sent. A page counts each time.
     sent_pages: u64,
     phase: Phase,
-    /// The result of the last pass.
+    /// The latest result.
     last: Option<Assessment>,
+    /// When the last pass had ended.
+    last_pass: Instant,
 }
 
 /// What the walkers do.
 enum Phase {
-    /// The first pass includes the start of the tracking, and can end before it
-    /// sends anything.
-    Starting {
-        ends: bool,
-    },
-    Pass(Arc<Pass>),
-    /// Nothing that could end early.
+    /// The tracking starts, or the next pass is not useful yet.
+    Starting,
+    Pass,
     Other,
 }
 
@@ -180,8 +175,9 @@ impl<'a> MemorySource<'a> {
                 expected: PassEstimate::default(),
                 number: 0,
                 sent_pages: 0,
-                phase: Phase::Starting { ends: false },
+                phase: Phase::Starting,
                 last: None,
+                last_pass: Instant::now(),
             }),
         }
     }
@@ -257,26 +253,18 @@ impl<'a> MemorySource<'a> {
         let pass = self.new_pass(PassKind::Changes);
         let (number, expected) = {
             let mut state = self.state.lock();
-            if let Phase::Starting { ends: true } = state.phase {
-                pass.stop();
-            }
-            state.phase = Phase::Pass(pass.clone());
+            state.phase = Phase::Pass;
             state.number += 1;
             (state.number, state.expected)
         };
         let sent = async {
             let result = self.run(&pass).await?;
-            // The rest is short, and the next pass is not affected.
             self.state.lock().phase = Phase::Other;
             self.session.step(STEP, self.sender().flush()).await?;
             Ok(result)
         };
         let name = format!("memory pass {number}");
-        let PassResult {
-            pages,
-            query,
-            interrupted,
-        } = self.timeline.time(&name, sent).await?;
+        let PassResult { pages, query } = self.timeline.time(&name, sent).await?;
         let duration = start.elapsed();
         let start = Instant::now();
         let next = self
@@ -294,10 +282,9 @@ impl<'a> MemorySource<'a> {
             expected,
             refresh,
             next,
-            paced,
-            interrupted,
         });
         state.last = Some(result);
+        state.last_pass = Instant::now();
         tracing::info!(
             number,
             sent_mib = pages >> 8,
@@ -306,6 +293,7 @@ impl<'a> MemorySource<'a> {
             rest_mib = result.rest >> 20,
             exact = result.exact,
             transfer_time = ?result.time,
+            without_progress = state.readiness.without_progress(),
             limit = result.limit,
             "memory pass done"
         );
@@ -315,23 +303,43 @@ impl<'a> MemorySource<'a> {
         })
     }
 
+    /// Estimates again how long the rest needs, because the VM has changed its memory since the
+    /// last pass.
+    pub async fn estimate(&self) -> Result<SourceEvent, MigrationError> {
+        let start = Instant::now();
+        let next = self
+            .timeline
+            .time("search for changed memory", self.refresh())
+            .await?;
+        let refresh = start.elapsed();
+        let mut state = self.state.lock();
+        let waited = state.last_pass.elapsed();
+        let result = state.readiness.assess(&next, refresh, waited);
+        state.expected = next;
+        state.last = Some(result);
+        tracing::info!(
+            ?waited,
+            rest_mib = result.rest >> 20,
+            exact = result.exact,
+            transfer_time = ?result.time,
+            "the units are prepared after the last memory pass"
+        );
+        Ok(SourceEvent::Estimated(result.estimate))
+    }
+
     /// Waits until a pass is useful, or until nothing prevents the end of the last one.
     ///
     /// The units are not prepared yet. Until then, passes without a pause would only use the
-    /// network and the processors.
+    /// network and the processors, and there would be none left at the end.
     async fn wait_for_changes(&self) -> Result<(), MigrationError> {
-        self.state.lock().phase = Phase::Starting { ends: false };
-        let start = Instant::now();
+        self.state.lock().phase = Phase::Starting;
         loop {
             let mut limit = CancelContext::new().with_timeout(PACE);
             let hurry = limit.until_cancelled(self.hurry.wait()).await.is_ok();
             let expected = self.refresh().await?;
             let mut state = self.state.lock();
             state.expected = expected;
-            if hurry
-                || start.elapsed() >= MAX_PAUSE
-                || state.readiness.is_paced_pass_useful(&expected)
-            {
+            if hurry || state.readiness.is_paced_pass_useful(&expected) {
                 return Ok(());
             }
         }
@@ -340,18 +348,6 @@ impl<'a> MemorySource<'a> {
     /// All units are prepared, so the next pass can be the last one.
     pub fn units_prepared(&self) {
         self.hurry.open();
-    }
-
-    /// Ends the running pass. The pages that are not sent belong to the next one.
-    pub fn end_pass(&self) {
-        self.hurry.open();
-        let mut state = self.state.lock();
-        state.readiness.time_expired();
-        match &mut state.phase {
-            Phase::Starting { ends } => *ends = true,
-            Phase::Pass(pass) => pass.stop(),
-            Phase::Other => {}
-        }
     }
 
     /// Returns why the source did not stop the VM.
@@ -395,7 +391,7 @@ impl<'a> MemorySource<'a> {
             self.session.step(STEP, self.sender().flush()).await?;
             Ok((refresh, result))
         };
-        let (refresh, PassResult { pages, query, .. }) =
+        let (refresh, PassResult { pages, query }) =
             self.timeline.time("send the memory", sent).await?;
         tracing::info!(
             sent_mib = pages >> 8,
@@ -460,7 +456,7 @@ impl<'a> MemorySource<'a> {
             Ok((result, blocks, marker))
         };
         let sent = self.timeline.time("send the missing list", sent);
-        let (PassResult { pages, query, .. }, blocks, marker) = sent.await?;
+        let (PassResult { pages, query }, blocks, marker) = sent.await?;
         let mut list = MissingList::new(blocks);
         list.repeats = self.switches.repeated_pages;
         let missing = Missing {
@@ -606,8 +602,8 @@ impl<'a> MemorySource<'a> {
         let state = self.state.lock();
         let walkers = self.walkers.lock();
         let phase = match state.phase {
-            Phase::Starting { .. } => "starting",
-            Phase::Pass(_) => "sending",
+            Phase::Starting => "starting",
+            Phase::Pass => "sending",
             Phase::Other => "waiting",
         };
         resp.field("pass", state.number)

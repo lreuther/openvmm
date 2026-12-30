@@ -167,7 +167,6 @@ const PASSES: Limits = Limits {
 /// The units also need a preparation.
 const PREPARED_PASSES: Limits = Limits {
     preparation: true,
-    time_limit: true,
     ..PASSES
 };
 
@@ -224,7 +223,6 @@ fn post_copy_without_a_failure() {
     });
     explore_equal(&Limits {
         preparation: true,
-        time_limit: true,
         ..POST_COPY
     });
 }
@@ -577,7 +575,9 @@ source Brownout PassAbove =
 source Brownout PassAbove Blackout
 source Brownout PassTooLong =
 source Brownout PassTooLong Recovering
-source Brownout LimitReached =
+source Brownout EstimateFits Blackout
+source Brownout EstimateAbove Blackout
+source Brownout EstimateTooLong Recovering
 source Brownout Prepared =
 source Brownout Prepared Blackout
 source Blackout AllStopped =
@@ -647,20 +647,15 @@ const EXPECTED_GROUPS: &[(&str, &[&str], &[&str], &str)] = &[
     (
         "source",
         &["Recovering", "Cleanup"],
-        &["PassFits", "PassAbove", "PassTooLong", "Prepared"],
-        "=",
-    ),
-    (
-        "source",
         &[
-            "Blackout",
-            "Ready",
-            "Waiting",
-            "Returning",
-            "Recovering",
-            "Cleanup",
+            "PassFits",
+            "PassAbove",
+            "PassTooLong",
+            "EstimateFits",
+            "EstimateAbove",
+            "EstimateTooLong",
+            "Prepared",
         ],
-        &["LimitReached"],
         "=",
     ),
     // The reports of the units arrive in their order, so they always precede the
@@ -707,6 +702,8 @@ source Brownout PassFitsPostCopy =
 source Brownout PassFitsPostCopy Blackout
 source Brownout PassPostCopy =
 source Brownout PassPostCopy Blackout
+source Brownout EstimateFitsPostCopy Blackout
+source Brownout EstimatePostCopy Blackout
 source Blackout MapSent =
 source Ready RestoreComplete =
 source Ready BlackoutEnded =

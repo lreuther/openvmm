@@ -60,7 +60,6 @@ use crate::vm::Vm;
 use futures::FutureExt;
 use guestmem::GuestMemory;
 use memory_range::MemoryRange;
-use mesh::CancelContext;
 use mesh::rpc::RpcSend;
 use migration_transport::Channel;
 use migration_transport::Role;
@@ -75,7 +74,6 @@ use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
 use parking_lot::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 use vmcore::migration::PendingIoAfterStop;
 
 /// Runs the source until the attempt has ended.
@@ -188,8 +186,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
     let mut handed_over = false;
     let mut vm_is_gone = false;
     let mut resume = None;
-    // When the VM must not wait longer for the end of the passes.
-    let mut end_of_passes = None;
     // Completes only once.
     let mut cancelled_or_never = Box::pin(cancel.cancelled().fuse());
     loop {
@@ -258,10 +254,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 Completed::Event(SourceEvent::Cancelled)
             }
             error = limits.expired(&source.session).fuse() => source.failed(error),
-            () = reached(end_of_passes).fuse() => {
-                end_of_passes = None;
-                Completed::Event(SourceEvent::LimitReached)
-            }
             never = unit_tasks.run().fuse() => match never {},
         };
         let event = match completed {
@@ -376,7 +368,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     operations.start(source.open_channels(&memory));
                 }
                 SourceAction::StartTracking { passes: true } => {
-                    end_of_passes = policy.max_brownout.map(|limit| Instant::now() + limit);
                     operations.start(async { Ok(Completed::Event(memory.first_pass().await?)) });
                 }
                 SourceAction::StartTracking { passes: false } => operations.start(async {
@@ -388,7 +379,9 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     operations
                         .start(async move { Ok(Completed::Event(memory.pass(paced).await?)) });
                 }
-                SourceAction::EndPass => memory.end_pass(),
+                SourceAction::Estimate => {
+                    operations.start(async { Ok(Completed::Event(memory.estimate().await?)) });
+                }
                 SourceAction::Prepare => {
                     tasks.prepare_allowed.open();
                     operations.start(async {
@@ -399,7 +392,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
                 SourceAction::ReportNotConverged => source.error.record(memory.not_converged()),
                 SourceAction::AllowStop => {
-                    end_of_passes = None;
                     *source.stopped.lock() = source.running.then(HostTime::now);
                     tasks.stop_allowed.open();
                 }
@@ -475,7 +467,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     rpc.complete(Err(error.unwrap_or_else(|| cannot_continue(session))));
                 }
                 SourceAction::CleanUp => {
-                    end_of_passes = None;
                     // After a success, the source can still wait for the last
                     // acknowledgements.
                     operations.clear();
@@ -507,17 +498,6 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
 fn cannot_continue(session: &Session) -> MigrationError {
     let message = "the VM cannot continue on this node";
     session.local(MigrationErrorReason::Internal, message)
-}
-
-/// Completes at a point in time, if there is one.
-async fn reached(time: Option<Instant>) {
-    let Some(time) = time else {
-        return std::future::pending().await;
-    };
-    CancelContext::new()
-        .with_timeout(time.saturating_duration_since(Instant::now()))
-        .cancelled()
-        .await;
 }
 
 /// The name of a step in errors.

@@ -167,8 +167,8 @@ fn impossible(max_passes: u32, not_ready_action: NotReadyAction) -> ReadinessPol
 
 #[async_test]
 async fn vm_stops_if_the_target_cannot_be_reached() {
-    // The first two passes make progress.
-    for (max_passes, expected) in [(3, 3), (10, 4)] {
+    // Only the first two passes make progress, but the client wants all of them.
+    for (max_passes, expected) in [(1, 1), (3, 3), (10, 10)] {
         let policy = impossible(max_passes, NotReadyAction::StartBlackout);
         let mut nodes = start(&vm(), policy, 2, change_too_fast);
         nodes.destination.resume().await.unwrap();
@@ -195,7 +195,10 @@ async fn vm_continues_if_the_target_cannot_be_reached() {
     assert_eq!(error.reason, MigrationErrorReason::NotConverged);
     let items = &error.items;
     assert!(items[0].error.contains("the largest number of passes"));
-    assert_eq!(items[1], Item::new("passes", 3));
+    assert_eq!(
+        items[1],
+        Item::new("passes", "3, the last 2 without progress")
+    );
     assert_eq!(items[2], Item::new("remaining memory", "3 MiB"));
     // The units never stopped, and the tracking is off.
     assert_eq!(nodes.source.returned().await, Some(true));
@@ -224,38 +227,6 @@ async fn estimate_learns_from_the_passes() {
     assert_eq!(error.items[2], Item::new("remaining memory", "about 3 MiB"));
 }
 
-/// The time limit ends the running pass, or the first one before it sends
-/// anything.
-#[async_test]
-async fn time_limit_ends_the_pass() {
-    let policy = ReadinessPolicy {
-        max_brownout: Some(Duration::from_millis(100)),
-        ..impossible(1_000_000, NotReadyAction::StartBlackout)
-    };
-    for blocks in [false, true] {
-        let gate = Arc::new(Gate::default());
-        let mut nodes = start(&vm(), policy, 2, |memory| {
-            memory.state().start = blocks.then(|| gate.clone());
-        });
-        let guest = run_guest(&nodes);
-        if blocks {
-            wait_for(&nodes, |state| state.is_starting).await;
-            sleep(200).await;
-            gate.open();
-        }
-        nodes.destination.resume().await.unwrap();
-        nodes.destination.events().await;
-        guest.join().unwrap();
-        nodes.source.transfer().await;
-        check_memory(&nodes);
-        if blocks {
-            let state = nodes.source.memory.state();
-            let all = nodes.source.memory.pages().count();
-            assert_eq!(state.rest, [all, all]);
-        }
-    }
-}
-
 /// The VM continues without the client, and the tracking is off at the end of the
 /// attempt.
 #[async_test]
@@ -270,6 +241,7 @@ async fn vm_continues_after_a_failure_of_a_pass() {
         assert_eq!(error, Some(reason));
         assert_eq!(nodes.source.returned().await, Some(true));
         assert!(nodes.source.memory.state().changed.is_none());
+        events
     };
     // The tracking does not start, or a query fails in the first pass or later.
     for fails_after in [0, 1, 3, 7] {
@@ -282,7 +254,9 @@ async fn vm_continues_after_a_failure_of_a_pass() {
             0 => MigrationErrorReason::UnsupportedVm,
             _ => MigrationErrorReason::Internal,
         };
-        is_off(&mut nodes, reason).await;
+        let events = is_off(&mut nodes, reason).await;
+        let complete = events.contains(&FirstMemoryPassDone);
+        assert_eq!(complete, fails_after > 3, "{fails_after}");
         assert_eq!(nodes.destination.error().await.reason, reason);
     }
 
@@ -336,7 +310,6 @@ async fn vm_continues_after_an_interrupted_pass() {
         let mut nodes = start(&vm(), endless, 2, |memory| {
             memory.state().start = Some(gate.clone());
         });
-        // Without the guest, the third pass without progress would be the last one.
         let guest = run_guest(&nodes);
         gate.open();
         wait_for(&nodes, |state| state.rest.len() >= 2).await;

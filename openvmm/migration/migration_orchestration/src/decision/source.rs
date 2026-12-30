@@ -33,9 +33,9 @@ pub enum Estimate {
     /// Above the target.
     Above,
     /// Above the target. But the VM can run on the destination before all of its memory
-    /// has arrived, and the policy allows this if a limit is reached.
+    /// has arrived, and the policy allows this after the last pass.
     PostCopy,
-    /// So long that the policy wants to end the attempt if a limit is reached.
+    /// So long that the policy wants to end the attempt after the last pass.
     TooLong,
 }
 
@@ -54,15 +54,15 @@ pub enum SourceEvent {
     /// A valid message. The state must expect it, see [`Source::expects`].
     Peer(FromDestination),
     ChannelsOpen,
-    /// A pass has ended while the VM runs, and the destination has written the
-    /// memory.
+    /// A pass has visited all memory while the VM runs, and the destination has written
+    /// what it sent.
     PassDone {
         estimate: Estimate,
-        /// More passes would not help, or there were too many.
+        /// The policy does not allow another pass.
         limit: bool,
     },
-    /// The VM must not wait longer for the blackout.
-    LimitReached,
+    /// The result of [`SourceAction::Estimate`].
+    Estimated(Estimate),
     /// All units and resources have done what is possible before the blackout.
     Prepared,
     /// The task of a unit or a resource did a step.
@@ -108,8 +108,9 @@ pub enum SourceAction {
         /// The VM can only stop when the units are prepared, so do not hurry.
         paced: bool,
     },
-    /// End the running pass, if there is one.
-    EndPass,
+    /// Find out how long the blackout would take now. The last pass was some time ago, and
+    /// there is no other one.
+    Estimate,
     /// Prepare the units for the blackout.
     Prepare,
     /// The policy ends the attempt, because the blackout would take too long.
@@ -211,8 +212,10 @@ pub struct Source {
     /// The memory is sent while the VM runs.
     passes: bool,
     preparation: Preparation,
-    /// Another pass must not only try to reach the target.
+    /// There is no other pass.
     limit: bool,
+    /// No pass is left, and the units are not prepared yet.
+    waits_for_preparation: bool,
     /// The number of all tasks, and of the ones that did each step.
     participants: Participants,
     stopped: usize,
@@ -243,6 +246,7 @@ impl Source {
             passes,
             preparation,
             limit: false,
+            waits_for_preparation: false,
             participants,
             stopped: 0,
             saved: 0,
@@ -354,19 +358,20 @@ impl Source {
             }
             (State::Brownout, Event::PassDone { estimate, limit }) => {
                 self.limit |= limit;
-                return self.pass_done(estimate);
+                return self.decide(estimate);
             }
-            (State::Brownout, Event::LimitReached) => {
-                self.limit = true;
-                (State::Brownout, vec![Action::EndPass])
-            }
+            (State::Brownout, Event::Estimated(estimate)) => return self.decide(estimate),
             (State::Brownout, Event::Prepared) => {
                 self.preparation = Preparation::Done;
                 let mut actions = Vec::new();
-                // The end of the running pass decides with the current size.
-                let state = match self.passes {
-                    true => State::Brownout,
-                    false => self.stop(&mut actions),
+                let state = if !self.passes {
+                    self.stop(&mut actions)
+                } else {
+                    if std::mem::take(&mut self.waits_for_preparation) {
+                        actions.push(Action::Estimate);
+                    }
+                    // Otherwise, the end of the running pass decides.
+                    State::Brownout
                 };
                 (state, actions)
             }
@@ -498,18 +503,10 @@ impl Source {
                 State::Recovering | State::Cleanup,
                 Event::ChannelsOpen
                 | Event::PassDone { .. }
+                | Event::Estimated(_)
                 | Event::Prepared
                 | Event::NoGuestEvent
                 | Event::MapSent,
-            )
-            | (
-                State::Blackout
-                | State::Ready
-                | State::Waiting
-                | State::Returning
-                | State::Recovering
-                | State::Cleanup,
-                Event::LimitReached,
             )
             | (
                 State::Recovering,
@@ -525,8 +522,8 @@ impl Source {
         actions
     }
 
-    /// Decides what follows a pass.
-    fn pass_done(&mut self, estimate: Estimate) -> Vec<SourceAction> {
+    /// Decides what follows a complete pass, or an estimate after the last one.
+    fn decide(&mut self, estimate: Estimate) -> Vec<SourceAction> {
         let mut actions = Vec::new();
         let fits = matches!(estimate, Estimate::Fits | Estimate::FitsPostCopy);
         self.state = if !fits && !self.limit {
@@ -544,7 +541,10 @@ impl Source {
             self.stop(&mut actions)
         } else {
             self.prepare(&mut actions);
-            actions.push(SourceAction::StartPass { paced: true });
+            self.waits_for_preparation = self.limit;
+            if !self.limit {
+                actions.push(SourceAction::StartPass { paced: true });
+            }
             State::Brownout
         };
         actions
