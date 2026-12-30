@@ -307,6 +307,7 @@ macro_rules! lab_test {
 }
 
 mod all_devices;
+mod changes;
 mod disks;
 mod network;
 mod passes;
@@ -335,6 +336,9 @@ struct Devices {
     client_disks: Vec<PathBuf>,
     /// The names of the ports, and the devices.
     pcie: Vec<(&'static str, vmservice::virtio_device::Kind)>,
+    /// The ports whose device can change while the guest runs. The ones without a device are
+    /// empty.
+    hotplug_ports: &'static [&'static str],
     vmgs: Option<PathBuf>,
     /// A folder with the VMGS files of the nodes, if each of them has its own one.
     local_vmgs: Option<PathBuf>,
@@ -352,6 +356,7 @@ impl Devices {
             scsi_disks,
             client_disks: _,
             pcie,
+            hotplug_ports,
             vmgs,
             local_vmgs,
             network,
@@ -365,6 +370,7 @@ impl Devices {
         }
         scsi_disks.is_empty()
             && pcie.is_empty()
+            && hotplug_ports.is_empty()
             && vmgs.is_none()
             && local_vmgs.is_none()
             && network.is_none()
@@ -377,6 +383,7 @@ impl Devices {
             scsi_disks,
             client_disks: _,
             mut pcie,
+            hotplug_ports,
             vmgs,
             local_vmgs,
             network,
@@ -430,12 +437,18 @@ impl Devices {
                 ..Default::default()
             });
         }
+        let free = hotplug_ports.iter();
+        let free = free.filter(|port| pcie.iter().all(|(name, _)| name != *port));
+        let free = free.map(|&name| (name, None)).collect::<Vec<_>>();
+        let pcie = pcie.into_iter().map(|(name, device)| (name, Some(device)));
+        let pcie = pcie.chain(free).collect::<Vec<_>>();
         if !pcie.is_empty() {
             let ports = pcie.into_iter().map(|(name, device)| {
+                let device = device.map(super::virtio_device);
                 super::pcie_root_port(
                     name,
-                    false,
-                    Some(super::attachment_device(super::virtio_device(device))),
+                    hotplug_ports.contains(&name),
+                    device.map(super::attachment_device),
                 )
             });
             config.pcie = Some(vmservice::PcieTopologyConfig {

@@ -280,7 +280,7 @@ impl Lab {
     }
 
     /// Moves the guest to the other node and back. Its connections stay open.
-    async fn move_with_network(mut self) -> anyhow::Result<()> {
+    pub(super) async fn move_with_network(mut self) -> anyhow::Result<()> {
         self.start_network().await?;
         let load = self.start_network_load()?;
         self.check_network_load(&load).await?;
