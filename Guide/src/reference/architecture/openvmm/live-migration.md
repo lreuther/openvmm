@@ -165,12 +165,17 @@ file, and the properties of a network device. If a check fails, `RESUME` fails w
 `RESOURCE_UNAVAILABLE`, and names the resource.
 
 **If the VM returns to the source,** the source opens all resources again before the VM
-continues. If this fails, the VM stays stopped, and the source waits for `FinalizeMigration`
-with the reason `RESOURCE_UNAVAILABLE`. Repair the resource, and send `RESUME` again.
+continues. `recovery` in the status of the source shows the result:
 
-If a device or the processors do not start again, the VM is lost. `RESUME` fails with
-`INTERNAL`, and names the part. No action is possible any more, and the attempt ends together
-with the VM worker. Then boot the VM again.
+| `recovery.state` | Meaning | Action |
+| --- | --- | --- |
+| `RECOVERED` | The VM is in the state from before the migration | None |
+| `RETRYABLE` | A resource cannot be opened again. The VM is stopped, and the source waits for `FinalizeMigration` | Repair the resource, and send `RESUME` again |
+| `UNUSABLE` | A device or the processors do not start again, or the VM worker terminated. The VM is lost | Boot the VM again |
+
+`recovery.error` names the parts of the latest failure. `error` still contains why the
+migration ended. `CancelMigration` fails on the source if the transfer is cancelled, but the VM
+does not continue.
 
 **The network learns the new location of the VM** after the VM runs. OpenVMM sends five RARP
 requests with the address of each adapter in the first 350 ms. Without them, the switches would

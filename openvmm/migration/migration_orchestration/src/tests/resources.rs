@@ -217,15 +217,17 @@ async fn source_waits_if_a_resource_cannot_return() {
     let events = nodes.source.transfer().await;
     let [
         ..,
-        ReturnEnded(ReturnResult::Retryable(_)),
+        ReturnEnded(ReturnResult::Retryable(failure)),
         TransferEnded(TransferResult::Ended(error)),
     ] = events.as_slice()
     else {
         panic!("unexpected events: {events:?}");
     };
-    // The reason of the attempt stays, but the client also learns what is missing.
+    // The reason of the attempt does not contain what is missing.
     assert_eq!(error.reason, MigrationErrorReason::Cancelled);
-    assert!(item_names(error).contains(&resource_name(0)), "{error}");
+    assert!(error.items.is_empty(), "{error}");
+    assert_eq!(failure.reason, MigrationErrorReason::ResourceUnavailable);
+    assert_eq!(item_names(failure), [resource_name(0)]);
     assert!(owned_by(&vm, None), "all of them are closed again");
     assert_eq!(nodes.source.returned().await, None);
 

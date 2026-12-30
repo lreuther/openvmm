@@ -37,6 +37,7 @@ use std::time::SystemTime;
 use vmservice::MigrationEventKind as Kind;
 use vmservice::MigrationFinalizeAction as Action;
 use vmservice::MigrationPhase as Phase;
+use vmservice::MigrationRecoveryState as Recovery;
 use vmservice::MigrationResult as Outcome;
 
 const MAX_ID_LEN: usize = 128;
@@ -713,11 +714,8 @@ pub(super) struct Attempt {
     vm_is_gone: bool,
     /// The VM could not run on this node.
     resume_failed: bool,
-    /// The VM cannot continue on the source now, although the source was not ready for the
-    /// ownership transfer.
-    cannot_return: bool,
-    /// The VM is lost on the source, and the worker ends.
-    is_lost: bool,
+    /// Why the VM does not run on the source, after the latest try.
+    return_error: Option<MigrationError>,
     /// The worker did not stop. This process is not usable any more.
     stop_error: Option<MigrationError>,
     /// Set if the VM can run on the destination before all of its memory has arrived.
@@ -751,8 +749,7 @@ impl Attempt {
             ended_by: None,
             vm_is_gone: false,
             resume_failed: false,
-            cannot_return: false,
-            is_lost: false,
+            return_error: None,
             stop_error: None,
             post_copy_start: None,
             waiters: BTreeMap::new(),
@@ -951,12 +948,20 @@ impl Attempt {
             }
             let message = "the VM ran on the destination before the transfer failed";
             Err(self.call_error(rejected(Reason::TransferCompleted, message)))
+        } else if let Some(error) = &self.return_error {
+            // The transfer is cancelled, but the VM does not run.
+            Err(self.call_error(error.clone()))
         } else {
             Ok(())
         };
         for response in self.cancels.drain(..) {
             response.send(result.clone().map_err(Into::into));
         }
+    }
+
+    fn recovery(&self) -> Recovery {
+        let recovery = self.status.recovery.as_ref();
+        recovery.map_or(Recovery::Unspecified, |recovery| recovery.state())
     }
 
     fn fail_resume(&mut self, error: &MigrationError) {
@@ -966,8 +971,10 @@ impl Attempt {
         }
     }
 
+    /// Records the reason why the attempt failed. Later errors are consequences of it.
     fn set_error(&mut self, error: &MigrationError) {
-        self.status.error = Some(to_proto(error, self.phase()));
+        let error = to_proto(error, self.phase());
+        self.status.error.get_or_insert(error);
     }
 
     fn set_blackout_time(&mut self, time: Option<BlackoutTime>) {
@@ -1034,7 +1041,10 @@ impl Attempt {
             MigrationUpdate::ResumeFailed(error) => {
                 self.resuming = false;
                 self.resume_failed = true;
-                self.set_error(&error);
+                // The source only rejected the request.
+                if self.role == Role::Destination {
+                    self.set_error(&error);
+                }
                 self.fail_resume(&error);
                 self.status.phase = Phase::AwaitingFinalize as i32;
                 self.set_actions();
@@ -1158,34 +1168,43 @@ impl Attempt {
     /// The source has tried to continue the VM. Its end of the transfer can follow.
     fn return_ended(&mut self, result: ReturnResult) -> Option<VmChange> {
         self.resuming = false;
+        if !matches!(result, ReturnResult::Complete { .. }) {
+            self.status.recovery.get_or_insert_default().failures += 1;
+        }
         match result {
             ReturnResult::Complete { running } => {
+                let recovery = self.status.recovery.get_or_insert_default();
+                recovery.state = Recovery::Recovered as i32;
+                self.return_error = None;
                 if let Some(response) = self.resume.take() {
                     response.send(Ok(()));
                 }
                 return Some(VmChange::Continues { running });
             }
             ReturnResult::Retryable(error) => {
-                self.cannot_return = true;
-                self.return_failed(&error);
+                self.return_failed(Recovery::Retryable, error);
                 if self.transfer_ended() {
                     self.status.phase = Phase::AwaitingFinalize as i32;
                 }
             }
             ReturnResult::Unusable(error) => {
-                self.is_lost = true;
                 // The worker knows this, and says it at its end.
                 self.status.vm_has_run = true;
-                self.return_failed(&error);
+                self.return_failed(Recovery::Unusable, error);
             }
         }
         self.set_actions();
         None
     }
 
-    fn return_failed(&mut self, error: &MigrationError) {
-        self.set_error(error);
-        self.fail_resume(error);
+    /// The VM does not continue on the source.
+    fn return_failed(&mut self, state: Recovery, error: MigrationError) {
+        let api_error = to_proto(&error, self.phase());
+        let recovery = self.status.recovery.get_or_insert_default();
+        recovery.state = state as i32;
+        recovery.error = Some(api_error);
+        self.fail_resume(&error);
+        self.return_error = Some(error);
     }
 
     /// A part of the memory can still be missing there. From now on, nothing can end the
@@ -1219,8 +1238,10 @@ impl Attempt {
             self.set_error(error);
         }
         self.status.result = outcome as i32;
-        let decided_by_client =
-            (self.status.ownership_transfer_ready || self.cannot_return) && !self.is_lost;
+        let decided_by_client = match self.recovery() {
+            Recovery::Unspecified => self.status.ownership_transfer_ready,
+            recovery => recovery == Recovery::Retryable,
+        };
         let waits = error.is_none() || self.role == Role::Source && decided_by_client;
         if waits {
             self.status.phase = match self.resuming {
@@ -1265,6 +1286,12 @@ impl Attempt {
                 "the VM worker terminated",
             )
             .with(item);
+            if self.role == Role::Source && self.recovery() != Recovery::Recovered {
+                if self.resuming {
+                    self.status.recovery.get_or_insert_default().failures += 1;
+                }
+                self.return_failed(Recovery::Unusable, error.clone());
+            }
             if self.transfer_ended() {
                 self.set_error(&error);
                 self.fail_resume(&error);
@@ -1282,7 +1309,8 @@ impl Attempt {
     /// the VM is lost.
     fn ends_by_design(&self) -> bool {
         let failed = self.transfer_ended() && self.status.result() != Outcome::Succeeded;
-        self.is_lost || self.role == Role::Destination && (failed || self.resume_failed)
+        self.recovery() == Recovery::Unusable
+            || self.role == Role::Destination && (failed || self.resume_failed)
     }
 
     /// Wakes all calls that wait for events, because the server ends.
@@ -2131,8 +2159,62 @@ mod tests {
             attempt.apply(gone());
             assert_eq!(attempt.phase(), Phase::Ended);
             assert_eq!(attempt.status.vm_has_run, processors_ran);
-            let expected = vmservice::MigrationErrorReason::Internal;
+            // The reason of the attempt stays.
+            let expected = vmservice::MigrationErrorReason::ConnectionLost;
             assert_eq!(reason(&attempt), Some(expected));
+            let expected = vmservice::MigrationErrorReason::Internal;
+            assert_eq!(recovery(&attempt), (Recovery::Unusable, Some(expected), 1));
+        }
+    }
+
+    /// Returns the state, the reason of the latest failure, and the number of failures.
+    fn recovery(attempt: &Attempt) -> (Recovery, Option<vmservice::MigrationErrorReason>, u32) {
+        let recovery = attempt.status.recovery.as_ref().unwrap();
+        let reason = recovery.error.as_ref().map(|error| error.reason());
+        (recovery.state(), reason, recovery.failures)
+    }
+
+    /// The client cancels the transfer, but the source cannot open its resources again.
+    #[test]
+    fn cancellation_fails_if_the_source_cannot_continue() {
+        use vmservice::MigrationErrorReason::Cancelled;
+        use vmservice::MigrationErrorReason::ResourceUnavailable;
+        let retryable = |name: &str| {
+            let error = MigrationError::new(Reason::ResourceUnavailable, None, "no access");
+            let error = error.with(Item::new(name, "locked"));
+            update(Event::ReturnEnded(ReturnResult::Retryable(error)))
+        };
+        let mut attempt = attempt(Role::Source, [update(Event::SetupDone)]);
+        attempt.apply(update(Event::BlackoutStarted));
+        let (send, cancel) = mesh::oneshot();
+        assert!(attempt.cancel(send));
+        attempt.apply(retryable("disk 0"));
+        attempt.apply(ended(Reason::Cancelled, Some(Role::Source)));
+        assert_eq!(item_names(&call_error(cancel)), ["disk 0"]);
+        assert_eq!(attempt.phase(), Phase::AwaitingFinalize);
+        let expected = (Recovery::Retryable, Some(ResourceUnavailable), 1);
+        assert_eq!(recovery(&attempt), expected);
+
+        for (result, failures) in [(retryable("disk 1"), 2), (returned(true), 2)] {
+            let (send, resume) = mesh::oneshot();
+            attempt.resume(send);
+            attempt.apply(MigrationUpdate::Resuming);
+            let succeeds = attempt.apply(result).is_some();
+            let (send, cancel) = mesh::oneshot();
+            assert!(!attempt.cancel(send));
+            let state = if succeeds {
+                futures::executor::block_on(resume).unwrap().unwrap();
+                futures::executor::block_on(cancel).unwrap().unwrap();
+                Recovery::Recovered
+            } else {
+                assert_eq!(item_names(&call_error(resume)), ["disk 1"]);
+                assert_eq!(item_names(&call_error(cancel)), ["disk 1"]);
+                Recovery::Retryable
+            };
+            let expected = (state, Some(ResourceUnavailable), failures);
+            assert_eq!(recovery(&attempt), expected);
+            assert_eq!(reason(&attempt), Some(Cancelled));
+            assert_eq!(attempt.status.result(), Outcome::Cancelled);
         }
     }
 
@@ -2149,8 +2231,11 @@ mod tests {
                 ended(Reason::SaveFailed, None),
             ],
         );
-        assert_eq!(attempt.status.result(), Outcome::Failed);
         assert_eq!(attempt.status.allowed_actions().count(), 0);
+        let expected = vmservice::MigrationErrorReason::SaveFailed;
+        assert_eq!(reason(&attempt), Some(expected));
+        let expected = vmservice::MigrationErrorReason::Internal;
+        assert_eq!(recovery(&attempt), (Recovery::Unusable, Some(expected), 1));
     }
 
     /// The worker can terminate in each phase.
@@ -2283,17 +2368,17 @@ mod tests {
         );
     }
 
-    /// The end of the worker is more important than the older error.
+    /// The older error stays the reason of the attempt.
     #[test]
     fn end_of_a_waiting_source_is_visible() {
         let mut attempt = source_waits(ended(Reason::ConnectionLost, None));
         let item = Item::new("VM worker", "crashed");
         attempt.apply(MigrationUpdate::WorkerEnded(Some(item)));
         assert_eq!(attempt.status.result(), Outcome::Failed);
-        assert_eq!(
-            reason(&attempt),
-            Some(vmservice::MigrationErrorReason::WorkerTerminated)
-        );
+        let expected = vmservice::MigrationErrorReason::ConnectionLost;
+        assert_eq!(reason(&attempt), Some(expected));
+        let expected = vmservice::MigrationErrorReason::WorkerTerminated;
+        assert_eq!(recovery(&attempt), (Recovery::Unusable, Some(expected), 0));
     }
 
     #[test]
