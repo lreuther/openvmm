@@ -74,6 +74,7 @@ use inspect::InspectMut;
 use inspect_counters::Counter;
 use inspect_counters::Histogram;
 use oversized_box::OversizedBox;
+use pal_async::task::Task;
 use parking_lot::Mutex;
 use parking_lot::RwLock;
 use ring::OutgoingPacketType;
@@ -167,6 +168,9 @@ pub struct StorageDevice {
     protocol: Arc<Protocol>,
     io_queue_depth: u32,
     request_limit: RequestLimit,
+    /// Adds and removes disks. It ends with the device, also if another process still has the
+    /// sender of the requests.
+    request_task: Option<Task<()>>,
 }
 
 #[derive(Inspect)]
@@ -1736,7 +1740,12 @@ impl StorageDevice {
             }),
             io_queue_depth,
             request_limit: RequestLimit::new(usize::from(max_sub_channel_count) + 1),
+            request_task: None,
         }
+    }
+
+    pub(crate) fn set_request_task(&mut self, task: Task<()>) {
+        self.request_task = Some(task);
     }
 
     fn new_worker(
