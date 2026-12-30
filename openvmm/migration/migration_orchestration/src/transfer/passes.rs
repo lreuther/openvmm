@@ -548,9 +548,20 @@ impl<'a> MemorySource<'a> {
         }
     }
 
-    /// Whether the destination can have received all missing pages.
+    /// Whether each missing page was sent.
     pub fn missing_pages_are_sent(&self) -> bool {
         self.missing_list().is_some_and(|list| list.unsent() == 0)
+    }
+
+    /// Whether the destination can have received all missing pages. It can be so fast that
+    /// [`Self::missing_pages_are_sent`] does not know yet that the last ones were sent.
+    pub fn missing_pages_can_be_present(&self) -> bool {
+        self.missing_list().is_some_and(MissingList::all_claimed)
+    }
+
+    /// Waits until each missing page was sent.
+    pub async fn all_missing_pages_sent(&self) {
+        self.missing().list.all_sent().await;
     }
 
     /// Whether the destination can have received everything.

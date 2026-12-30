@@ -289,6 +289,16 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 operations.start(source.receive(inbox));
                 continue;
             }
+            Completed::Message(message @ ControlMessage::AllPagesPresent, inbox)
+                if !memory.missing_pages_are_sent() && memory.missing_pages_can_be_present() =>
+            {
+                // The answer can overtake the thread that has sent the last page.
+                operations.start(async {
+                    memory.all_missing_pages_sent().await;
+                    Ok(Completed::Message(message, inbox))
+                });
+                continue;
+            }
             Completed::Message(message, inbox) => match source.interpret(message) {
                 Ok((message, error)) => {
                     let possible = match message {

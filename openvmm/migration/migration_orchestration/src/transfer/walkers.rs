@@ -258,7 +258,7 @@ impl Walkers {
             }
         }
         let stopped = StopOnDrop(Default::default());
-        while list.unsent() != 0 {
+        while !list.all_claimed() {
             let threads = (0..self.count().min(MISSING_PAGES_WALKERS)).map(|index| {
                 let list = list.clone();
                 let sender = sender.clone();
@@ -442,6 +442,7 @@ fn walk_missing_pages(
             sent.push_back(block_on(send_pages(sender, &group))?);
         }
         sent.push_back(block_on(send_pages(sender, &group))?);
+        list.sent(&group);
         reporter.progress();
     }
     Ok(())

@@ -938,6 +938,14 @@ struct Source {
 impl Source {
     /// All pages of `missing` are missing.
     async fn new(missing: Range<u64>) -> Self {
+        let confirms = Gate::default();
+        confirms.open();
+        Self::slow(missing, Arc::new(confirms)).await
+    }
+
+    /// As [`Self::new`], but the destination confirms the missing pages only after `confirms` has
+    /// opened. Until then, the source can only send a few of them.
+    async fn slow(missing: Range<u64>, confirms: Arc<Gate>) -> Self {
         let vm = VmBuilder {
             ram: vec![MemoryRange::new(0..4 * MIB)],
             ..Default::default()
@@ -970,6 +978,7 @@ impl Source {
                         if let Some(pages) = &mut after_the_map {
                             let ranges = parts.iter().map(|(range, _)| range);
                             pages.extend(ranges.flat_map(|r| r.start_4k_gpn()..r.end_4k_gpn()));
+                            confirms.wait().await;
                         }
                     }
                     crate::protocol::MemoryContent::MapComplete(_) => {
@@ -1065,6 +1074,39 @@ async fn source_answers_each_request() {
         Some(&TransferEnded(TransferResult::Succeeded))
     );
     assert!(received.len() <= 800 && received.len() + answered >= 800);
+}
+
+/// A page that waits for its place in the channel is not sent. The transfer succeeds only when each
+/// page is, whatever the destination says.
+#[async_test]
+async fn only_sent_pages_count() {
+    let confirms = Arc::new(Gate::default());
+    let mut source = Source::slow(100..400, confirms.clone()).await;
+    source.blackout_ended().await;
+    // Two messages are in transfer. The walker has claimed the rest.
+    let expected = "unsent_missing_pages: 80,";
+    while !source.node.inspect().await.contains(expected) {
+        std::thread::yield_now();
+    }
+    source.send(ControlMessage::AllPagesPresent).await;
+    let mut limit = CancelContext::new().with_timeout(Duration::from_millis(300));
+    let events = limit.until_cancelled(source.node.transfer()).await;
+    assert!(events.is_err(), "{events:?}");
+    assert!(source.node.inspect().await.contains(expected));
+    confirms.open();
+    let events = source.node.transfer().await;
+    assert_eq!(
+        events.last(),
+        Some(&TransferEnded(TransferResult::Succeeded))
+    );
+    assert_eq!((&mut source.received).await.len(), 300);
+
+    // Nobody has claimed the last pages, so the destination cannot have them.
+    let mut source = Source::slow(100..900, Arc::new(Gate::default())).await;
+    source.send(ControlMessage::RestoreComplete).await;
+    source.send(ControlMessage::AllPagesPresent).await;
+    let error = source.node.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::ProtocolViolation);
 }
 
 #[async_test]
