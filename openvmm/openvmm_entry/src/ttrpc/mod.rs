@@ -2720,21 +2720,10 @@ impl VmService {
         };
         let mut change = self.begin_change("AddPcieDevice", change)?;
         Ok(async move {
-            use vmservice::pcie_device_kind::Kind;
-            use vmservice::virtio_device::Kind as Virtio;
-            let resource = match device.kind {
-                Some(Kind::Virtio(vmservice::VirtioDevice {
-                    kind: Some(Virtio::Net(nic)),
-                })) => {
-                    // A migration can move this device.
-                    let name = host_resources::pcie_name(&port_name);
-                    let mut new = NewResources::default();
-                    let device = build_virtio_net(nic, &registry, Some((name, &mut new)))?;
-                    change.add_blockers(new.complete()?);
-                    VirtioPciDeviceHandle(device).into_resource()
-                }
-                _ => build_pci_device(device, &registry, &iommufds).await?,
-            };
+            let mut new = NewResources::default();
+            let resource =
+                build_port_device(&port_name, device, &registry, &iommufds, &mut new).await?;
+            change.add_blockers(new.complete()?);
             let added = worker_rpc.call_failable(VmRpc::AddPcieDevice, (port_name, resource));
             change
                 .run(async { added.await.map_err(anyhow::Error::from) })
@@ -3662,25 +3651,8 @@ async fn build_pcie_topology(
 
     let mut devices = Vec::new();
     for (port_name, device) in pending_devices {
-        use vmservice::pcie_device_kind::Kind;
-        use vmservice::virtio_device::Kind as Virtio;
-        let resource = match device.kind {
-            Some(Kind::Virtio(vmservice::VirtioDevice {
-                kind: Some(Virtio::Blk(disk)),
-            })) => {
-                let name = host_resources::pcie_name(&port_name);
-                let device = build_virtio_blk(disk, registry, Some((name, new_resources)));
-                VirtioPciDeviceHandle(device.await?).into_resource()
-            }
-            Some(Kind::Virtio(vmservice::VirtioDevice {
-                kind: Some(Virtio::Net(nic)),
-            })) => {
-                let name = host_resources::pcie_name(&port_name);
-                let device = build_virtio_net(nic, registry, Some((name, new_resources)))?;
-                VirtioPciDeviceHandle(device).into_resource()
-            }
-            _ => build_pci_device(device, registry, iommufds).await?,
-        };
+        let resource =
+            build_port_device(&port_name, device, registry, iommufds, new_resources).await?;
         devices.push(PcieDeviceConfig {
             port_name,
             resource,
@@ -3702,6 +3674,30 @@ async fn build_pcie_topology(
         generic_initiators,
         legacy_pci_config_io_for_pcie,
     })
+}
+
+/// Builds the device of a PCIe port, before or after the start of the VM. `new_resources` creates
+/// what a migration can move.
+async fn build_port_device(
+    port_name: &str,
+    device: vmservice::PcieDeviceKind,
+    registry: &ResourceRegistry,
+    iommufds: &IommufdContexts,
+    new_resources: &mut NewResources,
+) -> anyhow::Result<Resource<PciDeviceHandleKind>> {
+    use vmservice::pcie_device_kind::Kind;
+    use vmservice::virtio_device::Kind as Virtio;
+    let new_resource = Some((host_resources::pcie_name(port_name), new_resources));
+    let device = match device.kind {
+        Some(Kind::Virtio(vmservice::VirtioDevice {
+            kind: Some(Virtio::Blk(disk)),
+        })) => build_virtio_blk(disk, registry, new_resource).await?,
+        Some(Kind::Virtio(vmservice::VirtioDevice {
+            kind: Some(Virtio::Net(nic)),
+        })) => build_virtio_net(nic, registry, new_resource)?,
+        _ => return build_pci_device(device, registry, iommufds).await,
+    };
+    Ok(VirtioPciDeviceHandle(device).into_resource())
 }
 
 fn parse_pcie_iommu(
@@ -6937,9 +6933,10 @@ mod tests {
                 let registry = ResourceRegistry::default();
                 let iommufds = IommufdContexts::default();
                 if hotplug {
+                    let mut new = NewResources::default();
                     let resource =
-                        futures::executor::block_on(build_pci_device(device, &registry, &iommufds))
-                            .unwrap();
+                        build_port_device("port", device, &registry, &iommufds, &mut new);
+                    let resource = futures::executor::block_on(resource).unwrap();
                     assert_eq!(resource.id(), "virtio");
                 } else {
                     let config = snp_pcie_config(device);

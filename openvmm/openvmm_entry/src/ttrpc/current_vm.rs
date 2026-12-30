@@ -185,9 +185,6 @@ impl State {
                 devices.nic_config.push(nic);
             }
             Change::AddPcieDevice { port, device } => {
-                if !migration::is_network_adapter(&device) {
-                    self.add_blockers(vec![added_later(pcie_name(&port))]);
-                }
                 let device = vmservice::pcie_attachment::Kind::Device(device);
                 self.attach(&port, Some(device));
             }
@@ -196,7 +193,9 @@ impl State {
                 self.blockers.remove(&pcie_name(&port));
             }
             Change::AddVpciDevice { id } => {
-                self.add_blockers(vec![added_later(vpci_name(id))]);
+                // The configuration does not contain these devices.
+                let text = "not supported: a device on the virtual PCI bus";
+                self.add_blockers(vec![Item::new(vpci_name(id), text)]);
             }
             Change::RemoveVpciDevice { id } => {
                 self.blockers.remove(&vpci_name(id));
@@ -235,12 +234,6 @@ impl State {
             None => tracing::error!(name, "a PCIe port is unknown"),
         }
     }
-}
-
-/// Only some of the devices that were added to a running VM can move.
-fn added_later(name: String) -> Item {
-    let text = "not supported: a device of this type that was added after the creation of the VM";
-    Item::new(name, text)
 }
 
 fn vpci_name(id: Guid) -> String {
@@ -345,9 +338,41 @@ mod tests {
         vm.begin("a", remove()).succeed();
         assert_eq!(vm.migration_settings().unwrap(), original);
 
+        // The source can open this disk again, as long as it exists.
+        use vmservice::file_disk::Source;
+        let file_disk = |source| {
+            let file = vmservice::FileDisk {
+                source: Some(source),
+                ..Default::default()
+            };
+            Kind::Blk(vmservice::VirtioBlk {
+                backend: Some(vmservice::DiskBackend {
+                    kind: Some(vmservice::disk_backend::Kind::File(file)),
+                }),
+                ..Default::default()
+            })
+        };
+        let path = Source::Path("disk".into());
+        vm.begin("a", add(file_disk(path))).succeed();
+        assert_eq!(settings.names(), ["pcie/inner"]);
+        let changed = vm.migration_settings().unwrap();
+        let new = changed
+            .hardware
+            .iter()
+            .find(|(name, _)| name == "pcie/inner");
+        assert!(new.unwrap().1.starts_with("virtio-blk"), "{new:?}");
+        vm.begin("a", remove()).succeed();
+        assert!(settings.names().is_empty());
+        assert_eq!(vm.migration_settings().unwrap(), original);
+
         // These cannot move, but only as long as they exist.
-        vm.begin("a", add(Kind::Blk(Default::default()))).succeed();
-        assert_eq!(items(&vm), ["pcie/inner"]);
+        let opened_by_client = file_disk(Source::ResourceName("disk".into()));
+        for kind in [opened_by_client, Kind::Rng(Default::default())] {
+            vm.begin("a", add(kind)).succeed();
+            assert_eq!(items(&vm), ["pcie/inner"]);
+            vm.begin("a", remove()).succeed();
+        }
+        vm.begin("a", add(Kind::Rng(Default::default()))).succeed();
         let id = guid::guid!("00000001-0000-0000-0000-00000000000a");
         vm.begin("a", Change::AddVpciDevice { id }).succeed();
         assert_eq!(items(&vm), ["pcie/inner", &vpci_name(id)]);

@@ -61,7 +61,7 @@ there with all devices that were added to the source.
 | Added to the running VM | Can move |
 | --- | --- |
 | SCSI disk or VMBus adapter, with `ModifyResource` | Yes |
-| `virtio-net`, with `AddPcieDevice` on a port without ACPI hotplug | Yes |
+| `virtio-blk` or `virtio-net`, with `AddPcieDevice` on a port without ACPI hotplug | Yes |
 | Any other device, with `AddPcieDevice` or `AddVpciDevice` | No. The VM can migrate again after the removal of the device |
 
 An attempt cannot start before all changes have ended. Otherwise, `StartMigration` fails with
@@ -69,7 +69,7 @@ An attempt cannot start before all changes have ended. Otherwise, `StartMigratio
 more. The devices cannot change during an attempt.
 
 On the destination, the VM has all devices from its creation. `RemovePcieDevice` only removes
-devices that were added later, so it cannot remove a moved `virtio-net` device there.
+devices that were added later, so it cannot remove a moved PCIe device there.
 
 ## How a migration works
 

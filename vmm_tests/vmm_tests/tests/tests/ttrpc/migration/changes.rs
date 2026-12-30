@@ -35,11 +35,11 @@ async fn modify(
 async fn add_pcie_device(
     node: &Node,
     port: &str,
-    kind: vmservice::virtio_device::Kind,
+    device: vmservice::PcieDeviceKind,
 ) -> Result<(), CallError> {
     let request = vmservice::AddPcieDeviceRequest {
         port_name: port.into(),
-        device: Some(super::super::virtio_device(kind)),
+        device: Some(device),
     };
     let call = node.vmm.client().call();
     Ok(call.start(vmservice::Vm::AddPcieDevice, request).await?)
@@ -55,6 +55,20 @@ async fn remove_pcie_device(node: &Node, port: &str) -> Result<(), CallError> {
 }
 
 impl Lab {
+    /// Waits until the guest has learned of a change of its disks.
+    async fn wait_for_disks(&self) -> anyhow::Result<()> {
+        let count = self.devices.scsi_disks.len() + self.devices.pcie.len();
+        let start = Instant::now();
+        loop {
+            let disks = self.disk_info(&self.source).await?;
+            if disks.len() == count {
+                return Ok(());
+            }
+            let text = "the guest does not see the change";
+            anyhow::ensure!(start.elapsed() < STEP_TIMEOUT, "{text}: {disks:?}");
+        }
+    }
+
     /// Changes a SCSI disk of the running guest. The next destination gets the disk, too.
     async fn change_disk(
         &mut self,
@@ -68,12 +82,32 @@ impl Lab {
             vmservice::ModifyType::Add => disks.push(disk.clone()),
             _ => disks.retain(|other| other.lun != disk.lun),
         }
-        let count = disks.len() + self.devices.pcie.len();
-        // The guest learns of the change later.
-        let start = Instant::now();
-        while self.disk_info(&self.source).await?.len() != count {
-            anyhow::ensure!(start.elapsed() < STEP_TIMEOUT, "the guest ignores {disk:?}");
-        }
+        self.wait_for_disks().await
+    }
+
+    /// Adds a `virtio-blk` disk to the empty port of the running guest.
+    async fn add_virtio_disk(&mut self, path: &Path) -> anyhow::Result<()> {
+        let disk = disks::virtio_disk(path, false);
+        let device = super::super::virtio_device(disk.clone());
+        add_pcie_device(&self.source, FREE_PORT, device).await?;
+        self.devices.pcie.push((FREE_PORT, disk));
+        self.wait_for_disks().await
+    }
+
+    async fn remove_virtio_disk(&mut self) -> anyhow::Result<()> {
+        self.source.console.command("release-disk")?;
+        self.devices.pcie.retain(|(port, _)| *port != FREE_PORT);
+        self.wait_for_disks().await?;
+        self.clear_port().await
+    }
+
+    /// Removes the device from the port that was empty at the start.
+    async fn clear_port(&self) -> anyhow::Result<()> {
+        remove_pcie_device(&self.source, FREE_PORT).await?;
+        // Linux ignores new devices until one second after it has switched the slot off.
+        PolledTimer::new(&self.driver)
+            .sleep(Duration::from_secs(3))
+            .await;
         Ok(())
     }
 
@@ -97,13 +131,15 @@ async fn migration_of_changed_vm(mut lab: Lab) -> anyhow::Result<()> {
     use vmservice::ModifyType::Add;
     use vmservice::ModifyType::Remove;
     use vmservice::modify_resource_request::Resource;
-    let new_disk = |name: &str, lun| -> anyhow::Result<_> {
+    let new_file = |name: &str| -> anyhow::Result<_> {
         let path = lab.dir.path().join(name);
         std::fs::File::create(&path)?.set_len(4 << 20)?;
-        Ok(disks::scsi_disk(lun, &path, false))
+        Ok(path)
     };
-    let first = new_disk("first.img", ADDED)?;
-    let second = new_disk("second.img", ADDED + 1)?;
+    let second_path = new_file("second.img")?;
+    let third_path = new_file("third.img")?;
+    let first = disks::scsi_disk(ADDED, &new_file("first.img")?, false);
+    let second = disks::scsi_disk(ADDED + 1, &second_path, false);
 
     // These calls change nothing.
     let missing = lab.dir.path().join("missing.img");
@@ -117,12 +153,20 @@ async fn migration_of_changed_vm(mut lab: Lab) -> anyhow::Result<()> {
     lab.change_disk(Add, &first).await?;
 
     // OpenVMM cannot move this device, but only as long as it exists.
-    let path = lab.dir.path().join("second.img");
-    let other = disks::virtio_disk(&path, false);
+    let other = vmservice::pcie_device_kind::Kind::Nvme(vmservice::NvmeConfig {
+        controller_id: "other".into(),
+        namespaces: Vec::new(),
+    });
+    let other = vmservice::PcieDeviceKind { kind: Some(other) };
     add_pcie_device(&lab.source, FREE_PORT, other).await?;
     lab.check_cannot_start(Reason::UnsupportedVm, "pcie/free")
         .await?;
-    remove_pcie_device(&lab.source, FREE_PORT).await?;
+    lab.clear_port().await?;
+
+    // The same applies to a disk on this port as to the SCSI disks.
+    lab.add_virtio_disk(&second_path).await?;
+    lab.remove_virtio_disk().await?;
+    lab.add_virtio_disk(&third_path).await?;
 
     let info = lab.disk_info(&lab.source).await?;
     lab.start_disk_load().await?;
