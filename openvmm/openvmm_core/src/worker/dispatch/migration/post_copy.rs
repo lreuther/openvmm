@@ -168,16 +168,11 @@ mod os {
             })
         }
 
-        fn give_up(&self) {
+        fn give_up(&self) -> Result<(), MissingPagesError> {
             // The processors must not see the error of a page, because this ends the
             // process.
             let result = self.pages.give_up(|| self.partition.prevent_vp_entry());
-            if let Err(error) = result {
-                tracing::error!(
-                    error = &error as &dyn std::error::Error,
-                    "somebody can still wait for lost guest memory"
-                );
-            }
+            result.map_err(failed)
         }
     }
 }

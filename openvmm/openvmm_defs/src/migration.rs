@@ -191,6 +191,9 @@ pub enum MigrationEventKind {
     /// If the source tries this by itself, this precedes [`Self::TransferEnded`].
     ReturnEnded(ReturnResult),
     TransferEnded(TransferResult),
+    /// Only on the destination, after a failure, and before the result: these parts of the VM
+    /// did not end in time. Only the end of the process of the worker ends them.
+    NotClosed(Vec<UnresolvedResource>),
     /// The VM is in the state from before the migration, on this node.
     BlackoutEnded {
         running: bool,
@@ -231,6 +234,25 @@ pub struct BlackoutTime {
     /// The largest possible error of the comparison of both clocks.
     #[mesh(2)]
     pub uncertainty_us: u64,
+}
+
+/// An external resource that a VM can still use although it must not, or another part of the VM
+/// that still exists.
+#[derive(Debug, Clone, PartialEq, Eq, MeshPayload)]
+pub struct UnresolvedResource {
+    pub name: String,
+    pub state: ResourceState,
+}
+
+/// What happens to an [`UnresolvedResource`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]
+pub enum ResourceState {
+    /// The resource is being opened.
+    Acquiring,
+    InUse,
+    /// The resource is being closed, for example because a write has not ended.
+    Closing,
+    Unknown,
 }
 
 /// The result of a try to continue the VM on the source.

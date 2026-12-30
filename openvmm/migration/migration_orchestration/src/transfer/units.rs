@@ -408,6 +408,12 @@ impl<'a> Tasks<'a> {
         self.stopped[index].open();
     }
 
+    /// Whether `future` completes in time. The caller must know what this means.
+    async fn within(limit: Duration, future: impl Future<Output = ()>) -> bool {
+        let mut context = CancelContext::new().with_timeout(limit);
+        context.until_cancelled(future).await.is_ok()
+    }
+
     /// Runs a local operation to its end. Writes warnings if this needs much time, but does
     /// nothing else then.
     ///
@@ -925,11 +931,6 @@ impl<'a> DestinationTasks<'a> {
     pub fn end(&self) {
         self.tasks.aborted.open();
         self.tasks.end(Return::Stopped);
-    }
-
-    /// Waits until all units have stopped, after [`Self::end`].
-    pub async fn all_stopped(&self) {
-        all_open(&self.tasks.stopped).await;
     }
 
     /// Waits until all units and resources know that the migration has ended.

@@ -7,6 +7,7 @@
 //! what happens to the RPC server in one ordered stream. The RPC server derives
 //! the status from it.
 
+use super::StopLimits;
 use mesh::rpc::PendingRpc;
 use migration_transport_defs::Role;
 use openvmm_defs::migration::MigrationError;
@@ -17,6 +18,8 @@ use openvmm_defs::migration::MigrationReport;
 use openvmm_defs::migration::ReturnResult;
 use openvmm_defs::migration::TransferResult;
 use std::fs::File;
+use std::time::Duration;
+use std::time::Instant;
 use vmm_core_defs::HaltReason;
 
 /// What happened to the migration attempt.
@@ -33,6 +36,9 @@ pub enum MigrationUpdate {
     /// The worker, and with it the VM, does not exist any more. Contains its
     /// error, if it failed.
     WorkerEnded(Option<MigrationErrorItem>),
+    /// The process of the worker does not exist any more. This does not happen if the worker
+    /// shares the process with this one.
+    ProcessEnded,
     /// The worker did not stop.
     StopFailed(MigrationError),
 }
@@ -94,6 +100,8 @@ pub(crate) struct ActiveMigration {
     pub(super) resume: Option<PendingRpc<Result<(), MigrationError>>>,
     /// The guest changed its power state during the transfer.
     pub(super) deferred_halt: Option<HaltReason>,
+    /// The VM is lost, so the worker must end within this time.
+    expected_end: Option<(Instant, Duration)>,
 }
 
 impl ActiveMigration {
@@ -111,7 +119,12 @@ impl ActiveMigration {
             resuming: false,
             resume: None,
             deferred_halt: None,
+            expected_end: None,
         }
+    }
+
+    pub(super) fn expected_end(&self) -> Option<(Instant, Duration)> {
+        self.expected_end
     }
 
     pub(super) fn role(&self) -> Role {
@@ -135,8 +148,16 @@ impl ActiveMigration {
     }
 
     /// Records an event of the worker.
-    pub(super) fn event(&mut self, event: &MigrationEventKind) -> Step {
+    pub(super) fn event(&mut self, event: &MigrationEventKind, limits: &StopLimits) -> Step {
         match event {
+            MigrationEventKind::WorkerEnds { .. } => {
+                self.expected_end
+                    .get_or_insert((Instant::now(), limits.stop));
+            }
+            // The normal end of the worker probably hangs, too.
+            MigrationEventKind::NotClosed(_) => {
+                self.expected_end = Some((Instant::now(), limits.end_of_process));
+            }
             MigrationEventKind::TransferEnded(result) => {
                 self.transferred = Some(*result == TransferResult::Succeeded);
             }
@@ -185,16 +206,17 @@ mod tests {
     use migration_transport_defs::tcp;
     use openvmm_defs::migration::GuestEvent;
     use openvmm_defs::migration::MigrationErrorReason;
+    use openvmm_defs::migration::ResourceState;
     use openvmm_defs::migration::ResumeMigratedVmRpc;
     use openvmm_defs::migration::StartMigration;
     use openvmm_defs::migration::StartMigrationParams;
+    use openvmm_defs::migration::UnresolvedResource;
     use openvmm_defs::migration::VmSettings;
     use openvmm_defs::rpc::VmRpc;
     use pal_async::DefaultDriver;
     use pal_async::async_test;
     use pal_async::task::Spawn;
     use pal_async::task::Task;
-    use std::time::Duration;
     use test_with_tracing::test;
 
     /// A VM worker without a VM. The test handles the messages for the VM.
@@ -600,6 +622,53 @@ mod tests {
             test.controller.send(request);
             params.cancel.cancelled().await;
         }
+    }
+
+    /// The VM is lost, and nobody else would end its worker.
+    #[async_test]
+    async fn late_end_of_the_worker_is_noticed(driver: DefaultDriver) {
+        let resource = UnresolvedResource {
+            name: "disk".into(),
+            state: ResourceState::Closing,
+        };
+        let not_closed = || MigrationEventKind::NotClosed(vec![resource.clone()]);
+        let ends = || MigrationEventKind::WorkerEnds {
+            processors_ran: false,
+        };
+        for (events, process, expected) in [
+            (vec![ends()], None, "100ms"),
+            (vec![not_closed(), ends()], None, "50ms"),
+            (vec![not_closed(), ends()], Some(FAKE_PROCESS), "50ms"),
+        ] {
+            let mut test = Fixture::new(&driver, true, process).await;
+            let params = test.start(Role::Destination).await;
+            for event in events {
+                test.event(&params, event).await;
+            }
+            let MigrationUpdate::StopFailed(error) = test.update().await else {
+                panic!("unexpected update");
+            };
+            assert_eq!(error.items.len(), 1 + usize::from(process.is_some()));
+            let text = format!("not complete after {expected}");
+            assert_eq!(error.items[0], MigrationErrorItem::new("stop", text));
+            test.task.await;
+        }
+        // The worker ends in time.
+        let mut test = Fixture::new(&driver, false, Some(FAKE_PROCESS)).await;
+        let params = test.start(Role::Destination).await;
+        test.event(&params, not_closed()).await;
+        drop((params, test.alive));
+        let updates = test.updates.collect::<Vec<_>>().await;
+        // Only the last one proves that nothing uses the resource any more.
+        assert!(matches!(
+            updates.as_slice(),
+            [
+                VmControllerEvent::Migration(MigrationUpdate::WorkerEnded(Some(_))),
+                VmControllerEvent::WorkerStopped { .. },
+                VmControllerEvent::Migration(MigrationUpdate::ProcessEnded),
+            ]
+        ));
+        test.task.await;
     }
 
     #[async_test]

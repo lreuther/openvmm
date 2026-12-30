@@ -269,8 +269,9 @@ mod real {
             })
         }
 
-        fn give_up(&self) {
+        fn give_up(&self) -> Result<(), MissingPagesError> {
             self.0.give_up(|| ()).unwrap();
+            Ok(())
         }
     }
 }
