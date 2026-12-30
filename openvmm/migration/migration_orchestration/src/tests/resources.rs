@@ -149,25 +149,15 @@ async fn resources_return_after_a_success() {
 async fn failure_on_the_source() {
     let once = || Behavior::FailTimes(Arc::new(AtomicU32::new(1)));
     let never = || Behavior::Block(Arc::new(Gate::default()));
-    for (operation, behavior) in [
-        // The first one is a part of the preparation, and has no effect.
-        (Flush, Behavior::FailTimes(Arc::new(AtomicU32::new(2)))),
-        (Flush, never()),
-        // The guest gets the results of this I/O later, on this node.
-        (Complete, never()),
-    ] {
-        let vm = vm_with(3).resource(Role::Source, 1, operation, behavior.clone());
-        let mut nodes = Nodes::start_with(&vm, &vm, |source, _| {
-            source.step_timeout = Some(STEP_LIMIT);
-            // The preparation does not wait as long as the blackout.
-            source.readiness.max_passes = 0;
-        });
-        let error = nodes.source.error().await;
-        assert_eq!(error.reason, MigrationErrorReason::ReleaseFailed);
-        assert_eq!(item_names(&error), [resource_name(1)], "{behavior:?}");
-        runs_on_source(&vm, &mut nodes).await;
-        unusable(&nodes.destination).await;
-    }
+    // The first failure is a part of the preparation, and has no effect.
+    let twice = Behavior::FailTimes(Arc::new(AtomicU32::new(2)));
+    let vm = vm_with(3).resource(Role::Source, 1, Flush, twice);
+    let mut nodes = Nodes::start(&vm);
+    let error = nodes.source.error().await;
+    assert_eq!(error.reason, MigrationErrorReason::ReleaseFailed);
+    assert_eq!(item_names(&error), [resource_name(1)]);
+    runs_on_source(&vm, &mut nodes).await;
+    unusable(&nodes.destination).await;
     // Before the nodes are connected. The I/O of a device can need too much time.
     for (operation, behavior) in [(Read, once()), (Track, never())] {
         let vm = vm_with(3).resource(Role::Source, 1, operation, behavior);
@@ -175,6 +165,36 @@ async fn failure_on_the_source() {
         let error = nodes.source.error().await;
         assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
         assert_eq!(item_names(&error), [resource_name(1)]);
+        runs_on_source(&vm, &mut nodes).await;
+    }
+}
+
+/// The I/O of a disk can need much time. This is not a failure, but the VM can always continue on
+/// the source, where the guest gets the results later.
+#[async_test]
+async fn source_does_not_have_to_wait_for_its_io(driver: DefaultDriver) {
+    for (operation, by_client) in [(Flush, true), (Complete, true), (Complete, false)] {
+        let blocked = Behavior::Block(Arc::new(Gate::default()));
+        let vm = vm_with(3).resource(Role::Source, 1, operation, blocked);
+        let mut nodes = Nodes::start_with(&vm, &vm, |source, destination| {
+            source.step_timeout = Some(STEP_LIMIT);
+            if !by_client {
+                destination.step_timeout = Some(3 * STEP_LIMIT);
+            }
+        });
+        while nodes.source.events.next().await.unwrap() != BlackoutStarted {}
+        PolledTimer::new(&driver).sleep(2 * STEP_LIMIT).await;
+        assert!(nodes.source.units.lock().running.iter().all(|runs| !runs));
+        if by_client {
+            nodes.source.cancel.cancel();
+        }
+        let error = nodes.source.error().await;
+        let expected = match by_client {
+            true => MigrationErrorReason::Cancelled,
+            // The other node waits for the content of the VM.
+            false => MigrationErrorReason::PeerTimeout,
+        };
+        assert_eq!(error.reason, expected);
         runs_on_source(&vm, &mut nodes).await;
     }
 }
@@ -276,17 +296,49 @@ async fn source_ends_without_its_resources() {
 /// A resource that cannot be opened leaves the decision to the client.
 #[async_test]
 async fn destination_cannot_open_a_resource() {
-    for behavior in [Behavior::Fail, Behavior::Block(Arc::new(Gate::default()))] {
-        let vm = vm_with(3).resource(Role::Destination, 1, Acquire, behavior);
+    let vm = vm_with(3).resource(Role::Destination, 1, Acquire, Behavior::Fail);
+    let mut nodes = start(&vm);
+    nodes.source.transfer().await;
+    nodes.destination.transfer().await;
+    let error = nodes.destination.resume().await.unwrap_err();
+    assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
+    assert_eq!(item_names(&error), [resource_name(1)]);
+    // Now, the source can use them again.
+    assert!(owned_by(&vm, None));
+    assert!(!nodes.destination.can_start.load(Ordering::Relaxed));
+    nodes.source.resume().await.unwrap();
+    runs_on_source(&vm, &mut nodes).await;
+}
+
+/// Another process can still open a resource, although this node does not need it any more. The
+/// client must not learn that the source can use it before this has ended.
+#[async_test]
+async fn destination_waits_for_a_resource_that_opens(driver: DefaultDriver) {
+    for fails in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let blocked = Behavior::Block(gate.clone());
+        let mut vm = vm_with(3).resource(Role::Destination, 1, Acquire, blocked);
+        if fails {
+            vm = vm.resource(Role::Destination, 1, Acquire, Behavior::Fail);
+        }
         let mut nodes = start(&vm);
         nodes.source.transfer().await;
         nodes.destination.transfer().await;
-        let error = nodes.destination.resume().await.unwrap_err();
-        assert_eq!(error.reason, MigrationErrorReason::ResourceUnavailable);
-        assert_eq!(item_names(&error), [resource_name(1)]);
-        // Now, the source can use them again.
+        let client = nodes.destination.client.clone();
+        let mut resume = Box::pin(client.call(Call::Resume, ()));
+        let mut timer = PolledTimer::new(&driver);
+        while !nodes.destination.inspect().await.contains("\"open\"") {
+            timer.sleep(Duration::from_millis(5)).await;
+        }
+        // The client removes the VM.
+        drop(nodes.destination.owner.take());
+        timer.sleep(2 * STEP_LIMIT).await;
+        assert!((&mut resume).now_or_never().is_none());
+        assert_eq!(vm.storage.owners()[0], Some(Role::Destination));
+        assert!(nodes.destination.events.try_recv().is_err());
+        gate.open();
+        resume.await.unwrap().unwrap_err();
         assert!(owned_by(&vm, None));
-        assert!(!nodes.destination.can_start.load(Ordering::Relaxed));
         nodes.source.resume().await.unwrap();
         runs_on_source(&vm, &mut nodes).await;
     }

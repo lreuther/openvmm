@@ -92,6 +92,8 @@ pub enum Mistake {
     ReportsBeforeClosing,
     /// The source reports that the VM returned, although a unit did not start.
     IgnoresFailedStart,
+    /// The destination does not wait until another process has opened the resource.
+    DropsTheOpening,
 }
 
 /// How the source sends the memory.
@@ -194,7 +196,6 @@ enum Waiting {
     Cancelled,
     Failed,
     UnitFailed,
-    UnitTimeout,
     Acknowledged,
     VmGone,
     CleanedUp,
@@ -212,7 +213,7 @@ enum Waiting {
     Prepared,
 }
 
-const EVENTS: [Waiting; 27] = [
+const EVENTS: [Waiting; 26] = [
     Waiting::ChannelsOpen,
     Waiting::MapComplete,
     Waiting::MemoryComplete,
@@ -224,7 +225,6 @@ const EVENTS: [Waiting; 27] = [
     Waiting::Cancelled,
     Waiting::Failed,
     Waiting::UnitFailed,
-    Waiting::UnitTimeout,
     Waiting::Acknowledged,
     Waiting::VmGone,
     Waiting::CleanedUp,
@@ -835,7 +835,11 @@ impl Pair {
                 operation: Operation::None,
                 running: false,
             }; UNITS];
-            destination.resource = destination.resource.without_process();
+            let late = destination.resource == Resource::Opening
+                && self.mistake == Some(Mistake::DropsTheOpening);
+            if !late {
+                destination.resource = destination.resource.without_process();
+            }
             destination.closes = false;
             destination.receives = false;
             destination.restore_allowed = false;
@@ -1625,7 +1629,9 @@ impl Pair {
                     units.for_each(|unit| unit.running = false);
                 });
                 add(&|| "destination: the units stop".into(), true, next);
-            } else if !destination.resource.is_used() {
+            } else if !destination.resource.is_used()
+                || destination.resource == Resource::Opening && self.has(Mistake::DropsTheOpening)
+            {
                 let next = self.change(|next| next.destination_event(DestinationEvent::Closed));
                 add(&|| "destination: everything is closed".into(), true, next);
             }
@@ -1670,7 +1676,6 @@ impl Pair {
                 Waiting::Cancelled => DestinationEvent::Cancelled,
                 Waiting::Failed => DestinationEvent::Failed,
                 Waiting::UnitFailed => DestinationEvent::UnitFailed,
-                Waiting::UnitTimeout => DestinationEvent::UnitTimeout,
                 Waiting::Acknowledged => DestinationEvent::Acknowledged,
                 Waiting::VmGone => DestinationEvent::VmGone,
                 Waiting::Completed => DestinationEvent::Completed,
@@ -1869,7 +1874,7 @@ impl Pair {
 
     fn failures(&self, source_exists: bool, destination_exists: bool, add: &mut Add<'_>) {
         let can = |kind| self.kinds.contains(&kind);
-        // If pages are missing, each failure except for a slow unit can cost the VM.
+        // If pages are missing, each failure can cost the VM.
         let post_copy = self.transfer == Transfer::PostCopy;
         if self.connected && can(Failure::Connection) {
             let next = self.change(|next| {
@@ -1965,13 +1970,6 @@ impl Pair {
                         next.loss_has_cause |= index == PROCESSORS && starts || post_copy;
                     });
                     add(&|| format!("destination: unit {index} fails"), false, next);
-                    let next =
-                        self.change(|next| next.destination.waiting.insert(Waiting::UnitTimeout));
-                    add(
-                        &|| format!("destination: unit {index} is slow"),
-                        false,
-                        next,
-                    );
                 }
             }
         }

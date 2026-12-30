@@ -64,8 +64,6 @@ pub enum DestinationEvent {
     Failed,
     /// A unit could not be restored or started, or a resource could not be opened.
     UnitFailed,
-    /// An operation of a unit needs more time than its limit.
-    UnitTimeout,
     /// The VM ends, because a client wants this.
     VmGone,
     /// The other node knows that the VM runs, or needs too much time.
@@ -224,12 +222,6 @@ impl Destination {
         self.memory == Memory::PagesMissing && self.source_is_ready()
     }
 
-    /// Whether an operation of a unit that takes long is not a failure, because it can
-    /// wait for a missing page.
-    pub fn ignores_unit_limits(&self) -> bool {
-        self.waits_for_pages()
-    }
-
     /// Whether the VM can run on this node, and the transfer has not ended.
     pub fn runs_before_the_end(&self) -> bool {
         self.state == State::Running && self.result.is_none()
@@ -385,15 +377,12 @@ impl Destination {
                 State::Transfer | State::Running,
                 Event::Cancelled | Event::Peer(FromSource::CancellationRequest),
             ) if self.processors_can_start => return Vec::new(),
-            // The unit can wait for a missing page.
-            (State::Transfer, Event::UnitTimeout) if self.waits_for_pages() => return Vec::new(),
             (
                 State::Protocol | State::Compare | State::Select | State::Open | State::Transfer,
                 Event::Cancelled
                 | Event::Peer(FromSource::CancellationRequest)
                 | Event::Failed
                 | Event::UnitFailed
-                | Event::UnitTimeout
                 | Event::VmGone,
             ) if !succeeded => (State::Closing, self.fail()),
             // The driver knows whether a processor ran. If not, the VM can continue on the
@@ -402,8 +391,7 @@ impl Destination {
                 (State::Closing, self.fail())
             }
             // The transfer stays a success, but the VM cannot run here.
-            (State::Transfer, Event::UnitFailed | Event::UnitTimeout | Event::VmGone)
-            | (State::Running, Event::UnitFailed | Event::VmGone) => {
+            (State::Transfer | State::Running, Event::UnitFailed | Event::VmGone) => {
                 (State::Closing, vec![Action::Close])
             }
             (State::Closing, Event::Closed) => {
@@ -421,8 +409,7 @@ impl Destination {
             (
                 State::Transfer | State::Running,
                 Event::Cancelled | Event::Peer(FromSource::CancellationRequest) | Event::Failed,
-            )
-            | (State::Running, Event::UnitTimeout) => return Vec::new(),
+            ) => return Vec::new(),
             (state, event) => panic!("unexpected {event:?} in {state:?}"),
         };
         self.state = state;

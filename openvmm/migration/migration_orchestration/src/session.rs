@@ -89,8 +89,13 @@ pub const CHANNELS_STEP: &str = "opening of the channels";
 pub struct Timeouts {
     pub setup: Duration,
     peer: Duration,
+    /// How long the other node can take for one step, and what this node only does because it
+    /// makes the blackout shorter.
     pub step: Duration,
 }
+
+/// The longest time until the first warning about a local operation.
+const FIRST_WARNING: Duration = Duration::from_secs(5);
 
 impl Timeouts {
     pub fn new(request: &StartMigration) -> Self {
@@ -99,6 +104,11 @@ impl Timeouts {
             peer: request.peer_timeout.unwrap_or(PEER_TIMEOUT),
             step: request.step_timeout.unwrap_or(STEP_TIMEOUT),
         }
+    }
+
+    /// When the first warning about a local operation follows, which has no limit.
+    pub fn first_warning(&self) -> Duration {
+        self.step.min(FIRST_WARNING)
     }
 }
 

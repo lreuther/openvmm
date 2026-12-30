@@ -194,8 +194,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             report = unit_reports.recv().fuse() => match report.expect("the tasks exist") {
                 Report::Step(step) => Completed::Event(SourceEvent::Unit(step)),
                 Report::TransferFailed(error)
-                | Report::UnitFailed(error)
-                | Report::UnitTimeout(error) => source.failed(error),
+                | Report::UnitFailed(error) => source.failed(error),
                 Report::ResourcesReopened => Completed::Event(SourceEvent::ResourcesReopened),
                 Report::ReopenFailed(error) => {
                     tracing::error!(

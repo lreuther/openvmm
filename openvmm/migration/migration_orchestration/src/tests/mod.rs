@@ -730,18 +730,6 @@ async fn failed_start_says_whether_the_vm_ran() {
     }
 }
 
-/// Ending the worker would lose the VM.
-#[async_test]
-async fn slow_start_is_not_a_failure() {
-    let slow = Behavior::Delay(Duration::from_millis(300));
-    let vm = VmBuilder::default().with(2, Operation::Start, slow);
-    let nodes = Nodes::start_with(&VmBuilder::default(), &vm, |_, destination| {
-        destination.step_timeout = Some(Duration::from_millis(100));
-    });
-    nodes.destination.resume().await.unwrap();
-    assert_eq!(nodes.destination.returned().await, Some(true));
-}
-
 #[async_test]
 async fn incompatible_vm_never_stops() {
     let source = VmBuilder::default();
@@ -885,28 +873,13 @@ async fn paused_vm_stays_paused() {
 }
 
 /// An operation that has started must end before the undo, because its effect is
-/// unknown.
+/// unknown. The other node does not wait for this.
 #[async_test]
-async fn unit_that_blocks_is_named(driver: DefaultDriver) {
-    for (operation, role, reason, error) in [
-        (
-            Operation::Stop,
-            Role::Source,
-            MigrationErrorReason::Internal,
-            "the stop is not complete after 300ms",
-        ),
-        (
-            Operation::Save,
-            Role::Source,
-            MigrationErrorReason::SaveFailed,
-            "the save is not complete after 300ms",
-        ),
-        (
-            Operation::Restore,
-            Role::Destination,
-            MigrationErrorReason::RestoreFailed,
-            "the restore is not complete after 300ms",
-        ),
+async fn started_operation_ends_before_the_undo(driver: DefaultDriver) {
+    for (operation, role, activity) in [
+        (Operation::Stop, Role::Source, "unit 1: \"stop\""),
+        (Operation::Save, Role::Source, "unit 1: \"save\""),
+        (Operation::Restore, Role::Destination, "unit 1: \"restore\""),
     ] {
         let gate = Arc::new(Gate::default());
         let healthy = VmBuilder::default();
@@ -914,36 +887,28 @@ async fn unit_that_blocks_is_named(driver: DefaultDriver) {
             .clone()
             .with(1, operation, Behavior::Block(gate.clone()));
         let on_source = role == Role::Source;
-        let (source, destination) = match on_source {
-            true => (&blocked, &healthy),
-            false => (&healthy, &blocked),
+        let mut nodes = match on_source {
+            true => Nodes::start_with(&blocked, &healthy, |_, _| {}),
+            false => Nodes::start_with(&healthy, &blocked, |_, _| {}),
         };
-        let mut nodes = Nodes::start_with(source, destination, |source, destination| {
-            let request = match on_source {
-                true => source,
-                false => destination,
-            };
-            request.step_timeout = Some(Duration::from_millis(300));
-        });
-        // The other node learns of the reason while the unit still blocks.
-        let other = match on_source {
-            true => nodes.destination.error().await,
-            false => nodes.source.error().await,
+        let (this, other) = match on_source {
+            true => (&mut nodes.source, &mut nodes.destination),
+            false => (&mut nodes.destination, &mut nodes.source),
         };
-        assert_eq!(other.reason, reason);
-        assert_eq!(other.node, Some(role));
-        assert_eq!(other.items, [Item::new(unit_name(1), error)]);
-        PolledTimer::new(&driver)
-            .sleep(Duration::from_millis(50))
-            .await;
-        // The source has already given up the VM if the destination restores it.
-        assert_eq!(nodes.source.returned().await, None);
+        let mut timer = PolledTimer::new(&driver);
+        while !this.inspect().await.contains(activity) {
+            timer.sleep(Duration::from_millis(5)).await;
+        }
+        this.cancel.cancel();
+        let reason = other.error().await;
+        assert_eq!(reason.reason, MigrationErrorReason::Cancelled);
+        assert_eq!(reason.node, Some(role));
+        timer.sleep(Duration::from_millis(50)).await;
+        while let Ok(event) = this.events.try_recv() {
+            assert!(!matches!(event, TransferEnded(_)), "{operation:?}");
+        }
         gate.open();
-        let this = match on_source {
-            true => nodes.source.error().await,
-            false => nodes.destination.error().await,
-        };
-        assert_eq!(this, other);
+        assert_eq!(this.error().await, reason);
         if !on_source {
             nodes.source.resume().await.unwrap();
         }
