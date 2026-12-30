@@ -307,8 +307,9 @@ impl Source {
         self.post_copy
     }
 
-    /// Whether the destination decides about a cancellation, and not this node.
-    pub fn asks_for_cancellation(&self) -> bool {
+    /// Whether the VM can run on the destination, which still needs the memory of this node.
+    /// The destination then decides about a cancellation, and the VM must stay here.
+    pub fn is_needed(&self) -> bool {
         self.state == State::Ready && self.post_copy
     }
 
@@ -415,7 +416,7 @@ impl Source {
             (State::Ready, Event::Peer(FromDestination::AllPagesPresent)) => {
                 (State::Waiting, vec![self.finish(Outcome::Succeeded)])
             }
-            (State::Ready, Event::Cancelled) if self.asks_for_cancellation() => (
+            (State::Ready, Event::Cancelled) if self.is_needed() => (
                 State::Ready,
                 vec![Action::Send(ToDestination::CancellationRequest)],
             ),

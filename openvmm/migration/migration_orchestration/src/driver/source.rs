@@ -245,7 +245,21 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                     rpc.complete(Ok(()));
                     Completed::Event(SourceEvent::Resume)
                 }
-                Err(_) => {
+                Ok(OwnerEvent::PrepareTeardown(rpc)) if core.is_needed() => {
+                    let message = "the VM on the destination needs the memory of this node";
+                    let item = MigrationErrorItem::new(
+                        "TeardownVM",
+                        "possible when the transfer has ended. Quit removes both VMs",
+                    );
+                    let reason = MigrationErrorReason::ActionNotAccepted;
+                    rpc.complete(Err(source.session.local(reason, message).with(item)));
+                    continue;
+                }
+                event @ (Ok(OwnerEvent::PrepareTeardown(_)) | Err(_)) => {
+                    // From now on, this node cannot give up the VM. The owner relies on it.
+                    if let Ok(OwnerEvent::PrepareTeardown(rpc)) = event {
+                        rpc.complete(Ok(()));
+                    }
                     // The VM ends while an attempt is active only if a client
                     // wants this.
                     vm_is_gone = true;
@@ -255,7 +269,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
                 }
             },
             _ = cancelled_or_never => {
-                if !core.asks_for_cancellation() {
+                if !core.is_needed() {
                     source.error.record(cancelled(Role::Source));
                 }
                 Completed::Event(SourceEvent::Cancelled)

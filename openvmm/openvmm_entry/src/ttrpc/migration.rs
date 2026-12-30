@@ -753,6 +753,8 @@ pub(super) struct Attempt {
     return_error: Option<MigrationError>,
     /// The worker did not stop. This process is not usable any more.
     stop_error: Option<MigrationError>,
+    /// The policy of the source allows post-copy.
+    uses_post_copy: bool,
     /// Set if the VM can run on the destination before all of its memory has arrived.
     post_copy_start: Option<Timestamp>,
     /// The calls that wait for the next event.
@@ -770,9 +772,10 @@ pub(super) enum VmChange {
 }
 
 impl Attempt {
-    pub fn new(id: String, role: Role, openings: Openings) -> Self {
+    pub fn new(id: String, role: Role, uses_post_copy: bool, openings: Openings) -> Self {
         let mut attempt = Self {
             role,
+            uses_post_copy,
             openings,
             not_closed: Vec::new(),
             status: vmservice::MigrationStatus {
@@ -938,19 +941,24 @@ impl Attempt {
         }
     }
 
-    /// Fails if this node must keep the VM, because the destination can already run it, and
-    /// still needs its memory.
-    pub fn check_teardown(&self) -> Result<(), CallError> {
-        let needed = self.role == Role::Source
-            && self.post_copy_start.is_some()
-            && self.status.ownership_transfer_ready
-            && !self.transfer_ended();
-        if !needed {
-            return Ok(());
-        }
-        let message = "the VM on the destination needs the memory of this node";
-        let item = Item::new("TeardownVM", "possible when the transfer has ended");
-        Err(self.call_error(rejected(Reason::ActionNotAccepted, message).with(item)))
+    /// Whether only the worker knows if this node must keep the VM, because the destination can
+    /// run it, and still needs its memory. The status can be older than the decision of the
+    /// worker.
+    pub fn worker_decides_about_teardown(&self) -> bool {
+        self.role == Role::Source && self.uses_post_copy && !self.transfer_ended()
+    }
+
+    /// Returns why the VM cannot be removed. `error` is the answer of the worker. Without one, the
+    /// worker does not react.
+    pub fn teardown_error(&self, error: Option<MigrationError>) -> CallError {
+        self.call_error(error.unwrap_or_else(|| {
+            let message = "the VM worker does not say whether the destination needs this VM";
+            let item = Item::new(
+                "TeardownVM",
+                "no answer. Try again, or use Quit, which can also end the VM on the destination",
+            );
+            rejected(Reason::ActionNotAccepted, message).with(item)
+        }))
     }
 
     pub fn check_accepts(&self, action: Action) -> Result<(), CallError> {
@@ -1836,7 +1844,7 @@ mod tests {
     }
 
     fn new_attempt(role: Role) -> Attempt {
-        Attempt::new("m".into(), role, Openings::default())
+        Attempt::new("m".into(), role, false, Openings::default())
     }
 
     fn attempt(role: Role, updates: impl IntoIterator<Item = MigrationUpdate>) -> Attempt {
@@ -2663,7 +2671,7 @@ mod tests {
     #[test]
     fn late_opening_is_not_hidden() {
         let openings = Openings::default();
-        let mut attempt = Attempt::new("m".into(), Role::Destination, openings.clone());
+        let mut attempt = Attempt::new("m".into(), Role::Destination, false, openings.clone());
         let mut opening = Some(openings.start_for_test("scsi0/1"));
         attempt.apply(update(Event::SetupDone));
         let gone = MigrationUpdate::WorkerEnded(Some(Item::new("VM worker", "crashed")));
@@ -3082,34 +3090,44 @@ mod tests {
     }
 
     /// The destination needs the memory of the source until the end of the transfer.
+    /// The worker decides whether the VM can be removed. The status can be too old for this.
     #[async_test]
     async fn source_keeps_the_vm_while_pages_are_missing(driver: DefaultDriver) {
         let mut server = Server::new(&driver, false);
-        let _peer = server.start_valid(Role::Source).await;
-        let events = [
-            Event::BlackoutStarted,
-            Event::PostCopyStarted { missing_pages: 1 },
-            Event::OwnershipTransferReady,
-        ];
-        for event in events {
-            server.update(update(event));
-        }
-        while !server.status().await.ownership_transfer_ready {}
-        let teardown = || server.client.call().start(vmservice::Vm::TeardownVm, ());
-        // The source does not know yet whether the VM runs on the destination.
-        for _ in 0..2 {
+        let mut request = server.request(Role::Source);
+        let Some(vmservice::start_migration_request::Role::Source(options)) = &mut request.role
+        else {
+            unreachable!()
+        };
+        options.readiness = Some(vmservice::MigrationReadinessPolicy {
+            not_ready_action: vmservice::MigrationNotReadyAction::PostCopy as i32,
+            ..Default::default()
+        });
+        let _peer = server.start_accepted(request, Role::Source).await;
+        // The worker is always ahead of the status.
+        for event in [None, Some(Event::BlackoutStarted)] {
+            if let Some(event) = event {
+                server.update(update(event));
+            }
+            let teardown = server.client.call().start(vmservice::Vm::TeardownVm, ());
+            let Some(VmControllerRpc::PrepareTeardown(rpc)) = server.requests.next().await else {
+                panic!("unexpected request");
+            };
+            let error = MigrationError::new(Reason::ActionNotAccepted, None, "still needed");
+            rpc.complete(Err(error.with(Item::new("TeardownVM", "later"))));
             check_failed(
-                teardown().await,
+                teardown.await,
                 Code::FailedPrecondition,
                 vmservice::MigrationErrorReason::ActionNotAccepted,
                 &["TeardownVM"],
             );
-            server.update(blackout_ended(Role::Source));
         }
         assert!(server.requests.try_recv().is_err());
+        assert_eq!(server.status().await.pending_action(), Action::Unspecified);
+        // After the end of the transfer, nobody needs the VM.
         server.update(succeeded());
         while server.status().await.phase() != Phase::AwaitingFinalize {}
-        let teardown = teardown();
+        let teardown = server.client.call().start(vmservice::Vm::TeardownVm, ());
         server.expect_quit().await;
         server.update(MigrationUpdate::WorkerEnded(None));
         server.updates = mesh::channel().0;

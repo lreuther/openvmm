@@ -142,6 +142,12 @@ pub type StartMigrationRpc = Rpc<Box<StartMigrationParams>, Result<(), Migration
 /// worker accepts the request, and the result follows as [`MigrationEventKind::ReturnEnded`].
 pub type ResumeMigratedVmRpc = Rpc<(), Result<(), MigrationError>>;
 
+/// Ends the attempt, because the client removes the VM. The worker still has to stop afterwards.
+///
+/// Fails on the source if the destination can run the VM, and still needs the memory of this
+/// node. If this succeeds before the ownership transfer, the destination never runs the VM.
+pub type PrepareTeardownRpc = Rpc<(), Result<(), MigrationError>>;
+
 /// What the VM worker reports about an attempt, in the order in which it
 /// happens.
 #[derive(Debug, MeshPayload)]

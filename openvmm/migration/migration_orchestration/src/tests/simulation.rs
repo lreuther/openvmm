@@ -21,6 +21,7 @@ use openvmm_defs::migration::GuestEvent;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
+use openvmm_defs::migration::PrepareTeardownRpc;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use parking_lot::Mutex;
 use std::ops::Range;
@@ -101,6 +102,7 @@ pub struct State {
 pub enum Call {
     /// Runs the VM on this node.
     Resume(ResumeMigratedVmRpc),
+    PrepareTeardown(PrepareTeardownRpc),
     Inspect(inspect::Deferred),
     /// Completes after the owner has processed everything before.
     Settle(Rpc<(), ()>),
@@ -342,6 +344,9 @@ impl VmBuilder {
                     call = client.recv().fuse() => {
                         match call {
                             Ok(Call::Resume(rpc)) => send.send(OwnerEvent::Resume(rpc)),
+                            Ok(Call::PrepareTeardown(rpc)) => {
+                                send.send(OwnerEvent::PrepareTeardown(rpc));
+                            }
                             Ok(Call::Inspect(request)) => {
                                 send.send(OwnerEvent::Inspect(request));
                             }

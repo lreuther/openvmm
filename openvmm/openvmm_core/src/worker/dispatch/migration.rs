@@ -30,6 +30,7 @@ use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::NotReadyAction;
+use openvmm_defs::migration::PrepareTeardownRpc;
 use openvmm_defs::migration::ResumeMigratedVmRpc;
 use openvmm_defs::migration::StartMigrationParams;
 use state_unit::MigrationSession;
@@ -527,6 +528,7 @@ impl Migration {
                     | VmRpc::QueryDisks(_)
                     | VmRpc::StartMigration(_)
                     | VmRpc::ResumeMigratedVm(_)
+                    | VmRpc::PrepareTeardown(_)
             )
     }
 
@@ -650,6 +652,15 @@ impl Migration {
                 self.role,
                 "the VM does not wait for the client",
             ))),
+        }
+    }
+
+    /// Lets the orchestration decide whether the VM can be removed now. Nobody else knows whether
+    /// the other node can run the VM.
+    pub fn prepare_teardown(&mut self, rpc: PrepareTeardownRpc) {
+        match self.events() {
+            Some(events) => events.send(OwnerEvent::PrepareTeardown(rpc)),
+            None => rpc.complete(Ok(())),
         }
     }
 

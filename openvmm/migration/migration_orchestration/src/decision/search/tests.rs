@@ -279,6 +279,7 @@ fn mistakes_of_post_copy_are_found() {
         (Mistake::KeepsUnitsWaiting, 1, &[Failure::Connection], 0),
         (Mistake::CancelsWithoutAsking, 0, &[], 1),
         (Mistake::LimitsTheMissingPages, 1, &[Failure::Transfer], 0),
+        (Mistake::TeardownWithOldStatus, 0, &[], 0),
     ];
     std::thread::scope(|scope| {
         for (mistake, failures, kinds, cancellations) in mistakes {
@@ -287,6 +288,7 @@ fn mistakes_of_post_copy_are_found() {
                     failures,
                     kinds,
                     cancellations,
+                    teardowns: (mistake == Mistake::TeardownWithOldStatus).into(),
                     ..POST_COPY
                 };
                 let result = explore([Pair::new(Setup::Equal, &limits, Some(mistake))]);

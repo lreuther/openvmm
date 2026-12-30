@@ -113,6 +113,7 @@ use openvmm_defs::config::VpciDeviceConfig;
 use openvmm_defs::config::Vtl2BaseAddressType;
 use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
+use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::rpc::PcieRemovalMode;
 use openvmm_defs::rpc::VmRpc;
 use openvmm_defs::worker::GuestRamSource;
@@ -665,6 +666,9 @@ impl PcieRemoval {
         }
     }
 }
+
+/// How long the VM worker can take to say whether its VM can be removed.
+const TEARDOWN_ANSWER: Duration = Duration::from_secs(10);
 
 const PCIE_REMOVAL_RETENTION: Duration = Duration::from_secs(600);
 const MAX_PCIE_REMOVALS: usize = 1024;
@@ -1430,7 +1434,8 @@ impl VmService {
             .map_err(migration::CallError::from)?;
         let request = migration::parse_start(request, settings, &self.registry)?;
         let id = request.migration_id.clone();
-        let attempt = migration::Attempt::new(id, role, self.openings.clone());
+        let post_copy = request.readiness.not_ready_action == NotReadyAction::PostCopy;
+        let attempt = migration::Attempt::new(id, role, post_copy, self.openings.clone());
         controller
             .call(VmControllerRpc::StartMigration, Box::new(request))
             .await
@@ -2297,7 +2302,21 @@ impl VmService {
 
     async fn teardown_vm(&mut self) -> anyhow::Result<()> {
         if let Some(attempt) = &self.attempt {
-            attempt.lock().check_teardown()?;
+            let asks_worker = attempt.lock().worker_decides_about_teardown();
+            if let (true, Some(controller)) = (asks_worker, &self.vm_controller) {
+                let answer = controller.call(VmControllerRpc::PrepareTeardown, ());
+                let mut limit = mesh::CancelContext::new().with_timeout(TEARDOWN_ANSWER);
+                let error = match limit.until_cancelled(answer).await {
+                    Ok(Ok(Ok(()))) => None,
+                    // The worker does not exist any more.
+                    Ok(Err(_)) => None,
+                    Ok(Ok(Err(error))) => Some(Some(error)),
+                    Err(_) => Some(None),
+                };
+                if let Some(error) = error {
+                    return Err(attempt.lock().teardown_error(error).into());
+                }
+            }
         }
         // A FinalizeMigration that stops the VM can be pending. Both calls
         // complete then.
