@@ -77,8 +77,13 @@ async fn end_of_the_blackout_is_reported_once() {
         events.last(),
         Some(&TransferEnded(TransferResult::Succeeded))
     );
-    source.resume().await.unwrap();
+    // Afterwards, a wrong client cannot run the VM on this node, too.
+    let error = source.resume().await.unwrap_err();
+    assert_eq!(error.reason, MigrationErrorReason::ActionNotAccepted);
+    assert_eq!(error.message, "the VM ran on the destination");
+    drop(source.owner.take());
     let events = source.events().await;
+    assert_eq!(source.units.lock().running, [false; 3]);
     let reports = events
         .iter()
         .filter(|event| matches!(event, PeerBlackoutEnded { .. }));

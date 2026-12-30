@@ -749,6 +749,8 @@ pub(super) struct Attempt {
     vm_is_gone: bool,
     /// The VM could not run on this node.
     resume_failed: bool,
+    /// The destination has reported this to the source.
+    ran_on_destination: bool,
     /// Why the VM does not run on the source, after the latest try.
     return_error: Option<MigrationError>,
     /// The worker did not stop. This process is not usable any more.
@@ -789,6 +791,7 @@ impl Attempt {
             ended_by: None,
             vm_is_gone: false,
             resume_failed: false,
+            ran_on_destination: false,
             return_error: None,
             stop_error: None,
             post_copy_start: None,
@@ -991,8 +994,11 @@ impl Attempt {
         let pending = self.status.pending_action() != Action::Unspecified;
         let actions: &[Action] = match (self.role, self.phase()) {
             _ if pending => &[],
-            // The VM has run on the destination.
-            (Role::Source, Phase::AwaitingFinalize) if self.pages_are_lost() => &[Action::Stop],
+            (Role::Source, Phase::AwaitingFinalize)
+                if self.ran_on_destination || self.pages_are_lost() =>
+            {
+                &[Action::Stop]
+            }
             (_, Phase::AwaitingFinalize) => &[Action::Resume, Action::Stop],
             (
                 Role::Destination,
@@ -1288,6 +1294,7 @@ impl Attempt {
                 return is_destination.then_some(VmChange::Continues { running });
             }
             MigrationEventKind::PeerBlackoutEnded { time: blackout } => {
+                self.ran_on_destination = true;
                 self.set_blackout_time(blackout);
                 self.vm_runs_on_destination();
                 Kind::PeerBlackoutEnded
@@ -2159,6 +2166,7 @@ mod tests {
         });
         // The VM runs on the destination.
         let mut source = source_waits(succeeded());
+        source.check_accepts(Action::Resume).unwrap();
         assert_eq!(
             source.apply(update(Event::PeerBlackoutEnded { time })),
             None
@@ -2167,6 +2175,9 @@ mod tests {
         assert!(!source.status.vm_has_run);
         assert_eq!(source.phase(), Phase::AwaitingFinalize);
         assert_eq!(kinds(&source).last(), Some(&Kind::PeerBlackoutEnded));
+        // From now on, this node cannot run it.
+        source.check_accepts(Action::Resume).unwrap_err();
+        source.check_accepts(Action::Stop).unwrap();
         // The VM runs on this node.
         let running = true;
         let ended = update(Event::BlackoutEnded { running, time });

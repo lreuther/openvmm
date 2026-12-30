@@ -297,9 +297,15 @@ impl Source {
         }
     }
 
-    /// Whether the client may continue the VM on this node.
+    /// Whether the client may continue the VM on this node. Never after the destination has said
+    /// that the VM ran there. Without this message, only the client can find out.
     pub fn accepts_resume(&self) -> bool {
-        self.state == State::Waiting && self.result != Some(Outcome::Lost)
+        self.state == State::Waiting && !self.ran_on_destination
+    }
+
+    /// Whether the VM ran on the destination, as far as this node knows.
+    pub fn ran_on_destination(&self) -> bool {
+        self.ran_on_destination
     }
 
     /// Whether the VM can run on the destination before all of its memory has arrived.
@@ -425,6 +431,7 @@ impl Source {
                 (State::Waiting, vec![Action::Abort, self.fail()])
             }
             (State::Waiting, Event::Peer(FromDestination::BlackoutEnded)) => {
+                self.ran_on_destination = true;
                 (State::Waiting, vec![Action::ReportPeerBlackoutEnded])
             }
             (State::Waiting, Event::Resume) => {
