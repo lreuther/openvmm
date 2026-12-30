@@ -441,11 +441,14 @@ If the blackout takes longer than you expect:
 | In the blackout: for the stop, the save, the restore, and the start of a device, and for the release and the opening of a resource | None |
 | For the decision of the client | None |
 
-An operation without a limit always ends before the attempt does. Otherwise, nobody would know
+An operation without a limit ends before the attempt does. Otherwise, nobody would know
 whether it had an effect, for example whether a disk is still open. If it needs longer than
 `step_ms` or 5 seconds, the log contains the warning `an operation needs much time` with the
 operation, the device or the resource, and the elapsed time. The warnings repeat in growing
 intervals, and `a slow operation has ended` follows at the end.
+
+The only exception is a destination that has failed: after `step_ms`, or after 5 seconds for
+the stop of a device, it reports [what it could not close](#process-modes).
 
 **Decide yourself how long you wait.** `CancelMigration` ends the transfer. If an operation of the
 source only waits for the current requests to a disk, the VM continues at once. Otherwise, the
@@ -522,6 +525,16 @@ is not resolved.
 | `--rpc --multi-process` | The client receives the end of the migration | OpenVMM ends the worker process, and `STOP` succeeds |
 
 Use `--multi-process` in production.
+
+**After a failure, the destination stops the VM and closes its resources.** Accesses to
+memory that will never arrive fail, so that no device waits for them. If a device or a
+resource does not end, the destination reports the failure and lists what is left in
+`unresolved_resources`. The VM worker then has 30 seconds to end. Afterwards:
+
+- With `--multi-process`, OpenVMM ends the worker process. The list is empty when the
+  process has ended.
+- With `--rpc`, only the end of the OpenVMM process closes everything. `worker_state` is
+  `UNKNOWN`, and the process is not usable any more.
 
 OpenVMM asks the worker process to end. A process that is completely blocked
 cannot react, so `STOP` fails after 2.5 minutes. Then end OpenVMM and the worker

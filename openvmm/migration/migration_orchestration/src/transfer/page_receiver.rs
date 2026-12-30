@@ -282,22 +282,20 @@ impl PageReceiver {
     }
 
     /// The missing pages will never arrive. The result completes when nobody waits for
-    /// them any more, also if it is an error.
-    pub fn give_up(&self) -> mesh::OneshotReceiver<()> {
+    /// them any more. After an error, somebody can still wait.
+    pub fn give_up(&self) -> mesh::OneshotReceiver<Result<(), MissingPagesError>> {
         let (send, done) = mesh::oneshot();
         let pages = self.shared.pages.clone();
         // This can take long, and must not depend on anything else.
         let thread = std::thread::Builder::new().name("migration-give-up".into());
-        let started = thread.spawn(move || {
-            pages.give_up();
-            send.send(());
-        });
+        let started = thread.spawn(move || send.send(pages.give_up()));
         if let Err(error) = started {
             tracing::error!(
                 error = &error as &dyn std::error::Error,
                 "no thread for lost guest memory"
             );
-            self.shared.pages.give_up();
+            // The end of the receiver reports that this failed.
+            let _ = self.shared.pages.give_up();
         }
         done
     }

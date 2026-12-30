@@ -82,8 +82,8 @@ pub trait MissingPages: Send + Sync {
         content: &[u8],
     ) -> Result<InstalledPages, MissingPagesError>;
     /// The missing pages will never arrive. From now on, all accesses to them fail. This
-    /// blocks until nobody waits for them any more.
-    fn give_up(&self);
+    /// blocks until nobody waits for them any more. After an error, somebody can still wait.
+    fn give_up(&self) -> Result<(), MissingPagesError>;
 }
 
 /// What an installation did.

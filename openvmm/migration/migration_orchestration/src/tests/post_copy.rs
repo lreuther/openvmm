@@ -6,10 +6,15 @@
 //! The memory of the destination is the one of a real VM: an access to a missing page
 //! waits, and the test sees its real content.
 
+use super::simulation::ResourceOperation;
+use super::simulation::Storage;
+use super::simulation::resource_name;
 use super::*;
+use crate::protocol::EXTERNAL_RESOURCES;
 use crate::protocol::MAX_CONTENT_HEADER;
 use crate::protocol::POST_COPY;
 use crate::protocol::ResidencyMapComplete;
+use crate::protocol::ResourceDescription;
 use crate::protocol::decode_memory;
 use crate::protocol::decode_request;
 use crate::protocol::encode_map_block;
@@ -417,6 +422,7 @@ fn duplex(channel: Channel) -> Duplex {
 /// A destination whose source is the test.
 struct Destination {
     node: Node,
+    storage: Arc<Storage>,
     peer: Peer,
     memory: Duplex,
     request: Duplex,
@@ -439,7 +445,16 @@ impl Destination {
             memory.write(page * 4096, content(page * 4096));
         }
         let (described, _) = vm.build(Role::Source, &memory);
-        let description = VmDescription::new(&described, settings, vec![POST_COPY]);
+        let mut features = vec![POST_COPY];
+        if vm.storage.len() != 0 {
+            features.push(EXTERNAL_RESOURCES);
+        }
+        let mut description = VmDescription::new(&described, settings, features);
+        let resources = (0..vm.storage.len()).map(|index| ResourceDescription {
+            name: resource_name(index),
+            properties: vec![("index".into(), index.to_string())],
+        });
+        description.resources = resources.collect();
         let mut peer = Peer::connect(peer.start, memory.guest_memory().clone()).await;
         let data = set_up_as_source(&peer.session, &mut peer.channels, description);
         let DataChannels {
@@ -450,6 +465,7 @@ impl Destination {
         let pages = pages.unwrap();
         Self {
             node,
+            storage: vm.storage.clone(),
             peer,
             memory: duplex(memory),
             request: duplex(pages.request),
@@ -552,9 +568,14 @@ impl Destination {
     }
 
     async fn hand_over(&self) {
+        let resources = 0..self.storage.len();
+        for index in resources.clone() {
+            self.storage.change(index, |stored| stored.owner = None);
+        }
         self.send(ControlMessage::OwnershipTransferReady(
             OwnershipTransferReady {
                 running: true,
+                fingerprints: resources.map(|_| vec![0]).collect(),
                 ..Default::default()
             },
         ))
@@ -683,6 +704,75 @@ async fn loss_of_pages_ends_the_vm() {
             memory.read_plain::<u64>(page * 4096).unwrap_err();
         }
     }
+}
+
+/// After a loss, an access to a lost page fails first. The I/O of the VM ends next. Only then the
+/// resource is closed, and the client learns of the failure. Another VM can use it afterwards.
+#[async_test]
+async fn lost_vm_leaves_its_resources_to_another_one() {
+    let io = Arc::new(Gate::default());
+    let mut vm = VmBuilder {
+        storage: Storage::new(1),
+        ..vm()
+    };
+    let held = Behavior::Block(io.clone());
+    let held = (Role::Destination, 0, ResourceOperation::Complete, held);
+    vm.resource_behaviors.push(held);
+    let mut destination = Destination::new(&vm, |_| {}).await;
+    destination.send_content(&vm.ram, &[5..6, 700..800]).await;
+    destination.hand_over().await;
+    destination.resume();
+    destination
+        .receive(MessageType::DESTINATION_BLACKOUT_ENDED)
+        .await;
+    // For example a device.
+    let memory = destination.node.memory.guest_memory().clone();
+    let access = std::thread::spawn(move || memory.read_plain::<u64>(5 * 4096));
+    assert_eq!(destination.request().await, [5]);
+
+    let Destination { mut node, peer, .. } = destination;
+    peer.session.abort(&crate::session::cancelled(Role::Source));
+    // This does not wait for the I/O.
+    access.join().unwrap().unwrap_err();
+    let mut limit = CancelContext::new().with_timeout(Duration::from_millis(100));
+    let end = async { while !matches!(node.events.next().await, Some(TransferEnded(_))) {} };
+    limit.until_cancelled(end).await.unwrap_err();
+    assert_eq!(vm.storage.owners(), [Some(Role::Destination)]);
+
+    io.open();
+    let events = node.events().await;
+    let [
+        ..,
+        TransferEnded(TransferResult::Ended(error)),
+        WorkerEnds {
+            processors_ran: true,
+        },
+    ] = events.as_slice()
+    else {
+        panic!("unexpected events: {events:?}");
+    };
+    assert_eq!(error.reason, MigrationErrorReason::PagesLost);
+    assert_eq!(vm.storage.owners(), [None]);
+    {
+        let state = node.units.lock();
+        assert_eq!(state.running, [false; 3]);
+        let expected = [
+            ResourceOperation::Complete,
+            ResourceOperation::Flush,
+            ResourceOperation::Release,
+        ];
+        let expected = expected.map(|operation| (0, operation));
+        assert!(state.resource_log.ends_with(&expected));
+    }
+
+    // The client boots the VM again. It can also migrate.
+    vm.storage
+        .change(0, |stored| stored.owner = Some(Role::Source));
+    vm.resource_behaviors.clear();
+    let nodes = Nodes::start(&vm);
+    nodes.destination.resume().await.unwrap();
+    assert_eq!(nodes.destination.returned().await, Some(true));
+    assert_eq!(vm.storage.owners(), [Some(Role::Destination)]);
 }
 
 /// Only the destination knows whether it is too late.

@@ -1179,6 +1179,10 @@ mod view_tests {
         MemoryRange::from_4k_gpn_range(page..page + 1)
     }
 
+    fn block(page: u64) -> Block {
+        Block::containing(page * PAGE_SIZE)
+    }
+
     impl Test {
         /// All pages contain an old number, except for the last one, which nobody has
         /// written.
@@ -1364,19 +1368,21 @@ mod view_tests {
             test.list(0..COUNT as usize);
             test.missing.activate().unwrap();
             let start = Barrier::new(6);
-            let ended = AtomicUsize::new(0);
+            // The page that each reader accesses now, or `COUNT`.
+            let current = [const { AtomicU64::new(0) }; 4];
             let missing = Mutex::new(Some(test.missing));
             let guest = &test.guest;
             let read = |page| guest.read_plain::<u64>(page * PAGE_SIZE);
-            let late = std::thread::scope(|scope| {
-                for reader in 0..4 {
-                    let (start, ended) = (&start, &ended);
+            let stranded = std::thread::scope(|scope| {
+                for (reader, current) in (0..).zip(&current) {
+                    let start = &start;
                     scope.spawn(move || {
                         start.wait();
                         for page in (reader..COUNT).step_by(3) {
+                            current.store(page, Ordering::Relaxed);
                             assert_ne!(read(page).ok(), Some(OLD_CONTENT));
                         }
-                        ended.fetch_add(1, Ordering::Relaxed);
+                        current.store(COUNT, Ordering::Relaxed);
                     });
                 }
                 let missing_pages = missing.lock().take().unwrap();
@@ -1395,16 +1401,26 @@ mod view_tests {
                     std::thread::sleep(Duration::from_micros(round * 7));
                     missing_pages.give_up(|| ()).unwrap();
                 });
+                // Each access must end before the drop, which would end the waits that nobody else
+                // has ended.
                 let time = Instant::now();
-                while ended.load(Ordering::Relaxed) != 4 && time.elapsed() < LIMIT {
+                let stranded = || {
+                    let pages = current.iter().map(|page| page.load(Ordering::Relaxed));
+                    pages.filter(|&page| page != COUNT).collect::<Vec<_>>()
+                };
+                while !stranded().is_empty() && time.elapsed() < LIMIT {
                     std::thread::yield_now();
                 }
-                let late = 4 - ended.load(Ordering::Relaxed);
-                // Ends the waits that nobody else has ended.
+                let states = stranded().into_iter().map(|page| {
+                    let word = missing_pages.core.states.missing(self::block(page), 0);
+                    (page, word & (1 << page) != 0)
+                });
+                let states = states.collect::<Vec<_>>();
                 drop(missing_pages);
-                late
+                states
             });
-            assert_eq!(late, 0, "accesses did not end in round {round}");
+            let text = "accesses to these pages, which are missing or not, did not end";
+            assert_eq!(stranded, [], "round {round}: {text}");
             // Afterwards, nobody handles the faults any more.
             let (send, recv) = std::sync::mpsc::channel();
             let guest = test.guest.clone();
@@ -1482,7 +1498,11 @@ mod view_tests {
         });
     }
 
-    const LIMIT: Duration = Duration::from_secs(1);
+    /// An access that takes longer than this never ends by itself.
+    ///
+    /// Linux writes a message for each access to a lost page. On a slow console, one of the
+    /// threads writes the messages of all processes, which can take seconds.
+    const LIMIT: Duration = Duration::from_secs(30);
     /// What [`Test`] writes before the activation.
     const OLD_CONTENT: u64 = 1;
 

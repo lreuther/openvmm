@@ -27,6 +27,8 @@ use mesh::CancelContext;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
+use openvmm_defs::migration::ResourceState;
+use openvmm_defs::migration::UnresolvedResource;
 use parking_lot::Mutex;
 use std::ops::Range;
 use std::time::Duration;
@@ -38,6 +40,9 @@ use vmcore::migration::PhaseCompletion;
 use vmcore::migration::PhaseCompletionReport;
 use vmcore::migration::ResourceFingerprint;
 use vmcore::migration::ResourceProperties;
+
+/// How long the units of a VM that has failed can take to stop. Nothing else is in progress then.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long the source waits for cached writes while the VM runs. The rest follows in the
 /// blackout.
@@ -53,6 +58,8 @@ pub(super) struct Resource {
 struct State {
     /// This node can use the resource.
     open: bool,
+    /// Somebody opens the resource for this node.
+    opening: bool,
     /// What this node must find when it opens the resource. Not known before the last owner
     /// has closed it.
     expected: Option<ExpectedContent>,
@@ -77,6 +84,7 @@ impl Resource {
             resource: futures::lock::Mutex::new(Some(resource)),
             state: Mutex::new(State {
                 open,
+                opening: false,
                 expected: None,
                 properties: Default::default(),
                 changed_memory: Vec::new(),
@@ -135,9 +143,21 @@ impl Resource {
         let mut resource = self.get().await;
         let expected = self.state.lock().expected.clone();
         let expected = expected.expect("its last owner has closed it");
-        resource.acquire_ownership(&expected).await?;
-        self.state.lock().open = true;
-        Ok(())
+        self.state.lock().opening = true;
+        let opened = resource.acquire_ownership(&expected).await;
+        let mut state = self.state.lock();
+        state.opening = false;
+        state.open = opened.is_ok();
+        opened
+    }
+
+    /// Returns whether this node can still use the resource, although no unit needs it.
+    fn unresolved(&self) -> Option<ResourceState> {
+        match &*self.state.lock() {
+            State { opening: true, .. } => Some(ResourceState::Acquiring),
+            State { open: true, .. } => Some(ResourceState::InUse),
+            _ => None,
+        }
     }
 
     /// Ends the use by this attempt.
@@ -453,19 +473,43 @@ impl DestinationTasks<'_> {
         join_all(self.tasks.resources.iter().map(Resource::give_back)).await;
     }
 
-    /// Closes all resources, after all units have stopped. Returns the ones that can still be in
-    /// use, for example because a write does not end. The other node must not use them.
-    pub async fn close_resources(&self, units_stopped: bool) -> Vec<Item> {
-        let limit = self.tasks.session.timeouts().step;
-        let close = self.tasks.for_all("close", |resource| {
-            limited(limit, async move {
-                if resource.is_open() {
-                    anyhow::ensure!(units_stopped, "a state unit does not stop");
-                    resource.close().await;
-                }
-                Ok(())
-            })
+    /// After [`Self::end`], waits until all units have stopped, and then closes all resources.
+    ///
+    /// Returns what can still be in use after the time limits, for example because a write does
+    /// not end. The other node must not use this before the process of this node has ended.
+    pub async fn clean_up(&self) -> Vec<UnresolvedResource> {
+        let tasks = &self.tasks;
+        let limit = tasks.session.timeouts().step;
+        // An operation that has started must end first, because it can open a resource.
+        let ended = Tasks::within(limit, all_open(&tasks.transfer_ended)).await;
+        let stopped = all_open(&tasks.stopped);
+        let units_stopped = ended && Tasks::within(STOP_LIMIT, stopped).await;
+        let unresolved = |index: usize, state| UnresolvedResource {
+            name: tasks.activities[index].0.clone(),
+            state,
+        };
+        // The other units only wait for these.
+        let unit_ended = match ended {
+            true => &tasks.stopped,
+            false => &tasks.transfer_ended,
+        };
+        let units = tasks.units().filter(|&unit| !unit_ended[unit].is_open());
+        let units = units.map(|unit| unresolved(unit, ResourceState::Unknown));
+        let mut result = units.collect::<Vec<_>>();
+        let resources = tasks.resources().map(async |index| {
+            let (name, resource) = tasks.resource(index);
+            if !units_stopped {
+                return resource.unresolved().map(|state| unresolved(index, state));
+            }
+            if !resource.is_open() {
+                return None;
+            }
+            *tasks.activities[index].1.lock() = "closes";
+            let close = tasks.until_end("close at the end", name, resource.close());
+            let closed = Tasks::within(limit, close).await;
+            (!closed).then(|| unresolved(index, ResourceState::Closing))
         });
-        close.await
+        result.extend(join_all(resources).await.into_iter().flatten());
+        result
     }
 }

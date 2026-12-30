@@ -247,9 +247,12 @@ impl VmController {
             Halt(HaltReason),
             Migration(MigrationReport),
             Resumed(Result<Result<(), MigrationError>, RpcError>),
+            WorkerIsLate(Duration),
         }
 
         let mut quit = false;
+        // How long the worker did not end by itself.
+        let mut late = None;
         let mut rpc_closed = false;
         // The guest halted during a migration that has ended now.
         let mut deferred_halt = None;
@@ -272,6 +275,15 @@ impl VmController {
                     .flatten()
                     .map(Event::VncWorker);
                 let halt = (&mut notify_recv).map(Event::Halt);
+                let end = self.migration.as_ref().and_then(|m| m.expected_end());
+                let worker_is_late = pin!(async {
+                    let Some((start, limit)) = end else {
+                        return std::future::pending().await;
+                    };
+                    let rest = limit.saturating_sub(start.elapsed());
+                    CancelContext::new().with_timeout(rest).cancelled().await;
+                    Event::WorkerIsLate(limit)
+                });
                 let (events, resume) = match &mut self.migration {
                     Some(migration) => (Some(&mut migration.reports), migration.resume.as_mut()),
                     None => (None, None),
@@ -293,6 +305,7 @@ impl VmController {
                     halt,
                     events,
                     resume.into_stream(),
+                    worker_is_late.into_stream(),
                 )
                     .merge()
                     .next()
@@ -318,6 +331,11 @@ impl VmController {
                 }
                 Event::Migration(report) => {
                     deferred_halt = self.handle_migration_report(report, &event_send);
+                }
+                Event::WorkerIsLate(limit) => {
+                    tracing::error!(?limit, "the VM is lost, but its worker does not end");
+                    late = Some(limit);
+                    break;
                 }
                 Event::Resumed(result) => {
                     // The reports that precede this say whether the VM ran.
@@ -464,7 +482,7 @@ impl VmController {
         // Ensure all workers are cleaned up before shutting down the mesh.
         self.vm_worker.stop();
         if let Some(limits) = self.stop_limits.take() {
-            if let Err(error) = self.stop_worker_in_time(&limits).await {
+            if let Err(error) = self.stop_worker_in_time(&limits, late).await {
                 tracing::error!(
                     error = &error as &dyn std::error::Error,
                     "VM worker did not stop"
@@ -475,7 +493,13 @@ impl VmController {
                 // This ends the process on Windows.
                 return;
             }
-            self.finish_migration(&event_send, None).await;
+            let error = late.map(|_| "ended by OpenVMM, because it did not end by itself");
+            let item = error.map(|error| MigrationErrorItem::new("VM worker", error));
+            self.finish_migration(&event_send, item).await;
+            if let Some(error) = error {
+                let error = Some(error.into());
+                event_send.send(VmControllerEvent::WorkerStopped { error });
+            }
         } else if let Err(err) = self.vm_worker.join().await {
             tracing::error!(
                 error = err.as_ref() as &dyn std::error::Error,
@@ -504,19 +528,32 @@ impl VmController {
         }
 
         self.mesh.shutdown().await;
+        if self.vm_process.is_some() {
+            event_send.send(VmControllerEvent::Migration(MigrationUpdate::ProcessEnded));
+        }
     }
 
     /// Waits until the VM worker stopped, and lets its process crash if that
-    /// takes too long.
-    async fn stop_worker_in_time(&mut self, limits: &StopLimits) -> Result<(), MigrationError> {
+    /// takes too long. `late`: how long the worker did not end already.
+    async fn stop_worker_in_time(
+        &mut self,
+        limits: &StopLimits,
+        late: Option<Duration>,
+    ) -> Result<(), MigrationError> {
         let mut error = MigrationError::new(
             MigrationErrorReason::WorkerNotStopped,
             self.migration.as_ref().map(|migration| migration.role()),
             "the VM worker did not stop",
         );
-        for (step, timeout) in [
-            ("stop", limits.stop),
-            ("end of the process", limits.end_of_process),
+        let stop = late.unwrap_or(limits.stop);
+        let rest = late.map_or(stop, |_| Duration::ZERO);
+        for (step, limit, rest) in [
+            ("stop", stop, rest),
+            (
+                "end of the process",
+                limits.end_of_process,
+                limits.end_of_process,
+            ),
         ] {
             if step != "stop" {
                 let Some(pid) = self.vm_process else { break };
@@ -524,7 +561,7 @@ impl VmController {
                 self.mesh.crash(pid);
             }
             let join = CancelContext::new()
-                .with_timeout(timeout)
+                .with_timeout(rest)
                 .until_cancelled(self.vm_worker.join())
                 .await;
             if let Ok(result) = join {
@@ -538,7 +575,7 @@ impl VmController {
             }
             error = error.with(MigrationErrorItem::new(
                 step,
-                format_args!("not complete after {timeout:?}"),
+                format_args!("not complete after {limit:?}"),
             ));
         }
         Err(error)
@@ -584,7 +621,10 @@ impl VmController {
         event_send: &mesh::Sender<VmControllerEvent>,
     ) -> Option<HaltReason> {
         let step = match &report {
-            MigrationReport::Event(event) => self.migration.as_mut()?.event(&event.kind),
+            MigrationReport::Event(event) => {
+                let limits = self.stop_limits.as_ref().expect("set for the attempt");
+                self.migration.as_mut()?.event(&event.kind, limits)
+            }
             MigrationReport::ProcessorsCanStart(_) => Step::None,
         };
         forward(report, event_send);

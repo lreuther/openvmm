@@ -25,9 +25,11 @@ use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MissingPages;
 use openvmm_defs::migration::NotReadyAction;
 use openvmm_defs::migration::ReadinessPolicy;
+use openvmm_defs::migration::ResourceState;
 use openvmm_defs::migration::ReturnResult;
 use openvmm_defs::migration::StartMigration;
 use openvmm_defs::migration::TransferResult;
+use openvmm_defs::migration::UnresolvedResource;
 use openvmm_defs::migration::VmSettings;
 use openvmm_ttrpc_vmservice as vmservice;
 use parking_lot::Mutex;
@@ -39,7 +41,7 @@ use vmservice::MigrationEventKind as Kind;
 use vmservice::MigrationFinalizeAction as Action;
 use vmservice::MigrationPhase as Phase;
 use vmservice::MigrationRecoveryState as Recovery;
-use vmservice::MigrationResourceState as ResourceState;
+use vmservice::MigrationResourceState as ApiResourceState;
 use vmservice::MigrationResult as Outcome;
 use vmservice::MigrationVmExecution as Execution;
 use vmservice::MigrationWorkerState as WorkerState;
@@ -734,6 +736,8 @@ pub(super) struct Attempt {
     status: vmservice::MigrationStatus,
     /// What this process opens for the worker. This can outlive the worker.
     openings: Openings,
+    /// What the worker could not close after a failure.
+    not_closed: Vec<UnresolvedResource>,
     events: Vec<vmservice::MigrationEvent>,
     /// The worker was asked to run the VM, and the result is unknown.
     resuming: bool,
@@ -770,6 +774,7 @@ impl Attempt {
         let mut attempt = Self {
             role,
             openings,
+            not_closed: Vec::new(),
             status: vmservice::MigrationStatus {
                 migration_id: id,
                 phase: Phase::Setup as i32,
@@ -812,11 +817,26 @@ impl Attempt {
     /// Returns what this node can still use, although the attempt does not need it any more, or
     /// does not have it yet.
     fn unresolved_resources(&self) -> Vec<vmservice::MigrationUnresolvedResource> {
-        let openings = self.openings.names().into_iter();
-        let resources = openings.map(|name| vmservice::MigrationUnresolvedResource {
+        let openings = self.openings.names();
+        let not_closed = self.not_closed.iter();
+        let not_closed = not_closed
+            .filter(|resource| !openings.contains(&resource.name))
+            .map(|resource| {
+                let state = match resource.state {
+                    ResourceState::Acquiring => ApiResourceState::Acquiring,
+                    ResourceState::InUse => ApiResourceState::InUse,
+                    ResourceState::Closing => ApiResourceState::Closing,
+                    ResourceState::Unknown => ApiResourceState::Unknown,
+                };
+                (resource.name.clone(), state)
+            });
+        let openings = openings.iter();
+        let openings = openings.map(|name| (name.clone(), ApiResourceState::Acquiring));
+        let resources = openings.chain(not_closed);
+        let resources = resources.map(|(name, state)| vmservice::MigrationUnresolvedResource {
             node: node(self.role) as i32,
             name,
-            state: ResourceState::Acquiring as i32,
+            state: state as i32,
         });
         resources.collect()
     }
@@ -1116,6 +1136,11 @@ impl Attempt {
             self.stop_failed(error);
             return None;
         }
+        if let MigrationUpdate::ProcessEnded = update {
+            // The operating system has closed everything.
+            self.not_closed.clear();
+            return None;
+        }
         if self.is_ended() {
             return None;
         }
@@ -1143,7 +1168,9 @@ impl Attempt {
                 self.set_actions();
             }
             MigrationUpdate::WorkerEnded(item) => self.worker_ended(item),
-            MigrationUpdate::StopFailed(_) => unreachable!("handled above"),
+            MigrationUpdate::StopFailed(_) | MigrationUpdate::ProcessEnded => {
+                unreachable!("handled above")
+            }
         }
         None
     }
@@ -1219,6 +1246,11 @@ impl Attempt {
                 Kind::OwnershipTransferReady
             }
             MigrationEventKind::ReturnEnded(result) => return self.return_ended(result),
+            // The end of the transfer follows, and describes the reason.
+            MigrationEventKind::NotClosed(resources) => {
+                self.not_closed = resources;
+                return None;
+            }
             MigrationEventKind::TransferEnded(result) => {
                 let failed = matches!(result, TransferResult::Ended(_));
                 if failed && self.role == Role::Destination {
@@ -1388,6 +1420,10 @@ impl Attempt {
     fn worker_ended(&mut self, item: Option<Item>) {
         let time = SystemTime::now().into();
         self.vm_is_gone = true;
+        // An operation can still be in progress in its process.
+        for resource in &mut self.not_closed {
+            resource.state = ResourceState::Unknown;
+        }
         if self.can_run_on_source() {
             self.set_execution(Execution::Unknown);
         }
@@ -2641,7 +2677,7 @@ mod tests {
                 false => vec![vmservice::MigrationUnresolvedResource {
                     node: vmservice::MigrationNode::Destination as i32,
                     name: "scsi0/1".into(),
-                    state: ResourceState::Acquiring as i32,
+                    state: ApiResourceState::Acquiring as i32,
                 }],
             };
             assert_eq!(attempt.status().unresolved_resources, unresolved);
@@ -2658,6 +2694,65 @@ mod tests {
                 let details = decode_details(&error.status());
                 assert_eq!(details.unresolved_resources, unresolved);
             }
+        }
+    }
+
+    /// The destination cannot close a disk after a failure.
+    #[test]
+    fn incomplete_cleanup_is_not_hidden() {
+        let resource = |name: &str, state| UnresolvedResource {
+            name: name.into(),
+            state,
+        };
+        let not_closed = Event::NotClosed(vec![
+            resource("disk 0", ResourceState::Closing),
+            resource("disk 1", ResourceState::InUse),
+        ]);
+        let states = |attempt: &Attempt| {
+            let resources = attempt.status().unresolved_resources;
+            let states = resources.iter().map(|r| (r.name.clone(), r.state()));
+            states.collect::<Vec<_>>()
+        };
+        let expected = |states: [ApiResourceState; 2]| {
+            let names = ["disk 0".to_string(), "disk 1".to_string()];
+            names.into_iter().zip(states).collect::<Vec<_>>()
+        };
+        for cancelled in [false, true] {
+            let mut attempt = attempt(Role::Destination, [update(Event::SetupDone)]);
+            let (send, reply) = mesh::oneshot();
+            if cancelled {
+                assert!(attempt.cancel(send));
+            } else {
+                attempt.resume(send);
+                attempt.apply(MigrationUpdate::Resuming);
+            }
+            attempt.apply(update(not_closed.clone()));
+            attempt.apply(ended(Reason::SaveFailed, None));
+            let expected_states = [ApiResourceState::Closing, ApiResourceState::InUse];
+            assert_eq!(states(&attempt), expected(expected_states));
+            let error = futures::executor::block_on(reply).unwrap().unwrap_err();
+            let error = error.downcast_ref::<CallError>().unwrap();
+            assert_eq!(
+                error.error.reason,
+                match cancelled {
+                    true => Reason::ReleaseFailed,
+                    false => Reason::SaveFailed,
+                }
+            );
+            let details = decode_details(&error.status());
+            assert_eq!(details.unresolved_resources.len(), 2);
+            assert_eq!(details.vm_execution(), Execution::NeverRan);
+
+            // The end of the worker is no proof, but the end of its process is.
+            attempt.apply(MigrationUpdate::WorkerEnded(None));
+            let unknown = [ApiResourceState::Unknown; 2];
+            assert_eq!(states(&attempt), expected(unknown));
+            attempt.check_released().unwrap_err();
+            attempt.apply(MigrationUpdate::ProcessEnded);
+            assert_eq!(states(&attempt), []);
+            attempt.check_released().unwrap();
+            let expected = vmservice::MigrationErrorReason::SaveFailed;
+            assert_eq!(reason(&attempt), Some(expected));
         }
     }
 

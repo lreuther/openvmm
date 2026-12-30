@@ -17,6 +17,8 @@ use super::simulation::resource_name;
 use super::simulation::unit_name;
 use super::*;
 use crate::gate::Gate;
+use openvmm_defs::migration::ResourceState;
+use openvmm_defs::migration::UnresolvedResource;
 use std::sync::atomic::AtomicU32;
 use test_with_tracing::test;
 use vmcore::migration::MigrationContract;
@@ -321,7 +323,7 @@ async fn destination_waits_for_a_resource_that_opens(driver: DefaultDriver) {
         if fails {
             vm = vm.resource(Role::Destination, 1, Acquire, Behavior::Fail);
         }
-        let mut nodes = start(&vm);
+        let mut nodes = Nodes::start(&vm);
         nodes.source.transfer().await;
         nodes.destination.transfer().await;
         let client = nodes.destination.client.clone();
@@ -332,7 +334,7 @@ async fn destination_waits_for_a_resource_that_opens(driver: DefaultDriver) {
         }
         // The client removes the VM.
         drop(nodes.destination.owner.take());
-        timer.sleep(2 * STEP_LIMIT).await;
+        timer.sleep(Duration::from_millis(100)).await;
         assert!((&mut resume).now_or_never().is_none());
         assert_eq!(vm.storage.owners()[0], Some(Role::Destination));
         assert!(nodes.destination.events.try_recv().is_err());
@@ -394,13 +396,74 @@ async fn destination_does_not_report_an_open_resource() {
         .resource(Role::Destination, 1, Complete, never);
     let mut nodes = start(&vm);
     nodes.destination.transfer().await;
-    // The controller waits for the end of the worker.
-    let resume = nodes.destination.client.call(Call::Resume, ());
-    assert!(resume.await.is_err());
-    assert_eq!(nodes.destination.events().await, []);
-    let error = unusable(&nodes.destination).await;
-    let names = item_names(&error);
-    assert_eq!(names, [unit_name(2), resource_name(1)], "{error}");
+    // The error is the reason, and the event says that something is still in use.
+    let error = nodes.destination.resume().await.unwrap_err();
+    assert_eq!(item_names(&error), [unit_name(2)], "{error}");
+    let resource = |index, state| UnresolvedResource {
+        name: resource_name(index),
+        state,
+    };
+    assert_eq!(
+        nodes.destination.events().await,
+        [
+            NotClosed(vec![resource(1, ResourceState::Closing)]),
+            WorkerEnds {
+                processors_ran: true
+            }
+        ]
+    );
+    assert_eq!(unusable(&nodes.destination).await, error);
+    assert_eq!(vm.storage.owners(), [None, Some(Role::Destination)]);
+}
+
+/// An operation does not end after the VM was removed. Nobody may believe that everything is
+/// closed.
+#[async_test]
+async fn destination_does_not_hide_an_operation_that_hangs(driver: DefaultDriver) {
+    let never = || Behavior::Block(Arc::new(Gate::default()));
+    let unit = unit_name(2);
+    // The first resource is open.
+    let [open, other] = [0, 1].map(resource_name);
+    for (vm, activity, expected) in [
+        (
+            vm_with(2).with(2, Operation::Start, never()),
+            format!("{unit}: \"start\""),
+            vec![
+                (&unit, ResourceState::Unknown),
+                (&open, ResourceState::InUse),
+                (&other, ResourceState::InUse),
+            ],
+        ),
+        (
+            vm_with(2).resource(Role::Destination, 1, Acquire, never()),
+            format!("{other}: \"open\""),
+            vec![
+                (&open, ResourceState::InUse),
+                (&other, ResourceState::Acquiring),
+            ],
+        ),
+    ] {
+        let mut nodes = start(&vm);
+        nodes.destination.transfer().await;
+        let resume = nodes.destination.client.call(Call::Resume, ());
+        let mut timer = PolledTimer::new(&driver);
+        while !nodes.destination.inspect().await.contains(&activity) {
+            timer.sleep(Duration::from_millis(5)).await;
+        }
+        drop(nodes.destination.owner.take());
+        let events = nodes.destination.events().await;
+        let [.., NotClosed(unresolved), WorkerEnds { processors_ran }] = events.as_slice() else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(*processors_ran, expected[0].0 == &unit);
+        let mut states = unresolved
+            .iter()
+            .map(|r| (&r.name, r.state))
+            .collect::<Vec<_>>();
+        states.sort_by_key(|(name, _)| *name != &unit && *name != &open);
+        assert_eq!(states, expected);
+        resume.await.unwrap().unwrap_err();
+    }
 }
 
 /// The destination repeats the I/O that was in progress when the VM stopped. It can change its

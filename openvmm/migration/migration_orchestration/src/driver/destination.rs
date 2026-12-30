@@ -56,6 +56,7 @@ use crate::transfer::units::DestinationTasks;
 use crate::transfer::units::Report;
 use crate::vm::ClosableMemory;
 use crate::vm::ClosedMemory;
+use crate::vm::MissingPagesError;
 use crate::vm::Owner;
 use crate::vm::OwnerEvent;
 use crate::vm::OwnerRequest;
@@ -73,15 +74,16 @@ use openvmm_defs::migration::MigrationErrorItem;
 use openvmm_defs::migration::MigrationErrorReason;
 use openvmm_defs::migration::MigrationEventKind;
 use openvmm_defs::migration::MissingPages;
+use openvmm_defs::migration::ResourceState;
 use openvmm_defs::migration::StartMigrationParams;
 use openvmm_defs::migration::TransferResult;
+use openvmm_defs::migration::UnresolvedResource;
 use parking_lot::Mutex;
 use std::time::Duration;
 use vmcore::migration::MAX_FINGERPRINT;
 use vmcore::migration::ResourceFingerprint;
 
-/// How long the operations of the units can take after a failure. Afterwards,
-/// the VM ends anyway.
+/// How long the units can take to learn that the migration has succeeded.
 const UNITS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// After the loss of the connection, how long nothing is added to the memory until what arrived
@@ -149,7 +151,6 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         handover: Default::default(),
         blackout: Default::default(),
         error: Default::default(),
-        still_open: Default::default(),
     };
     let (reports, mut unit_reports) = mesh::channel();
     let session = &destination.session;
@@ -446,11 +447,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     tracing::warn!(pages, requested, "the missing pages will not arrive");
                     gave_up = Some(receiver.give_up());
                 }
-                DestinationAction::Finish(outcome) => {
-                    if destination.still_open.lock().is_empty() {
-                        destination.finish(outcome);
-                    }
-                }
+                DestinationAction::Finish(outcome) => destination.finish(outcome),
                 DestinationAction::Complete => {
                     tasks.migration_ended.open();
                     let tasks = &tasks;
@@ -493,45 +490,27 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
                     // Without this, no task did start.
                     let tasks_exist = units.is_none();
                     let tasks = &tasks;
-                    let still_open = &destination.still_open;
                     operations.start(async move {
+                        let mut unresolved = Vec::new();
                         if let Some(gave_up) = gave_up {
                             // Until then, a unit can wait for a page.
-                            let ended = CancelContext::new()
-                                .with_timeout(GIVE_UP_TIMEOUT)
-                                .until_cancelled(gave_up)
-                                .await;
-                            if ended.is_err() {
-                                tracing::error!("accesses to lost guest memory do not end");
-                            }
+                            unresolved.extend(waits_for_lost_memory(gave_up).await);
                         }
                         if tasks_exist {
-                            let ended = CancelContext::new()
-                                .with_timeout(UNITS_TIMEOUT)
-                                .until_cancelled(tasks.all_stopped())
-                                .await;
-                            if ended.is_err() {
-                                tracing::error!("a state unit does not answer any more");
-                            }
-                            *still_open.lock() = tasks.close_resources(ended.is_ok()).await;
+                            unresolved.extend(tasks.clean_up().await);
+                        }
+                        if !unresolved.is_empty() {
+                            tracing::error!(
+                                ?unresolved,
+                                "parts of the failed VM can still use its resources"
+                            );
+                            session.event(MigrationEventKind::NotClosed(unresolved));
                         }
                         Ok(Completed::Event(DestinationEvent::Closed))
                     });
                 }
                 DestinationAction::EndWorker => {
-                    let mut error = destination.error.get();
-                    let still_open = std::mem::take(&mut *destination.still_open.lock());
-                    if !still_open.is_empty() {
-                        // The other node must not use them. The controller learns of the end of
-                        // the attempt only from the end of the worker.
-                        session.disconnect_controller();
-                        drop(resume.take());
-                        error.items.extend(still_open);
-                        tracing::error!(
-                            error = &error as &dyn std::error::Error,
-                            "external resources can still be in use"
-                        );
-                    }
+                    let error = destination.error.get();
                     session.attempt_ended(MigrationEventKind::WorkerEnds {
                         processors_ran: tasks.processors_ran(),
                     });
@@ -565,6 +544,30 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
             wait => wait.map(step_name),
         });
     }
+}
+
+/// Waits until no access to a lost page waits any more. Returns the memory if this is not known.
+async fn waits_for_lost_memory(
+    gave_up: mesh::OneshotReceiver<Result<(), MissingPagesError>>,
+) -> Option<UnresolvedResource> {
+    let mut context = CancelContext::new().with_timeout(GIVE_UP_TIMEOUT);
+    let state = match context.until_cancelled(gave_up).await {
+        Ok(Ok(Ok(()))) => return None,
+        Ok(Ok(Err(error))) => {
+            tracing::error!(
+                error = &error as &dyn std::error::Error,
+                "somebody can still wait for lost guest memory"
+            );
+            ResourceState::Unknown
+        }
+        Ok(Err(_)) => ResourceState::Unknown,
+        Err(_) => {
+            tracing::error!("accesses to lost guest memory do not end");
+            ResourceState::InUse
+        }
+    };
+    let name = "guest memory".into();
+    Some(UnresolvedResource { name, state })
 }
 
 /// The source has sent everything, so it does not need long for this.
@@ -623,8 +626,6 @@ struct DestinationIo {
     handover: Mutex<OwnershipTransferReady>,
     blackout: Mutex<Option<BlackoutTime>>,
     error: FirstError,
-    /// The external resources that could not be closed after a failure.
-    still_open: Mutex<Vec<MigrationErrorItem>>,
 }
 
 impl DestinationIo {
