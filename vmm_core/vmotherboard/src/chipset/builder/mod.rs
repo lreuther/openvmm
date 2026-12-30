@@ -142,7 +142,12 @@ impl ChipsetDevices {
         .await?;
         let device = arc_builder.build(CloseableMutex::new(device));
         let device_unit = ArcMutexChipsetDeviceUnit::new(device.clone(), false);
-        let builder = units.add(name).dependency_of(self.chipset_unit());
+        // As for a device that exists from the start.
+        let contract = device.lock().migration_contract();
+        let builder = units
+            .add(name)
+            .migration_contract(contract)
+            .dependency_of(self.chipset_unit());
         let driver = driver_source.simple();
         let unit = builder
             .spawn(driver.clone(), |recv| device_unit.run(recv))

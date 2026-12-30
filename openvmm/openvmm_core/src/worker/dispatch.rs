@@ -145,6 +145,7 @@ use virtio::resolve::VirtioResolveInput;
 use vm_loader::InitialLoad;
 use vm_loader::initial_regs::initial_regs;
 use vm_resource::IntoResource;
+use vm_resource::ResolverScope;
 use vm_resource::Resource;
 use vm_resource::ResourceResolver;
 use vm_resource::kind::DiskHandleKind;
@@ -961,6 +962,7 @@ pub(crate) struct LoadedVm {
 }
 
 struct DynamicVpciDeviceEntry {
+    _scope: ResolverScope,
     instance_id: guid::Guid,
     device: vmm_core::device_builder::DynamicVpciDevice,
 }
@@ -1051,7 +1053,10 @@ struct LoadedVmInner {
         String,
         vmotherboard::DynamicDeviceUnit,
         Arc<closeable_mutex::CloseableMutex<chipset_device_resources::ErasedChipsetDevice>>,
+        ResolverScope,
     )>,
+    /// The adapters that were added to a running VM. They cannot be removed.
+    vmbus_device_scopes: Vec<ResolverScope>,
     dynamic_vpci_devices: Vec<DynamicVpciDeviceEntry>,
 }
 
@@ -3459,6 +3464,7 @@ impl InitializedVm {
                 acpi_pcie_hotplug,
                 generic_initiator_sources,
                 pcie_hotplug_devices: Vec::new(),
+                vmbus_device_scopes: Vec::new(),
                 dynamic_vpci_devices: Vec::new(),
             },
         };
@@ -4142,12 +4148,13 @@ impl LoadedVm {
                 Event::AcpiPcieEjected((index, response)) => {
                     let port = &self.inner.acpi_pcie_hotplug[index as usize].port;
                     if let Some(index) = self.inner.pcie_hotplug_devices.iter()
-                        .position(|(name, _, _)| name == port)
+                        .position(|(name, ..)| name == port)
                     {
-                        let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(index);
+                        let (_, unit, device, scope) =
+                            self.inner.pcie_hotplug_devices.remove(index);
                         device_removal.start(driver, async move {
                             unit.remove().await;
-                            drop(device);
+                            drop((device, scope));
                             response.complete(Ok(()));
                         });
                     } else {
@@ -4286,15 +4293,17 @@ impl LoadedVm {
                                 DeviceVtl::Vtl2 => self.inner.vtl2_vmbus_server.as_ref(),
                             }
                             .context("no vmbus available")?;
+                            let (resolver, scope) = self.inner.resolver.scoped();
                             let device = offer_vmbus_device_handle_unit(
                                 &self.inner.driver_source,
                                 &self.state_units,
                                 vmbus,
-                                &self.inner.resolver,
+                                &resolver,
                                 resource,
                             )
                             .await?;
                             self.inner.vmbus_devices.push(device);
+                            self.inner.vmbus_device_scopes.push(scope);
                             self.state_units.start_stopped_units().await;
                             anyhow::Ok(())
                         })
@@ -4388,7 +4397,7 @@ impl LoadedVm {
                                 .find(|slot| slot.port == port_name);
                             if acpi_slot.is_some() {
                                 anyhow::ensure!(
-                                    !self.inner.pcie_hotplug_devices.iter().any(|(name, _, _)| name == &port_name),
+                                    !self.inner.pcie_hotplug_devices.iter().any(|(name, ..)| name == &port_name),
                                     "ACPI PCIe slot '{port_name}' is occupied or awaiting cleanup"
                                 );
                                 acpi_pcie::validate_endpoint(resource.id())?;
@@ -4428,9 +4437,12 @@ impl LoadedVm {
                             );
 
                             let mapper = self.inner.memory_manager.device_memory_mapper();
+                            // The other node of a migration has this device from the start.
+                            let name = vmm_core::device_builder::pcie_device_name(&port_name, &resource);
+                            let (resolver, scope) = self.inner.resolver.scoped();
                             let mut supports_forced_removal = false;
                             let resolve = async |register_mmio: &mut (dyn chipset_device::mmio::RegisterMmioIntercept + Send)| {
-                                    self.inner.resolver
+                                    resolver
                                         .resolve(
                                             resource,
                                             pci_resources::ResolvePciDeviceHandleParams {
@@ -4453,7 +4465,6 @@ impl LoadedVm {
                                         })
                                         .map_err(|e| anyhow::anyhow!(e))
                             };
-                            let name = format!("pcie-hotplug:{port_name}");
                             let (unit, device, revoker) = if acpi_slot.is_some() {
                                 let (unit, device, revoker) = self.inner.chipset_devices.add_dyn_device_with_revocable_mmio(
                                     &self.inner.driver_source, &self.state_units, name, resolve,
@@ -4475,7 +4486,7 @@ impl LoadedVm {
                             let weak_dev: std::sync::Weak<closeable_mutex::CloseableMutex<dyn chipset_device::ChipsetDevice>> = Arc::downgrade(&(device.clone() as Arc<closeable_mutex::CloseableMutex<dyn chipset_device::ChipsetDevice>>));
                             let bus_device = Box::new(WeakMutexPciBusDevice(weak_dev));
 
-                            self.inner.pcie_hotplug_devices.push((port_name.clone(), unit, device));
+                            self.inner.pcie_hotplug_devices.push((port_name.clone(), unit, device, scope));
 
                             self.state_units.start_stopped_units().await;
 
@@ -4486,7 +4497,7 @@ impl LoadedVm {
                             };
                             if let Err(e) = result {
                                 // Clean up the device unit on failure
-                                let (_, unit, _) = self.inner.pcie_hotplug_devices.pop().unwrap();
+                                let (_, unit, ..) = self.inner.pcie_hotplug_devices.pop().unwrap();
                                 device_removal.start(driver, unit.remove());
                                 return Err(e);
                             }
@@ -4532,7 +4543,7 @@ impl LoadedVm {
                             // and removing them would leave their state unit/MMIO
                             // registrations running.
                             let idx = self.inner.pcie_hotplug_devices.iter()
-                                .position(|(name, _, _)| name == &port_name)
+                                .position(|(name, ..)| name == &port_name)
                                 .ok_or_else(|| anyhow::anyhow!(
                                     "no hot-added device on port '{}' (only dynamically added devices can be hot-removed)",
                                     port_name
@@ -4548,13 +4559,13 @@ impl LoadedVm {
                             rc.lock().hotplug_remove_device(&port_name)?;
 
                             // Remove and stop the device unit
-                            let (_, unit, device) = self.inner.pcie_hotplug_devices.remove(idx);
-                            anyhow::Ok((unit, device))
+                            let (_, unit, device, scope) = self.inner.pcie_hotplug_devices.remove(idx);
+                            anyhow::Ok((unit, device, scope))
                         })();
                         match device {
-                            Ok((unit, device)) => device_removal.start(driver, async move {
+                            Ok((unit, device, scope)) => device_removal.start(driver, async move {
                                 unit.remove().await;
-                                drop(device);
+                                drop((device, scope));
                                 response.complete(Ok(()));
                             }),
                             Err(error) => response.complete(Err(RemoteError::new(error))),
@@ -4581,10 +4592,11 @@ impl LoadedVm {
                                 .as_ref()
                                 .context("VTL0 VMBus is not available")?;
                             let mapper = self.inner.memory_manager.device_memory_mapper();
+                            let (resolver, scope) = self.inner.resolver.scoped();
                             let device = vmm_core::device_builder::build_dynamic_vpci_device(
                                 vmm_core::device_builder::PciDeviceResolveContext {
                                     driver_source: &self.inner.driver_source,
-                                    resolver: &self.inner.resolver,
+                                    resolver: &resolver,
                                     resource,
                                     doorbell_registration: self
                                         .inner
@@ -4615,6 +4627,7 @@ impl LoadedVm {
                             self.inner
                                 .dynamic_vpci_devices
                                 .push(DynamicVpciDeviceEntry {
+                                    _scope: scope,
                                     instance_id,
                                     device,
                                 });
@@ -4690,7 +4703,7 @@ impl LoadedVm {
     }
 
     async fn teardown_chipset_devices(&mut self) {
-        while let Some((_, unit, device)) = self.inner.pcie_hotplug_devices.pop() {
+        while let Some((_, unit, device, _)) = self.inner.pcie_hotplug_devices.pop() {
             unit.remove().await;
             drop(device);
         }
@@ -4799,7 +4812,7 @@ impl LoadedVm {
                     .inner
                     .pcie_hotplug_devices
                     .iter()
-                    .any(|(port, _, _)| port == &hotplug.port),
+                    .any(|(port, ..)| port == &hotplug.port),
                 "cannot save while ACPI PCIe slot '{}' is occupied or awaiting eject cleanup",
                 hotplug.port,
             );

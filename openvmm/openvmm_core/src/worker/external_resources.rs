@@ -305,7 +305,9 @@ impl AsyncResolveResource<DiskHandleKind, MovableDiskHandle> for DetachableDiskR
                 let disk = resolver.resolve(disk, input).await?.0;
                 if let Some(reason) = blocks_migration(&disk).await {
                     // The VM works without a restriction, but it cannot migrate.
-                    self.resources.reject(name, reason);
+                    let weak = disk.downgrade();
+                    let exists = move || weak.is_in_use();
+                    self.resources.reject_while(name, reason, exists);
                     return Ok(ResolvedDisk(disk));
                 }
                 DetachableDisk::new_open(parameters, disk, fallback_id)

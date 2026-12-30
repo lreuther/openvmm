@@ -455,7 +455,7 @@ numbered_enum! {
         NoVm = 106,
         InvalidVmState = 107,
         UnsupportedVm = 108,
-        DevicesChanged = 109,
+        ChangePending = 109,
         RoleMismatch = 110,
         MigrationActive = 111,
         WaitingForMigration = 112,

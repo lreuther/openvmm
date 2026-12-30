@@ -45,10 +45,31 @@ use vmservice::nic_backend::Kind as Nic;
 /// nodes.
 #[derive(Debug, Default)]
 pub struct HostResources {
-    settings: BTreeMap<String, Settings>,
+    settings: HostSettings,
     /// The VMGS file, if it belongs to this node only. The migration sets its size.
     new_vmgs: Option<Arc<UnusedVmgs>>,
     openings: Openings,
+}
+
+/// How to open the external resources that the VM has now, by their names.
+#[derive(Debug, Clone, Default)]
+pub struct HostSettings(Arc<Mutex<BTreeMap<String, Settings>>>);
+
+impl HostSettings {
+    /// The VM has another configuration. Contains only resources that this process can open by
+    /// their name. The VM cannot migrate with others.
+    pub fn update(&self, config: &vmservice::VmConfig) {
+        *self.0.lock() = settings(config);
+    }
+
+    fn get(&self, name: &str) -> Option<Settings> {
+        self.0.lock().get(name).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn names(&self) -> Vec<String> {
+        self.0.lock().keys().cloned().collect()
+    }
 }
 
 /// How to open an external resource that exists.
@@ -450,50 +471,58 @@ impl Drop for OpeningGuard {
     }
 }
 
+fn settings(config: &vmservice::VmConfig) -> BTreeMap<String, Settings> {
+    let mut all = BTreeMap::new();
+    for disk in (config.devices_config.iter()).flat_map(|config| &config.scsi_disks) {
+        let settings = Settings::Disk {
+            path: disk.host_path.clone().into(),
+            options: OpenDiskOptions {
+                read_only: disk.read_only,
+                direct: false,
+                lock: file_lock(disk.exclusive_lock),
+            },
+        };
+        all.insert(scsi_name(disk.lun), settings);
+    }
+    if let Some((path, file)) = vmgs_file(config) {
+        let settings = Settings::Disk {
+            path: path.into(),
+            options: OpenDiskOptions {
+                read_only: false,
+                direct: file.direct,
+                lock: FileLock::IfSupported,
+            },
+        };
+        all.insert(VMGS_NAME.into(), settings);
+    }
+    for (port, device) in pcie_devices(config) {
+        let settings = device_settings(device);
+        all.extend(settings.map(|s| (pcie_name(port), s)));
+    }
+    for port in config.serial_config.iter().flat_map(|config| &config.ports) {
+        let settings = Settings::Serial {
+            path: port.socket_path.clone().into(),
+            connect: port.connect,
+        };
+        all.insert(serial_name(port.port), settings);
+    }
+    for (name, backend) in network_adapters(config) {
+        let settings = backend.as_ref().and_then(endpoint_settings);
+        all.extend(settings.map(|settings| (name, settings)));
+    }
+    all
+}
+
 impl HostResources {
-    /// Contains only resources that this process can open by their name. The VM cannot
-    /// migrate with others.
     pub fn new(config: &vmservice::VmConfig) -> Self {
-        let mut this = Self::default();
-        for disk in (config.devices_config.iter()).flat_map(|config| &config.scsi_disks) {
-            let settings = Settings::Disk {
-                path: disk.host_path.clone().into(),
-                options: OpenDiskOptions {
-                    read_only: disk.read_only,
-                    direct: false,
-                    lock: file_lock(disk.exclusive_lock),
-                },
-            };
-            this.settings.insert(scsi_name(disk.lun), settings);
-        }
-        if let Some((path, file)) = vmgs_file(config) {
-            let settings = Settings::Disk {
-                path: path.into(),
-                options: OpenDiskOptions {
-                    read_only: false,
-                    direct: file.direct,
-                    lock: FileLock::IfSupported,
-                },
-            };
-            this.settings.insert(VMGS_NAME.into(), settings);
-        }
-        for (port, device) in pcie_devices(config) {
-            let settings = device_settings(device);
-            this.settings.extend(settings.map(|s| (pcie_name(port), s)));
-        }
-        for port in config.serial_config.iter().flat_map(|config| &config.ports) {
-            let settings = Settings::Serial {
-                path: port.socket_path.clone().into(),
-                connect: port.connect,
-            };
-            this.settings.insert(serial_name(port.port), settings);
-        }
-        for (name, backend) in network_adapters(config) {
-            let settings = backend.as_ref().and_then(endpoint_settings);
-            this.settings
-                .extend(settings.map(|settings| (name, settings)));
-        }
+        let this = Self::default();
+        this.settings.update(config);
         this
+    }
+
+    /// Returns the settings, which can change while the VM exists.
+    pub fn settings(&self) -> &HostSettings {
+        &self.settings
     }
 
     /// Creates the VMGS file of a migration destination, which gets its content later. Returns
@@ -502,7 +531,7 @@ impl HostResources {
         let Some(Settings::Disk { path, options }) = self.settings.get(VMGS_NAME) else {
             return Ok(None);
         };
-        let new = NewVmgs::create(path.clone(), *options).map_err(|error| {
+        let new = NewVmgs::create(path, options).map_err(|error| {
             let message = "the VMGS file of the destination cannot be created";
             let item = MigrationErrorItem::from_error("vmgs.backend", error.as_ref());
             rejected(Reason::InvalidValue, message).with(item)
@@ -540,7 +569,7 @@ impl HostResources {
             match request {
                 HostResourceRequest::OpenResource(rpc) => {
                     let (name, rpc) = rpc.split();
-                    match self.settings.get(&name).cloned() {
+                    match self.settings.get(&name) {
                         Some(settings) => {
                             start(all, &name, rpc, |complete| complete(settings.open()))
                         }
@@ -550,7 +579,7 @@ impl HostResources {
                 HostResourceRequest::CreateVmgs(rpc) => {
                     let (size, rpc) = rpc.split();
                     match (self.settings.get(VMGS_NAME), self.new_vmgs.clone()) {
-                        (Some(&Settings::Disk { options, .. }), Some(file)) => {
+                        (Some(Settings::Disk { options, .. }), Some(file)) => {
                             start(all, VMGS_NAME, rpc, move |complete| {
                                 create_vmgs(&file, size, options, complete)
                             });

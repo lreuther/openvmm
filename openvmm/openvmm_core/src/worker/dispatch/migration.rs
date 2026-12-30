@@ -595,7 +595,7 @@ impl Migration {
         // The devices cannot change any more until the end of the attempt.
         vm.ensure_acpi_pcie_slots_idle_for_save().map_err(|error| {
             rejected(
-                MigrationErrorReason::DevicesChanged,
+                MigrationErrorReason::UnsupportedVm,
                 role,
                 "the devices of the VM cannot be saved",
             )

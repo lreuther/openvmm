@@ -37,6 +37,7 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::Weak;
 use thiserror::Error;
 
 /// Trait implemented by resource kinds.
@@ -349,8 +350,34 @@ pub fn static_resources() -> Vec<ResourceName> {
 #[derive(Clone)]
 pub struct ResourceResolver {
     resolvers: Arc<Vec<(ResolverKey, Arc<dyn Any + Send + Sync>)>>,
-    resolved: Arc<Mutex<BTreeSet<ResourceName>>>,
+    resolved: Arc<Record>,
 }
+
+/// The resources that a resolver resolved.
+#[derive(Default)]
+struct Record {
+    names: Mutex<BTreeSet<ResourceName>>,
+    /// The records of the devices that can be removed.
+    scopes: Mutex<Vec<Weak<Record>>>,
+}
+
+impl Record {
+    fn collect(&self, names: &mut BTreeSet<ResourceName>) {
+        names.extend(self.names.lock().iter().cloned());
+        let mut scopes = self.scopes.lock();
+        scopes.retain(|scope| match scope.upgrade() {
+            Some(scope) => {
+                scope.collect(names);
+                true
+            }
+            None => false,
+        });
+    }
+}
+
+/// Belongs to a device that can be removed. See [`ResourceResolver::scoped`].
+#[must_use = "the resources of the device are forgotten when this is dropped"]
+pub struct ResolverScope(#[expect(dead_code, reason = "keeps the record")] Arc<Record>);
 
 impl Inspect for ResourceResolver {
     fn inspect(&self, req: inspect::Request<'_>) {
@@ -694,15 +721,33 @@ impl ResourceResolver {
                     id: resource.id.clone(),
                 })?;
 
-        self.resolved.lock().insert(resource.name());
+        self.resolved.names.lock().insert(resource.name());
         resolver.dyn_resolve(self, resource, input).await
+    }
+
+    /// Returns a resolver for a device that can be removed later.
+    ///
+    /// [`Self::resolved`] of this resolver contains the resources of the device as long as the
+    /// scope or a clone of the returned resolver exists. The device must keep the scope, unless
+    /// its creation fails.
+    pub fn scoped(&self) -> (Self, ResolverScope) {
+        let record = Arc::<Record>::default();
+        self.resolved.scopes.lock().push(Arc::downgrade(&record));
+        let resolver = Self {
+            resolvers: self.resolvers.clone(),
+            resolved: record.clone(),
+        };
+        (resolver, ResolverScope(record))
     }
 
     /// Returns the names of all resources that were resolved, or whose resolution
     /// failed. This includes the ones that belong to another resource, e.g. the
-    /// disk of a storage controller.
+    /// disk of a storage controller. For the resources of a [`ResolverScope`], see
+    /// [`Self::scoped`].
     pub fn resolved(&self) -> Vec<ResourceName> {
-        self.resolved.lock().iter().cloned().collect()
+        let mut names = BTreeSet::new();
+        self.resolved.collect(&mut names);
+        names.into_iter().collect()
     }
 }
 
@@ -818,5 +863,32 @@ mod tests {
         assert!(resolved.eq(["test_config:foo", "test_handle:open_foo"]));
         assert_eq!(super::static_resources(), resolver.resolved());
         assert!(ResourceResolver::new().resolved().is_empty());
+    }
+
+    #[async_test]
+    async fn resources_of_a_removed_device_are_forgotten() {
+        let resolver = ResourceResolver::new();
+        let names = || {
+            let names = resolver.resolved();
+            names.iter().map(|n| n.to_string()).collect::<Vec<_>>()
+        };
+        let (device, scope) = resolver.scoped();
+        // For example a disk of a controller that is a device, too.
+        let (inner, inner_scope) = device.scoped();
+        let config = || Resource::new(TestConfig { value: 5 });
+        let handle = device.resolve(config(), ()).await.unwrap();
+        inner.resolve(handle, ()).await.unwrap();
+        assert_eq!(names(), ["test_config:foo", "test_handle:open_foo"]);
+        drop((inner, inner_scope));
+        assert_eq!(names(), ["test_config:foo"]);
+        // Another device still needs the same resource.
+        let (other, other_scope) = resolver.scoped();
+        other.resolve(config(), ()).await.unwrap();
+        // A part of the first device still exists.
+        drop(scope);
+        drop((other, other_scope));
+        assert_eq!(names(), ["test_config:foo"]);
+        drop(device);
+        assert_eq!(names(), [""; 0]);
     }
 }

@@ -176,7 +176,7 @@ closed, although the attempt did not start. Establish new connections after one 
 these errors, and register them with new names:
 
 - The code `ABORTED` or `INTERNAL`.
-- The reason `UNSUPPORTED_VM` or `DEVICES_CHANGED`. Some of these errors leave the
+- The reason `UNSUPPORTED_VM` or `CHANGE_PENDING`. Some of these errors leave the
   sockets in the registry, but the error does not show this.
 
 **Events.** Call `WaitMigrationEvents` with the sequence number of the last event

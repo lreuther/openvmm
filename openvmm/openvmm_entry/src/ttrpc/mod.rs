@@ -11,6 +11,7 @@
 // platform-independent core in `resource_passing`; each platform module
 // provides only its `Connection` transport, selected here as
 // `resource_transport`.
+mod current_vm;
 #[cfg(unix)]
 mod fd_passing;
 mod guest_hardware;
@@ -53,6 +54,9 @@ use anyhow::Context;
 use anyhow::anyhow;
 use anyhow::bail;
 use chipset_resources::acpi_power_button::PowerButtonRpc;
+use current_vm::Change;
+use current_vm::CurrentVm;
+use current_vm::PendingChange;
 use futures::FutureExt;
 use futures::StreamExt;
 use guid::Guid;
@@ -440,7 +444,7 @@ impl Worker for TtrpcWorker {
                 rpc_tasks: FuturesUnordered::new(),
                 transport: self.transport,
                 registry: ResourceRegistry::default(),
-                migration_settings: Err(migration::no_vm()),
+                current_vm: Default::default(),
                 is_destination: false,
                 new_vmgs: None,
                 openings: Default::default(),
@@ -639,6 +643,8 @@ struct PcieRemoval {
     port_name: String,
     mode: PcieRemovalMode,
     state: PcieRemovalState,
+    /// Exists until the removal has ended.
+    change: Option<PendingChange>,
 }
 
 enum PcieRemovalState {
@@ -652,8 +658,12 @@ impl PcieRemoval {
         if let PcieRemovalState::Pending(future) = &mut self.state
             && let Some(result) = future.now_or_never()
         {
+            let change = self.change.take();
             let (outcome, error) = match result {
-                Ok(()) => (Outcome::Removed, String::new()),
+                Ok(()) => {
+                    change.expect("the removal has not ended").succeed();
+                    (Outcome::Removed, String::new())
+                }
                 Err(error) => (Outcome::Failed, format!("{error:#}")),
             };
             self.state = PcieRemovalState::Complete(
@@ -1004,10 +1014,8 @@ struct VmService {
     /// handle-passing protocol, resolvable by name (e.g. for tap NIC backends
     /// or virtio-fs user tokens).
     registry: ResourceRegistry,
-    /// Whether the VM can migrate, and its settings that must be equal on both
-    /// nodes.
-    migration_settings:
-        Result<openvmm_defs::migration::VmSettings, openvmm_defs::migration::MigrationError>,
+    /// The configuration of the VM, with all later changes.
+    current_vm: CurrentVm,
     /// The VM waits for a migration, and must not start in another way.
     is_destination: bool,
     /// The VMGS file that the destination of a migration has created. Deleted if the VM does not
@@ -1159,20 +1167,16 @@ impl VmService {
                 }
             }
             vmservice::Vm::ModifyResource(request, response) => {
-                let r = self
-                    .change_devices("ModifyResource")
-                    .and_then(|()| self.modify_resource(request));
+                let r = self.modify_resource(request);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::AddPcieDevice(request, response) => {
-                let r = self
-                    .change_devices("AddPcieDevice")
-                    .and_then(|()| self.add_pcie_device(request));
+                let r = self.add_pcie_device(request);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemovePcieDevice(request, response) => {
                 use vmservice::PcieRemovalMode as Mode;
-                if let Err(err) = self.change_devices("RemovePcieDevice") {
+                if let Err(err) = self.check_no_migration() {
                     response.send(Err(grpc_error(err)));
                     return HandleAction::None;
                 }
@@ -1204,21 +1208,15 @@ impl VmService {
                 response.send(map_grpc(self.get_pcie_removal_status(request)));
             }
             vmservice::Vm::AddVpciDevice(request, response) => {
-                let r = self
-                    .change_devices("AddVpciDevice")
-                    .and_then(|()| self.add_vpci_device(request));
+                let r = self.add_vpci_device(request);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::RemoveVpciDevice(request, response) => {
-                let r = self
-                    .change_devices("RemoveVpciDevice")
-                    .and_then(|()| self.remove_vpci_device(request));
+                let r = self.remove_vpci_device(request);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::ResizeRam(request, response) => {
-                let r = self
-                    .change_devices("ResizeRAM")
-                    .and_then(|()| self.resize_ram(ctx, request));
+                let r = self.resize_ram(ctx, request);
                 self.start_rpc(response, r);
             }
             vmservice::Vm::StartMigration(request, response) => {
@@ -1358,18 +1356,10 @@ impl VmService {
         Ok(())
     }
 
-    /// Prepares a change of the devices. Such a VM cannot migrate later.
-    fn change_devices(&mut self, call: &str) -> anyhow::Result<()> {
+    /// Starts a change of the VM. No migration can start before it has ended.
+    fn begin_change(&self, call: &'static str, change: Change) -> anyhow::Result<PendingChange> {
         self.check_no_migration()?;
-        if self.vm.is_some() && self.migration_settings.is_ok() {
-            let error = migration::rejected(
-                Reason::DevicesChanged,
-                "the VM was changed after its creation",
-            );
-            let item = MigrationErrorItem::new(call, "called after CreateVM");
-            self.migration_settings = Err(error.with(item));
-        }
-        Ok(())
+        Ok(self.current_vm.begin(call, change))
     }
 
     async fn start_migration(
@@ -1428,10 +1418,12 @@ impl VmService {
                 MigrationErrorItem::new("VM state", text).values(expected, actual),
             );
         }
-        let settings = self
-            .migration_settings
-            .clone()
-            .map_err(migration::CallError::from)?;
+        // Records the removals that have ended.
+        if let Some(vm) = &self.vm {
+            drop(vm.pcie_removals());
+        }
+        let settings = self.current_vm.migration_settings();
+        let settings = settings.map_err(migration::CallError::from)?;
         let request = migration::parse_start(request, settings, &self.registry)?;
         let id = request.migration_id.clone();
         let post_copy = request.readiness.not_ready_action == NotReadyAction::PostCopy;
@@ -1694,10 +1686,17 @@ impl VmService {
         if let Some(attempt) = &self.attempt {
             attempt.lock().check_stopped()?;
         }
-        let migration_settings = migration::vm_settings(&req_config);
+        let mut host_resources = HostResources::new(&req_config);
+        let hypervisor = match openvmm_helpers::hypervisor::choose_hypervisor() {
+            Ok(hypervisor) => Ok(hypervisor.id().into()),
+            Err(error) => Err(MigrationErrorItem::new("hypervisor", error)),
+        };
+        let settings = host_resources.settings().clone();
+        let current_vm = CurrentVm::new(req_config.clone(), hypervisor, settings);
         let is_destination = matches!(start, VmStart::MigrationDestination(_));
-        if let (true, Err(error)) = (is_destination, &migration_settings) {
-            return Err(migration::CallError::from(error.clone()).into());
+        if is_destination {
+            let settings = current_vm.migration_settings();
+            settings.map_err(migration::CallError::from)?;
         }
         let mut new_resources = NewResources::default();
         let restore = match start {
@@ -1723,7 +1722,6 @@ impl VmService {
             );
         }
 
-        let mut host_resources = HostResources::new(&req_config);
         let vmgs_location = host_resources::vmgs_location(&req_config)?;
         let new_vmgs = match vmgs_location {
             VmgsLocation::Local if is_destination => host_resources.new_vmgs()?,
@@ -2060,7 +2058,7 @@ impl VmService {
             if !devices_config.scsi_disks.is_empty() {
                 let mut devices = Vec::new();
                 for disk in devices_config.scsi_disks {
-                    devices.push(make_disk_config(disk, Some(&mut new_resources)).await?);
+                    devices.push(make_disk_config(disk, &mut new_resources).await?);
                 }
                 let (send, recv) = mesh::channel();
                 config.vmbus_devices.push((
@@ -2093,7 +2091,7 @@ impl VmService {
                 } else {
                     None
                 };
-                match parse_nic_config(nic, recv, &registry, Some(&mut new_resources))? {
+                match parse_nic_config(nic, recv, &registry, &mut new_resources)? {
                     NicDevice::Vmbus(resource) => {
                         config.vmbus_devices.push((DeviceVtl::Vtl0, resource));
                     }
@@ -2176,7 +2174,7 @@ impl VmService {
         }
 
         let blockers = new_resources.complete()?;
-        let migration_settings = migration::with_blockers(migration_settings, blockers);
+        current_vm.add_blockers(blockers);
 
         let (send, recv) = mesh::channel();
         let (notify_send, notify_recv) = mesh::channel();
@@ -2290,7 +2288,7 @@ impl VmService {
             iommufds: Arc::new(iommufds),
         }));
         self.snapshot_saved = false;
-        self.migration_settings = migration_settings;
+        self.current_vm = current_vm;
         self.is_destination = is_destination;
         self.new_vmgs = new_vmgs;
         self.openings = openings;
@@ -2689,12 +2687,20 @@ impl VmService {
         if let Some(reason) = ctx.cancelled().now_or_never() {
             return Err(anyhow!(reason).context("RAM resize request cancelled or timed out"));
         }
+        // A migration compares the memory, but not its size at this time.
+        let change = self.begin_change("ResizeRAM", Change::Nothing)?;
         let recv = worker_rpc.call_failable(VmRpc::ResizeRam, (request.node, request.memory_bytes));
+        // The change continues if the caller does not wait any more.
+        let (send, result) = mesh::oneshot();
+        let change = change.run(async move { recv.await.map_err(anyhow::Error::from) });
+        self.driver
+            .spawn("resize-ram", async move { send.send(change.await) })
+            .detach();
         Ok(async move {
-            ctx.until_cancelled(recv)
+            ctx.until_cancelled(result)
                 .await
                 .context("RAM resize request cancelled or timed out")?
-                .map_err(anyhow::Error::from)
+                .context("the VM ended")?
         })
     }
 
@@ -2706,14 +2712,33 @@ impl VmService {
         let worker_rpc = vm.worker_rpc.clone();
         let iommufds = vm.iommufds.clone();
         let registry = self.registry.clone();
+        let vmservice::AddPcieDeviceRequest { port_name, device } = request;
+        let device = device.context("missing device")?;
+        let change = Change::AddPcieDevice {
+            port: port_name.clone(),
+            device: device.clone(),
+        };
+        let mut change = self.begin_change("AddPcieDevice", change)?;
         Ok(async move {
-            let vmservice::AddPcieDeviceRequest { port_name, device } = request;
-            let resource =
-                build_pci_device(device.context("missing device")?, &registry, &iommufds).await?;
-            worker_rpc
-                .call_failable(VmRpc::AddPcieDevice, (port_name, resource))
+            use vmservice::pcie_device_kind::Kind;
+            use vmservice::virtio_device::Kind as Virtio;
+            let resource = match device.kind {
+                Some(Kind::Virtio(vmservice::VirtioDevice {
+                    kind: Some(Virtio::Net(nic)),
+                })) => {
+                    // A migration can move this device.
+                    let name = host_resources::pcie_name(&port_name);
+                    let mut new = NewResources::default();
+                    let device = build_virtio_net(nic, &registry, Some((name, &mut new)))?;
+                    change.add_blockers(new.complete()?);
+                    VirtioPciDeviceHandle(device).into_resource()
+                }
+                _ => build_pci_device(device, &registry, &iommufds).await?,
+            };
+            let added = worker_rpc.call_failable(VmRpc::AddPcieDevice, (port_name, resource));
+            change
+                .run(async { added.await.map_err(anyhow::Error::from) })
                 .await
-                .map_err(anyhow::Error::from)
         })
     }
 
@@ -2721,16 +2746,14 @@ impl VmService {
         &self,
         port_name: String,
     ) -> anyhow::Result<impl Future<Output = anyhow::Result<()>> + use<>> {
-        let recv = self
-            .vm
-            .as_ref()
-            .context("VM not created yet")?
-            .worker_rpc
-            .call_failable(
-                VmRpc::RemovePcieDevice,
-                (port_name, PcieRemovalMode::Legacy),
-            );
-        Ok(async move { recv.await.map_err(anyhow::Error::from) })
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let port = port_name.clone();
+        let change = self.begin_change("RemovePcieDevice", Change::RemovePcieDevice { port })?;
+        let recv = vm.worker_rpc.call_failable(
+            VmRpc::RemovePcieDevice,
+            (port_name, PcieRemovalMode::Legacy),
+        );
+        Ok(change.run(async move { recv.await.map_err(anyhow::Error::from) }))
     }
 
     fn start_pcie_removal(
@@ -2762,6 +2785,8 @@ impl VmService {
             operations.len() < MAX_PCIE_REMOVALS,
             anyhow!(Code::ResourceExhausted).context("too many retained PCIe removal requests")
         );
+        let port = port_name.clone();
+        let change = self.begin_change("RemovePcieDevice", Change::RemovePcieDevice { port })?;
         let state = vm
             .worker_rpc
             .call_failable(VmRpc::RemovePcieDevice, (port_name.clone(), mode));
@@ -2771,6 +2796,7 @@ impl VmService {
                 port_name,
                 mode,
                 state: PcieRemovalState::Pending(state),
+                change: Some(change),
             },
         );
         Ok(())
@@ -2804,11 +2830,11 @@ impl VmService {
         let worker_rpc = vm.worker_rpc.clone();
         let iommufds = vm.iommufds.clone();
         let registry = self.registry.clone();
-        Ok(async move {
-            let instance_id = request
-                .instance_id
-                .parse()
-                .context("invalid VPCI instance ID")?;
+        let instance_id = request.instance_id.parse();
+        let instance_id = instance_id.context("invalid VPCI instance ID")?;
+        let change = Change::AddVpciDevice { id: instance_id };
+        let change = self.begin_change("AddVpciDevice", change)?;
+        Ok(change.run(async move {
             let resource = build_pci_device(
                 request.device.context("missing device")?,
                 &registry,
@@ -2819,7 +2845,7 @@ impl VmService {
                 .call_failable(VmRpc::AddVpciDevice, (instance_id, resource))
                 .await
                 .map_err(anyhow::Error::from)
-        })
+        }))
     }
 
     fn remove_vpci_device(
@@ -2830,13 +2856,13 @@ impl VmService {
             .instance_id
             .parse()
             .context("invalid VPCI instance ID")?;
-        let recv = self
-            .vm
-            .as_ref()
-            .context("VM not created yet")?
+        let vm = self.vm.as_ref().context("VM not created yet")?;
+        let change = Change::RemoveVpciDevice { id: instance_id };
+        let change = self.begin_change("RemoveVpciDevice", change)?;
+        let recv = vm
             .worker_rpc
             .call_failable(VmRpc::RemoveVpciDevice, instance_id);
-        Ok(async move { recv.await.map_err(anyhow::Error::from) })
+        Ok(change.run(async move { recv.await.map_err(anyhow::Error::from) }))
     }
 
     fn modify_resource(
@@ -2846,6 +2872,8 @@ impl VmService {
         impl Future<Output = anyhow::Result<vmservice::ModifyResourceResponse>> + use<>,
     > {
         use vmservice::modify_resource_request::Resource;
+        const CALL: &str = "ModifyResource";
+        self.check_no_migration()?;
         let vm = self.vm.as_ref().context("VM not created yet")?;
         match request.resource.context("missing resource")? {
             Resource::ScsiDisk(disk) => {
@@ -2860,26 +2888,30 @@ impl VmService {
                         anyhow::bail!("controller must be 0");
                     }
                     let scsi_rpc = vm.scsi_rpc.as_ref().context("no scsi controller")?.clone();
+                    let mut change = self.begin_change(CALL, Change::AddScsiDisk(disk.clone()))?;
                     Ok(async move {
-                        let config = make_disk_config(disk, None).await?;
-                        scsi_rpc
-                            .call_failable(ScsiControllerRequest::AddDevice, config)
-                            .await
-                            .map_err(anyhow::Error::from)?;
+                        let mut new_resources = NewResources::default();
+                        let config = make_disk_config(disk, &mut new_resources).await?;
+                        change.add_blockers(new_resources.complete()?);
+                        let added =
+                            scsi_rpc.call_failable(ScsiControllerRequest::AddDevice, config);
+                        let added = async { added.await.map_err(anyhow::Error::from) };
+                        change.run(added).await?;
                         Ok(vmservice::ModifyResourceResponse::default())
                     }
                     .boxed())
                 } else if request.r#type == vmservice::ModifyType::Remove as i32 {
-                    let recv = vm
-                        .scsi_rpc
-                        .as_ref()
-                        .context("no scsi controller")?
-                        .call_failable(ScsiControllerRequest::RemoveDevice, scsi_path);
-                    Ok(async move {
-                        recv.await.map_err(anyhow::Error::from)?;
-                        Ok(vmservice::ModifyResourceResponse::default())
-                    }
-                    .boxed())
+                    let scsi_rpc = vm.scsi_rpc.as_ref().context("no scsi controller")?;
+                    let change = Change::RemoveScsiDisk { lun: disk.lun };
+                    let change = self.begin_change(CALL, change)?;
+                    let recv =
+                        scsi_rpc.call_failable(ScsiControllerRequest::RemoveDevice, scsi_path);
+                    Ok(change
+                        .run(async move {
+                            recv.await.map_err(anyhow::Error::from)?;
+                            Ok(vmservice::ModifyResourceResponse::default())
+                        })
+                        .boxed())
                 } else {
                     anyhow::bail!("unsupported request type {}", request.r#type);
                 }
@@ -2895,25 +2927,31 @@ impl VmService {
                              configure it at VM creation time"
                         );
                     }
+                    let mut change = self.begin_change(CALL, Change::AddNic(nic.clone()))?;
+                    let mut new_resources = NewResources::default();
                     let NicDevice::Vmbus(resource) =
-                        parse_nic_config(nic, None, &self.registry, None)?
+                        parse_nic_config(nic, None, &self.registry, &mut new_resources)?
                     else {
                         anyhow::bail!(
                             "adding a virtio NIC via ModifyResource is not supported; \
                              configure it at VM creation time"
                         );
                     };
+                    change.add_blockers(new_resources.complete()?);
                     let recv = vm
                         .worker_rpc
                         .call_failable(VmRpc::AddVmbusDevice, (DeviceVtl::Vtl0, resource));
-                    Ok(async move {
-                        recv.await.map_err(anyhow::Error::from)?;
-                        Ok(vmservice::ModifyResourceResponse::default())
-                    }
-                    .boxed())
+                    Ok(change
+                        .run(async move {
+                            recv.await.map_err(anyhow::Error::from)?;
+                            Ok(vmservice::ModifyResourceResponse::default())
+                        })
+                        .boxed())
                 } else if request.r#type == vmservice::ModifyType::Update as i32
                     || request.r#type == vmservice::ModifyType::Remove as i32
                 {
+                    // The VM cannot migrate with such an adapter.
+                    self.check_no_migration()?;
                     let modification = ConsommeNicModification::parse(nic, request.r#type)?;
                     Ok(modify_consomme_nic(vm, modification)?.boxed())
                 } else {
@@ -2921,6 +2959,8 @@ impl VmService {
                 }
             }
             Resource::HvsocketListener(listener) => {
+                // The VM cannot migrate with hvsocket.
+                self.check_no_migration()?;
                 let service_id = parse_hvsocket_service(listener.service)?;
                 if request.r#type == vmservice::ModifyType::Add as i32 {
                     let socket = UnixListener::bind(&listener.path).with_context(|| {
@@ -3255,12 +3295,11 @@ enum NicDevice {
     },
 }
 
-/// The VM cannot migrate after the change of a device, so only a new VM has `new_resources`.
 fn parse_nic_config(
     nic: vmservice::NicConfig,
     recv: Option<mesh::Receiver<ConsommeRequest>>,
     registry: &ResourceRegistry,
-    new_resources: Option<&mut NewResources>,
+    new_resources: &mut NewResources,
 ) -> anyhow::Result<NicDevice> {
     let frontend = vmservice::NicFrontend::from_i32(nic.frontend)
         .with_context(|| format!("unknown NIC frontend {}", nic.frontend))?;
@@ -3270,9 +3309,8 @@ fn parse_nic_config(
         }
         kind => {
             let name = host_resources::net_name(&nic.nic_id);
-            let new_resource = new_resources.map(|resources| (name, resources));
             let backend = vmservice::NicBackend { kind: Some(kind) };
-            build_nic_backend(backend, registry, new_resource)?
+            build_nic_backend(backend, registry, Some((name, new_resources)))?
         }
     };
     let instance_id = nic.nic_id.parse().context("invalid instance ID")?;
@@ -3303,11 +3341,10 @@ fn parse_nic_config(
     })
 }
 
-/// Opens a disk for the SCSI controller. The VM cannot migrate after the change of a device,
-/// so only a new VM has `new_resources`.
+/// Opens a disk for the SCSI controller.
 async fn make_disk_config(
     disk: vmservice::ScsiDisk,
-    new_resources: Option<&mut NewResources>,
+    new_resources: &mut NewResources,
 ) -> anyhow::Result<ScsiDeviceAndPath> {
     let options = OpenDiskOptions {
         read_only: disk.read_only,
@@ -3319,15 +3356,10 @@ async fn make_disk_config(
             .await
             .with_context(|| format!("failed to open {}", disk.host_path))
     };
-    let resource = match new_resources {
-        Some(resources) => {
-            // The disk would have another random ID after a migration.
-            let fallback_id = Guid::new_random().into();
-            let name = host_resources::scsi_name(disk.lun);
-            resources.disk(name, Some(fallback_id), open).await?
-        }
-        None => open.await?,
-    };
+    // The disk would have another random ID after a migration.
+    let fallback_id = Guid::new_random().into();
+    let name = host_resources::scsi_name(disk.lun);
+    let resource = new_resources.disk(name, Some(fallback_id), open).await?;
     Ok(ScsiDeviceAndPath {
         path: storvsp_resources::ScsiPath {
             path: 0,
@@ -4893,7 +4925,18 @@ mod tests {
                 .expect("ResizeRAM did not honor cancellation")
                 .unwrap_err();
             assert_eq!(grpc_error(error).code, Code::Cancelled as i32);
+            // The change is still in progress, so the VM cannot migrate.
+            let current_vm = service.current_vm.clone();
+            let is_pending = || {
+                let error = current_vm.migration_settings().unwrap_err();
+                error.reason == Reason::ChangePending
+            };
+            assert!(is_pending());
             response.complete(Ok(()));
+            let mut timer = pal_async::timer::PolledTimer::new(&service.driver);
+            while is_pending() {
+                timer.sleep(Duration::from_millis(1)).await;
+            }
             assert!(recv.next().now_or_never().is_none());
         });
     }
@@ -5250,7 +5293,7 @@ mod tests {
             rpc_tasks: FuturesUnordered::new(),
             transport: ResolvedTransport::Auto,
             registry: ResourceRegistry::default(),
-            migration_settings: Err(migration::no_vm()),
+            current_vm: Default::default(),
             is_destination: false,
             new_vmgs: None,
             openings: Default::default(),
@@ -5417,6 +5460,8 @@ mod tests {
                     response.await.unwrap().unwrap().outcome
                 };
                 assert_eq!(status(&mut service).await, Outcome::Pending as i32);
+                let error = service.current_vm.migration_settings().unwrap_err();
+                assert_eq!(error.reason, Reason::ChangePending);
                 let VmRpc::RemovePcieDevice(request) = recv.recv().await.unwrap() else {
                     panic!("unexpected worker request");
                 };
@@ -5431,6 +5476,8 @@ mod tests {
                 };
                 assert_eq!(status(&mut service).await, expected as i32);
                 assert_eq!(status(&mut service).await, expected as i32);
+                let error = service.current_vm.migration_settings().unwrap_err();
+                assert_eq!(error.reason, Reason::NoVm);
                 assert!(futures::poll!(recv.next()).is_pending());
             }
         });
@@ -6757,7 +6804,7 @@ mod tests {
                         .collect(),
                     transport: ResolvedTransport::Auto,
                     registry: ResourceRegistry::default(),
-                    migration_settings: Err(migration::no_vm()),
+                    current_vm: Default::default(),
                     is_destination: false,
                     new_vmgs: None,
                     openings: Default::default(),

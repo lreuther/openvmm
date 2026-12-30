@@ -31,8 +31,7 @@ These components take part on each node:
 
 OpenVMM rejects everything else with the reason `UNSUPPORTED_VM`, and names each
 unsupported setting. This includes isolation, NVMe, a TPM, file shares, and the user-mode
-network. A VM whose devices or memory size changed after its creation cannot migrate
-either.
+network.
 
 OpenVMM must be able to open each file and each network device by its name. A disk or a TAP
 device that the client has opened and passed to OpenVMM cannot move.
@@ -52,6 +51,25 @@ until you add the device to the list of allowed or of rejected components in
 The nodes do not compare the features of their processors. If they differ, the
 guest can crash after the migration.
 ```
+
+### Changes of a running VM
+
+**Only what the VM has when the attempt starts matters.** A change that failed, or that a later
+one reverted, has no effect. The destination needs the current configuration, so call `CreateVM`
+there with all devices that were added to the source.
+
+| Added to the running VM | Can move |
+| --- | --- |
+| SCSI disk or VMBus adapter, with `ModifyResource` | Yes |
+| `virtio-net`, with `AddPcieDevice` on a port without ACPI hotplug | Yes |
+| Any other device, with `AddPcieDevice` or `AddVpciDevice` | No. The VM can migrate again after the removal of the device |
+
+An attempt cannot start before all changes have ended. Otherwise, `StartMigration` fails with
+`CHANGE_PENDING`, and names the calls. This can also be a call whose caller does not wait any
+more. The devices cannot change during an attempt.
+
+On the destination, the VM has all devices from its creation. `RemovePcieDevice` only removes
+devices that were added later, so it cannot remove a moved `virtio-net` device there.
 
 ## How a migration works
 

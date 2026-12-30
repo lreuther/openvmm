@@ -142,8 +142,14 @@ pub struct ExternalResources(Arc<Mutex<List>>);
 struct List {
     next_id: u64,
     resources: BTreeMap<u64, Entry>,
-    /// The names of resources that cannot move, and the reasons.
-    rejected: BTreeMap<String, String>,
+    /// The resources that cannot move, by their names.
+    rejected: BTreeMap<String, Rejection>,
+}
+
+struct Rejection {
+    reason: String,
+    /// Whether the VM still has the resource.
+    exists: Box<dyn Fn() -> bool + Send>,
 }
 
 struct Entry {
@@ -187,14 +193,32 @@ impl ExternalResources {
     /// Records that a resource of the VM cannot move to another node, so that the VM cannot
     /// migrate.
     pub fn reject(&self, name: impl Into<String>, reason: impl Into<String>) {
-        (self.0.lock().rejected).insert(name.into(), reason.into());
+        self.reject_while(name, reason, || true);
+    }
+
+    /// As [`Self::reject`], for a resource that the VM can lose. `exists` returns whether it still
+    /// has the resource.
+    pub fn reject_while(
+        &self,
+        name: impl Into<String>,
+        reason: impl Into<String>,
+        exists: impl 'static + Fn() -> bool + Send,
+    ) {
+        let rejection = Rejection {
+            reason: reason.into(),
+            exists: Box::new(exists),
+        };
+        self.0.lock().rejected.insert(name.into(), rejection);
     }
 
     /// Returns the names of the resources that cannot move, and the reasons.
     pub fn rejected(&self) -> Vec<(String, String)> {
-        let list = self.0.lock();
+        let mut list = self.0.lock();
+        list.rejected.retain(|_, rejection| (rejection.exists)());
         let rejected = list.rejected.iter();
-        rejected.map(|(n, r)| (n.clone(), r.clone())).collect()
+        rejected
+            .map(|(name, rejection)| (name.clone(), rejection.reason.clone()))
+            .collect()
     }
 
     /// Returns the names of all resources in ascending order.
@@ -227,10 +251,10 @@ impl ExternalResources {
 impl Inspect for ExternalResources {
     fn inspect(&self, req: inspect::Request<'_>) {
         let mut resp = req.respond();
-        let list = self.0.lock();
-        for (name, reason) in &list.rejected {
-            resp.field(name, format!("cannot move: {reason}"));
+        for (name, reason) in self.rejected() {
+            resp.field(&name, format!("cannot move: {reason}"));
         }
+        let list = self.0.lock();
         for entry in list.resources.values() {
             let state = match entry.resource {
                 Some(_) => "available",

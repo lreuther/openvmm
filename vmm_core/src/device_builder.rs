@@ -229,6 +229,12 @@ pub async fn build_vpci_device(
     Ok(())
 }
 
+/// Returns the name of a PCIe device. It is the same whether the VM has the device from the start,
+/// or gets it later.
+pub fn pcie_device_name(port_name: &str, resource: &Resource<PciDeviceHandleKind>) -> String {
+    format!("pcie:{port_name}-{}", resource.id())
+}
+
 /// Resolves a PCI device resource, builds the corresponding device, and attaches
 /// the device at the specified PCIe port.
 pub async fn build_pcie_device(
@@ -237,7 +243,7 @@ pub async fn build_pcie_device(
     port_name: Arc<str>,
     dma_target: &DmaTarget,
 ) -> anyhow::Result<()> {
-    let dev_name = format!("pcie:{}-{}", port_name, ctx.resource.id());
+    let dev_name = pcie_device_name(&port_name, &ctx.resource);
     let device_builder = chipset_builder
         .arc_mutex_device(dev_name)
         .on_pcie_port(vmotherboard::BusId::new(&port_name));

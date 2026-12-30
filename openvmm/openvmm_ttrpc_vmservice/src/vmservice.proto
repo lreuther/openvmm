@@ -1924,9 +1924,9 @@ enum MigrationErrorReason {
     MIGRATION_ERROR_REASON_INVALID_VM_STATE = 107;
     // An item for each setting of the VM that does not support migration.
     MIGRATION_ERROR_REASON_UNSUPPORTED_VM = 108;
-    // The devices or the memory size were changed after the creation of the VM.
-    // The item names the call.
-    MIGRATION_ERROR_REASON_DEVICES_CHANGED = 109;
+    // A change of the VM has not ended yet, possibly because its caller did not wait.
+    // The items name the calls. Try again later.
+    MIGRATION_ERROR_REASON_CHANGE_PENDING = 109;
     // The role does not match the VM.
     MIGRATION_ERROR_REASON_ROLE_MISMATCH = 110;
     // The item contains the ID of the active attempt.
