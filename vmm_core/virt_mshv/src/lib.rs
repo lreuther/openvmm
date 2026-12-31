@@ -18,6 +18,10 @@ cfg_select! {
     }
 }
 
+// TODO: support aarch64. The guest memory must not be read before the flush of the
+// translations is visible to this processor.
+#[cfg(guest_arch = "x86_64")]
+mod dirty_tracking;
 // irqfd is arch-independent (MSI routing + MSHV_IRQFD), wired up on both
 // x86_64 and aarch64.
 pub mod irqfd;
@@ -60,6 +64,7 @@ use std::sync::Arc;
 use std::sync::Once;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Waker;
 use thiserror::Error;
@@ -302,6 +307,14 @@ pub fn is_snp_available() -> bool {
     }
 }
 
+/// Returns whether MSHV can find the memory that a VM changes on this machine.
+pub fn is_dirty_tracking_available() -> bool {
+    cfg_select! {
+        guest_arch = "x86_64" => dirty_tracking::is_available(),
+        _ => false,
+    }
+}
+
 /// Prototype partition.
 pub struct MshvProtoPartition<'a> {
     config: ProtoPartitionConfig<'a>,
@@ -412,6 +425,11 @@ struct MshvPartitionInner {
     /// Whether the current partition reset scrubbed hypervisor-managed state.
     /// Published before per-VP reset requests are dispatched.
     reset_with_scrub: AtomicBool,
+    #[cfg(guest_arch = "x86_64")]
+    #[inspect(skip)]
+    dirty_tracking_user: virt_support_dirty_tracking::SingleUser,
+    /// Increases after each change of the mapping of RAM.
+    ram_mapping_version: AtomicU64,
     /// aarch64 GIC MSI controller config, used to decode PCIe MSIs into SPI
     /// assertions via a v2m frame.
     #[cfg(guest_arch = "aarch64")]
@@ -522,6 +540,9 @@ impl virt::ResetPartition for MshvPartition {
             isolation: _,
             time_frozen,
             reset_with_scrub,
+            #[cfg(guest_arch = "x86_64")]
+                dirty_tracking_user: _,
+            ram_mapping_version: _,
             #[cfg(guest_arch = "aarch64")]
                 gic_msi: _,
         } = inner.as_ref();
@@ -572,6 +593,16 @@ fn scrub_partition(vmfd: &VmFd) -> io::Result<bool> {
 }
 
 impl MshvPartitionInner {
+    /// Records that a region was mapped or unmapped.
+    fn mapping_changed(&self, region: &mshv_user_mem_region) {
+        let first = region.guest_pfn;
+        let end = first.saturating_add(region.size >> HV_PAGE_SHIFT);
+        let mut ram = self.mem_layout.ram().iter();
+        if ram.any(|ram| ram.range.start_4k_gpn() < end && first < ram.range.end_4k_gpn()) {
+            self.ram_mapping_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn vp(&self, vp_index: VpIndex) -> &MshvVpInner {
         &self.vps[vp_index.index() as usize]
     }
@@ -1173,6 +1204,11 @@ impl virt::PartitionMemoryMapper for MshvPartition {
         }
         None
     }
+
+    #[cfg(guest_arch = "x86_64")]
+    fn dirty_tracking(&self) -> Option<Arc<dyn virt::dirty_tracking::DirtyTracking>> {
+        dirty_tracking::new(&self.inner)
+    }
 }
 
 // TODO: figure out a better abstraction that also works for KVM and WHP.
@@ -1244,6 +1280,7 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
             region: mem_region,
             mapped,
         });
+        self.mapping_changed(&mem_region);
         Ok(())
     }
 
@@ -1287,6 +1324,7 @@ impl virt::PartitionMemoryMap for MshvPartitionInner {
                 if range.mapped {
                     self.vmfd.unmap_user_memory(*region)?;
                 }
+                self.mapping_changed(region);
                 *entry = None;
             }
         }

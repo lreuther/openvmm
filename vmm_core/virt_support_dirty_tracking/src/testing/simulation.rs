@@ -10,6 +10,7 @@ use crate::Query;
 use crate::QueryMode;
 use crate::QueryResult;
 use crate::RangeSize;
+use crate::SingleUser;
 use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -36,7 +37,12 @@ pub struct SimulatedMemory {
     accessed_blocks: AtomicBitmap,
     /// The pages with a cached translation, for each processor.
     caches: Vec<Mutex<HashSet<usize>>>,
-    enabled: AtomicBool,
+    /// Writes of the pages from this one on set the bits.
+    first_tracked: AtomicUsize,
+    /// The next call of `disable` ends before this page.
+    disable_ends_at: Mutex<Option<usize>>,
+    /// The next call of `enable` fails.
+    enable_fails: AtomicBool,
     max_ranges: usize,
     /// How many ranges a query processes before it ends early.
     time_limit: AtomicUsize,
@@ -44,6 +50,7 @@ pub struct SimulatedMemory {
     pub flush: AtomicBool,
     failure: Mutex<Option<Failure>>,
     queries: Mutex<Vec<Query>>,
+    user: SingleUser,
 }
 
 /// A query that fails.
@@ -66,12 +73,15 @@ impl SimulatedMemory {
             accessed_ranges: AtomicBitmap::new(pages.div_ceil(RANGE)),
             accessed_blocks: AtomicBitmap::new(pages.div_ceil(BLOCK)),
             caches: (0..processors).map(|_| Default::default()).collect(),
-            enabled: AtomicBool::new(false),
+            first_tracked: AtomicUsize::new(pages),
+            disable_ends_at: Mutex::new(None),
+            enable_fails: AtomicBool::new(false),
             max_ranges,
             time_limit: AtomicUsize::new(usize::MAX),
             flush: AtomicBool::new(true),
             failure: Mutex::new(None),
             queries: Mutex::new(Vec::new()),
+            user: SingleUser::default(),
         })
     }
 
@@ -83,12 +93,23 @@ impl SimulatedMemory {
             parallel_queries: true,
             final_query: FinalQuery::Ranges,
         };
-        HierarchicalTracking::new(self.clone(), capabilities)
+        HierarchicalTracking::new(self.clone(), capabilities, self.user.clone())
     }
 
-    /// Whether somebody tracks the changes.
+    /// Whether each write sets the bits.
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.first_tracked.load(Ordering::Relaxed) == 0
+    }
+
+    /// Lets the next `disable` fail when it reaches this page. The pages after it are still
+    /// tracked, and all bits keep their value.
+    pub fn end_disable_at(&self, page: usize) {
+        *self.disable_ends_at.lock() = Some(page);
+    }
+
+    /// Lets the next `enable` fail.
+    pub fn fail_enable(&self) {
+        self.enable_fails.store(true, Ordering::Relaxed);
     }
 
     /// Reads a page without setting any bit, as this process does.
@@ -100,7 +121,7 @@ impl SimulatedMemory {
     pub fn write(&self, processor: usize, page: usize) {
         // The instruction has ended when a flush returns.
         let mut cache = self.caches[processor].lock();
-        if cache.insert(page) && self.is_enabled() {
+        if cache.insert(page) && page >= self.first_tracked.load(Ordering::Relaxed) {
             self.accessed_blocks.set(page / BLOCK);
             self.accessed_ranges.set(page / RANGE);
             self.written.set(page);
@@ -160,13 +181,22 @@ impl AccessStateSource for SimulatedMemory {
     }
 
     fn enable(&self) -> Result<(), DirtyTrackingError> {
-        assert!(!self.enabled.swap(true, Ordering::Relaxed));
+        if self.enable_fails.swap(false, Ordering::Relaxed) {
+            return Err(DirtyTrackingError::hypervisor(
+                "enable the bits",
+                "the test wants this",
+            ));
+        }
+        self.first_tracked.store(0, Ordering::Relaxed);
         self.flush_translations();
         Ok(())
     }
 
     fn disable(&self) {
-        assert!(self.enabled.swap(false, Ordering::Relaxed));
+        assert!(self.is_enabled());
+        let end = self.disable_ends_at.lock().take();
+        let end = end.unwrap_or(self.content.len());
+        self.first_tracked.store(end, Ordering::Relaxed);
     }
 
     fn query(&self, query: Query, result: &mut [u64]) -> QueryResult {

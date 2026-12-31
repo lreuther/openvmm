@@ -97,9 +97,20 @@ pub trait AccessStateSource: Send + Sync {
     fn max_ranges(&self) -> usize;
 
     /// Lets the processors set the bits. The VM can run.
+    ///
+    /// The bits can be off, on, or only partly disabled, because
+    /// [`disable`](Self::disable) can fail at any point. This must succeed in each of these
+    /// states, so nobody has to remember that a `disable` failed. After it returns, each
+    /// write sets the bits, also if a processor has cached the translation before. Whether
+    /// the bits of earlier writes are set is not defined: the caller treats all memory as
+    /// changed.
+    ///
+    /// After an error, nobody can track the changes, but the VM is not affected. The caller
+    /// can try again later.
     fn enable(&self) -> Result<(), DirtyTrackingError>;
 
-    /// Undoes [`enable`](Self::enable).
+    /// Undoes [`enable`](Self::enable). If this fails, the VM can still run, but may be
+    /// slower. The next `enable` starts from this state.
     fn disable(&self);
 
     /// Sets the bit `i` in `result`, which is empty before, if the range
@@ -115,12 +126,13 @@ pub struct HierarchicalTracking<S> {
 }
 
 impl<S: 'static + AccessStateSource> HierarchicalTracking<S> {
-    /// `capabilities` are the ones of the source.
-    pub fn new(source: Arc<S>, capabilities: DirtyTrackingCapabilities) -> Self {
+    /// `capabilities` are the ones of the source. All objects for the same partition
+    /// must get the same `user`.
+    pub fn new(source: Arc<S>, capabilities: DirtyTrackingCapabilities, user: SingleUser) -> Self {
         Self {
             source,
             capabilities,
-            user: SingleUser::default(),
+            user,
         }
     }
 }

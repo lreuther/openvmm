@@ -648,6 +648,8 @@ impl ProtoPartition for MshvProtoPartition<'_> {
             isolation,
             time_frozen: Mutex::new(true),
             reset_with_scrub: false.into(),
+            dirty_tracking_user: Default::default(),
+            ram_mapping_version: Default::default(),
         });
         inner.add_snp_vmsa_mapping()?;
 

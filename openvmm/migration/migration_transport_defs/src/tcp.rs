@@ -27,7 +27,9 @@ pub struct TcpStreamLimits {
     /// The size of the receive buffer, in bytes.
     ///
     /// It must exceed the bandwidth-delay product of the network. A limit
-    /// disables the automatic tuning of the receive window.
+    /// disables the automatic tuning of the receive window. Linux also counts
+    /// the unused parts of the network buffers. It can drop packets that fit
+    /// into the window that it announced before, if the buffer cannot grow.
     pub receive_buffer: Option<u32>,
     /// The size of the send buffer, in bytes.
     pub send_buffer: Option<u32>,
@@ -53,14 +55,17 @@ impl TcpStreamLimits {
     };
 }
 
-// The defaults are the values that bound the control delay on each platform:
-// Linux limits unsent data with `TCP_NOTSENT_LOWAT`, Windows with the size of
-// the send buffer.
+// The defaults bound the unsent data on each platform: Linux with
+// `TCP_NOTSENT_LOWAT`, Windows with the size of the send buffer.
+//
+// Linux adapts the receive buffer, because a fixed size causes dropped packets
+// and retransmission timeouts. The data in the receive buffer does not delay
+// control frames that have their own connection.
 impl Default for TcpStreamLimits {
     fn default() -> Self {
         const BUFFER: u32 = 4 * 1024 * 1024;
         Self {
-            receive_buffer: Some(BUFFER),
+            receive_buffer: cfg!(not(target_os = "linux")).then_some(BUFFER),
             send_buffer: cfg!(windows).then_some(BUFFER),
             notsent_lowat: cfg!(target_os = "linux").then_some(128 * 1024),
             gso_bytes: None,

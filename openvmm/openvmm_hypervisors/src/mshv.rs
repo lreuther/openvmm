@@ -55,6 +55,10 @@ impl hypervisor_resources::HypervisorProbe for MshvProbe {
             snp_disable_cpuid_offload,
         }))
     }
+
+    fn finds_changed_memory(&self) -> bool {
+        virt_mshv::is_dirty_tracking_available()
+    }
 }
 
 #[cfg(test)]

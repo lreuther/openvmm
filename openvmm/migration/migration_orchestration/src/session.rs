@@ -33,6 +33,7 @@ use migration_transport::ChannelKey;
 use migration_transport::ChannelOpenError;
 use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
+use migration_transport::ConnectionPolicy;
 use migration_transport::FailureDetection;
 use migration_transport::FatalError;
 use migration_transport::GuestMemoryMode;
@@ -51,6 +52,7 @@ use migration_transport::registry::BackendParams;
 use migration_transport::registry::BackendRegistry;
 use migration_transport_defs::BackendHandle;
 use migration_transport_defs::ProviderPolicy;
+use openvmm_defs::migration::ControlConnection;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
 use openvmm_defs::migration::MigrationErrorReason as Reason;
@@ -116,6 +118,7 @@ impl Timeouts {
 pub struct Session {
     role: Role,
     timeouts: Timeouts,
+    control_connection: ControlConnection,
     /// Not set until the nodes are connected.
     instance: OnceLock<TransportInstance>,
     reporter: Arc<Reporter>,
@@ -212,10 +215,16 @@ pub fn data_channels(units: usize, post_copy: bool) -> Vec<String> {
 }
 
 impl Session {
-    pub fn new(role: Role, timeouts: Timeouts, reports: mesh::Sender<MigrationReport>) -> Self {
+    pub fn new(
+        role: Role,
+        timeouts: Timeouts,
+        control_connection: ControlConnection,
+        reports: mesh::Sender<MigrationReport>,
+    ) -> Self {
         Self {
             role,
             timeouts,
+            control_connection,
             instance: OnceLock::new(),
             reporter: Arc::new(Reporter {
                 reports: Mutex::new(Some(reports)),
@@ -470,8 +479,13 @@ impl Session {
     ) -> Result<ControlChannels, MigrationError> {
         let provider = backend.provider.clone();
         let policy = ProviderPolicy::allow([&backend.provider]);
+        let params =
+            BackendParams::new(self.role).with_connection_policy(match self.control_connection {
+                ControlConnection::Dedicated => ConnectionPolicy::DedicatedControl,
+                ControlConnection::Shared => ConnectionPolicy::Shared,
+            });
         let backend = BackendRegistry::global()
-            .create(backend, &policy, BackendParams::new(self.role))
+            .create(backend, &policy, params)
             .await
             .map_err(|error| {
                 self.local(Reason::Internal, "the transport could not start")
@@ -804,19 +818,20 @@ mod tests {
     use pal_async::timer::PolledTimer;
     use test_with_tracing::test;
 
+    const TIMEOUTS: Timeouts = Timeouts {
+        setup: SETUP_TIMEOUT,
+        peer: Duration::from_secs(5),
+        step: STEP_TIMEOUT,
+    };
+
     /// The other node aborts the transfer, and the connection is lost before the
     /// details arrive.
     #[async_test]
     async fn abort_is_more_exact_than_the_lost_connection(driver: DefaultDriver) {
         let (source, destination) = LoopbackBackend::pair(&LoopbackConfig::default());
         let faults = source.faults();
-        let timeouts = Timeouts {
-            setup: SETUP_TIMEOUT,
-            peer: Duration::from_secs(5),
-            step: STEP_TIMEOUT,
-        };
         let nodes = [Role::Source, Role::Destination]
-            .map(|role| Session::new(role, timeouts, mesh::channel().0));
+            .map(|role| Session::new(role, TIMEOUTS, Default::default(), mesh::channel().0));
         let [source_node, destination_node] = &nodes;
         let memory = || GuestMemory::allocate(4096);
         let (channels, _peer) = futures::future::try_join(
@@ -840,5 +855,36 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.reason, Reason::Cancelled, "{error:?}");
         assert_eq!(error.node, Some(Role::Destination));
+    }
+
+    /// Each node selects this for what it sends.
+    #[async_test]
+    async fn nodes_select_the_control_connection() {
+        use ControlConnection::Dedicated;
+        use ControlConnection::Shared;
+        for (connections, source, destination, source_shares, destination_shares) in [
+            (2, Dedicated, Shared, false, true),
+            (2, Shared, Dedicated, true, false),
+            (1, Dedicated, Dedicated, true, true),
+        ] {
+            let config = LoopbackConfig {
+                connections,
+                ..Default::default()
+            };
+            let backends = LoopbackBackend::pair(&config);
+            let source = Session::new(Role::Source, TIMEOUTS, source, mesh::channel().0);
+            let destination =
+                Session::new(Role::Destination, TIMEOUTS, destination, mesh::channel().0);
+            let memory = || GuestMemory::allocate(4096);
+            let _channels = futures::future::try_join(
+                source.establish("test", backends.0.into_handle(), memory()),
+                destination.establish("test", backends.1.into_handle(), memory()),
+            )
+            .await
+            .unwrap();
+            let bounds = source.instance.get().unwrap().control_delay_bounds();
+            assert_eq!(bounds.outbound.bulk_shares_connection, source_shares);
+            assert_eq!(bounds.inbound.bulk_shares_connection, destination_shares);
+        }
     }
 }

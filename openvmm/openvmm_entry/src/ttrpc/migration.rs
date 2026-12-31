@@ -16,6 +16,7 @@ use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
 use migration_transport_defs::tcp;
 use openvmm_defs::migration::BlackoutTime;
+use openvmm_defs::migration::ControlConnection;
 use openvmm_defs::migration::DEFAULT_MEMORY_WALKERS;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
@@ -563,6 +564,7 @@ pub(super) fn parse_start(
     }
     let policy = source.readiness.clone().unwrap_or_default();
     let readiness = readiness(&policy, &mut error)?;
+    let control_connection = control_connection(connections.control_connection)?;
     if readiness.not_ready_action == NotReadyAction::PostCopy {
         // The checksums need the complete memory in the blackout, and only memory that the
         // destination had before can be missing.
@@ -603,6 +605,7 @@ pub(super) fn parse_start(
         migration_id: id,
         role,
         backend: tcp_backend(connections, token, role, registry)?,
+        control_connection,
         setup_timeout,
         peer_timeout,
         step_timeout,
@@ -613,6 +616,21 @@ pub(super) fn parse_start(
         readiness,
         memory_walkers,
     })
+}
+
+fn control_connection(value: i32) -> Result<ControlConnection, CallError> {
+    use vmservice::MigrationControlConnection as Control;
+    match Control::from_i32(value) {
+        Some(Control::Unspecified) => Ok(ControlConnection::default()),
+        Some(Control::Dedicated) => Ok(ControlConnection::Dedicated),
+        Some(Control::Shared) => Ok(ControlConnection::Shared),
+        None => {
+            let field = "transport.tcp.control_connection";
+            let message = "the use of the first connection is not supported";
+            let item = Item::new(field, "not known to this version");
+            Err(rejected(Reason::NotSupported, message).with(item).into())
+        }
+    }
 }
 
 /// Returns the policy of a request. Adds the invalid values to `error`.
@@ -677,6 +695,7 @@ fn tcp_backend(
         socket_names,
         send_backlog_bytes,
         receive_backlog_bytes,
+        control_connection: _,
     } = connections;
     let sockets = registry
         .take_all(&socket_names, check_socket)
@@ -3574,6 +3593,31 @@ pub(super) mod tests {
         }
     }
 
+    fn tcp(
+        request: &mut vmservice::StartMigrationRequest,
+    ) -> &mut vmservice::TcpMigrationConnections {
+        match request.transport.as_mut().unwrap().backend.as_mut() {
+            Some(vmservice::migration_transport::Backend::Tcp(tcp)) => tcp,
+            None => unreachable!(),
+        }
+    }
+
+    #[async_test]
+    async fn control_connection_is_dedicated_by_default(driver: DefaultDriver) {
+        use vmservice::MigrationControlConnection as Control;
+        for (value, expected) in [
+            (Control::Unspecified, ControlConnection::Dedicated),
+            (Control::Dedicated, ControlConnection::Dedicated),
+            (Control::Shared, ControlConnection::Shared),
+        ] {
+            let mut server = Server::new(&driver, false);
+            let mut request = server.request(Role::Source);
+            tcp(&mut request).control_connection = value as i32;
+            let (request, _peer) = server.start_accepted(request, Role::Source).await;
+            assert_eq!(request.control_connection, expected);
+        }
+    }
+
     /// The policy of the source has a default for each field.
     #[async_test]
     async fn source_uses_the_policy_of_the_client(driver: DefaultDriver) {
@@ -3648,14 +3692,6 @@ pub(super) mod tests {
     async fn invalid_requests_change_nothing(driver: DefaultDriver) {
         use vmservice::MigrationErrorReason as Api;
         type Change = fn(&mut vmservice::StartMigrationRequest);
-        fn tcp(
-            request: &mut vmservice::StartMigrationRequest,
-        ) -> &mut vmservice::TcpMigrationConnections {
-            match request.transport.as_mut().unwrap().backend.as_mut() {
-                Some(vmservice::migration_transport::Backend::Tcp(tcp)) => tcp,
-                None => unreachable!(),
-            }
-        }
         let mut server = Server::new(&driver, false);
         let (socket, _peer) = connection();
         server.registry.register("a".into(), socket.into()).unwrap();
@@ -3781,6 +3817,14 @@ pub(super) mod tests {
             Code::Unimplemented,
             Api::NotSupported,
             &["source.readiness.not_ready_action"],
+        );
+        let mut newer = server.request(Role::Source);
+        tcp(&mut newer).control_connection = 1000;
+        check_failed(
+            server.start(newer).await,
+            Code::Unimplemented,
+            Api::NotSupported,
+            &["transport.tcp.control_connection"],
         );
         check_failed(
             server.start(server.request(Role::Destination)).await,

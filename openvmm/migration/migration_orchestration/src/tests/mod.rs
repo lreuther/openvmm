@@ -143,6 +143,7 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
             migration_id: "test".into(),
             role,
             backend: backend.into_handle(),
+            control_connection: Default::default(),
             setup_timeout: Some(Duration::from_secs(5)),
             peer_timeout: None,
             step_timeout: Some(Duration::from_secs(5)),
@@ -351,8 +352,13 @@ struct Peer {
 impl Peer {
     async fn connect(params: StartMigrationParams, memory: GuestMemory) -> Self {
         let timeouts = Timeouts::new(&params.request);
-        let StartMigration { role, backend, .. } = params.request;
-        let session = Session::new(role, timeouts, mesh::channel().0);
+        let StartMigration {
+            role,
+            backend,
+            control_connection,
+            ..
+        } = params.request;
+        let session = Session::new(role, timeouts, control_connection, mesh::channel().0);
         let channels = session.establish("test", backend, memory).await.unwrap();
         Self { session, channels }
     }

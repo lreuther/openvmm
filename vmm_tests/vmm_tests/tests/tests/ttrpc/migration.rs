@@ -1118,6 +1118,7 @@ impl Lab {
         let parameters = StartParameters {
             migration_id: id.into(),
             connections,
+            control_connection: Default::default(),
             timeouts,
             role,
         };
@@ -1437,6 +1438,12 @@ async fn migration_client_moves_vm_multi_process(lab: Lab) -> anyhow::Result<()>
     move_and_return(lab).await
 }
 
+lab_test!(migration_client_uses_one_connection, Protocol::Grpc, &[]);
+async fn migration_client_uses_one_connection(mut lab: Lab) -> anyhow::Result<()> {
+    lab.client_options = &["--max-passes", "0", "--connections", "1"];
+    move_and_return(lab).await
+}
+
 lab_test!(migration_client_cancels, Protocol::Grpc, MULTI_PROCESS);
 /// An operator cancels the transfer.
 async fn migration_client_cancels(lab: Lab) -> anyhow::Result<()> {
@@ -1575,6 +1582,7 @@ async fn migration_compares_memory(lab: Lab) -> anyhow::Result<()> {
     let parameters = StartParameters {
         migration_id: ID.into(),
         connections: connections.source,
+        control_connection: Default::default(),
         timeouts,
         role: Role::Source(vmservice::MigrationSourceOptions {
             verify_memory_checksums: true,
@@ -1944,6 +1952,7 @@ async fn migration_guest_shuts_down(lab: Lab) -> anyhow::Result<()> {
     let parameters = StartParameters {
         migration_id: "next".into(),
         connections: lab.connect(false).await?.source,
+        control_connection: Default::default(),
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };
@@ -2018,6 +2027,7 @@ async fn migration_failure_keeps_vm_paused(lab: Lab) -> anyhow::Result<()> {
     let parameters = StartParameters {
         migration_id: "early".into(),
         connections: connections.source,
+        control_connection: Default::default(),
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };
@@ -2116,6 +2126,7 @@ async fn migration_vm_is_removed(lab: Lab) -> anyhow::Result<()> {
     let parameters = StartParameters {
         migration_id: "next".into(),
         connections: connections.destination,
+        control_connection: Default::default(),
         timeouts: Timeouts::default(),
         role: Role::Destination(Default::default()),
     };
@@ -2229,6 +2240,7 @@ async fn migration_of_restored_vm(lab: Lab) -> anyhow::Result<()> {
     let parameters = StartParameters {
         migration_id: ID.into(),
         connections: connections.source,
+        control_connection: Default::default(),
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };

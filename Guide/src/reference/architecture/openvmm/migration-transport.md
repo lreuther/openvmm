@@ -123,6 +123,11 @@ the process that runs the VM. The latter therefore needs no permission to create
 connections. The module `migration_transport_tcp::establish` contains the
 functions for both nodes.
 
+A node can use the first connection only for control frames, for example
+acknowledgements, so that guest memory does not delay them. This is the default
+if there are several connections. The setting `ConnectionPolicy` of each node
+applies to what the node sends. A single connection carries everything.
+
 ```admonish warning
 The connections are neither encrypted nor authenticated. The token that both
 nodes use only prevents accidental mix-ups between migrations. The environment
@@ -162,11 +167,11 @@ seconds and one round trip.
 | Trace events | State changes and failures. Each instance and channel has a span |
 | [Metrics](../../openvmm/logging.md#metrics) | The statistics as periodic trace events |
 
-Control frames, for example acknowledgements, share connections with guest
-memory. The transport computes how many bytes can be ahead of a control frame in
-each direction. The number depends on the size of the messages and of the socket
-buffers. A user can set a limit for it, and measure the round trips during a
-transfer.
+Control frames can share a connection with guest memory. The transport computes
+how many bytes can be ahead of a control frame in each direction. The number
+depends on the size of the messages and of the socket buffers. If the system
+adapts the size of a buffer, the largest possible size counts. A user can set a
+limit for the number, and measure the round trips during a transfer.
 
 To relate the traces of both nodes, a user can pass a trace context to the peer,
 for example a W3C `traceparent`.
@@ -231,11 +236,16 @@ cargo run --release -p migration_transport_harness -- loopback \
 
 - **Connections:** Each connection has one thread on each node. The result shows
   how busy the threads are. If one is busy all the time, add connections.
-  `--processors` binds these threads to processors.
+  `--processors` binds these threads to processors. Without
+  `--dedicated-control`, all connections carry guest memory.
 - **Compression:** `--compress` enables it. If the threads `migration-codec-<N>`
   are busy all the time, increase `--codec-threads`.
-- **Socket buffers:** On Linux, the system limits the size of socket buffers. If
-  the limit is lower than the requested size, the harness logs a warning.
+- **Receive buffers:** Linux adapts their size by default. A fixed size
+  (`--receive-buffer`) limits how much data is ahead of a control frame on a
+  shared connection. But if the receiver is briefly too slow, Linux can drop
+  packets, and the connection then stalls for 200 ms or longer.
+- **Limits of the system:** Linux limits the size of socket buffers. If the
+  limit is lower than the requested size, the harness logs a warning.
   `--raise-system-limits` raises the limit. This needs root, affects the whole
   system, and lasts until the next restart.
 

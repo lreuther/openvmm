@@ -1612,6 +1612,18 @@ message MigrationTransport {
     }
 }
 
+// How a node uses the first connection for what it sends.
+enum MigrationControlConnection {
+    // Same as MIGRATION_CONTROL_CONNECTION_DEDICATED.
+    MIGRATION_CONTROL_CONNECTION_UNSPECIFIED = 0;
+    // It carries only control messages. The other connections carry the content of
+    // the VM, which then does not delay the control messages. If there is only one
+    // connection, it carries everything.
+    MIGRATION_CONTROL_CONNECTION_DEDICATED = 1;
+    // It also carries the content of the VM.
+    MIGRATION_CONTROL_CONNECTION_SHARED = 2;
+}
+
 // Established and authenticated TCP connections of one attempt.
 message TcpMigrationConnections {
     // The 16-byte token with which the connections were established.
@@ -1624,6 +1636,9 @@ message TcpMigrationConnections {
     // platform reports no limit.
     optional uint64 send_backlog_bytes = 3;
     optional uint64 receive_backlog_bytes = 4;
+    // Each node can have its own value. A value that this version does not know
+    // causes the status UNIMPLEMENTED.
+    MigrationControlConnection control_connection = 5;
 }
 
 // If a timeout is not set, OpenVMM uses its default. 0 is invalid.

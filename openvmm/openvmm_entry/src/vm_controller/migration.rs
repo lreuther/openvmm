@@ -338,6 +338,7 @@ mod tests {
                     },
                 }
                 .into(),
+                control_connection: Default::default(),
                 setup_timeout: None,
                 peer_timeout: None,
                 step_timeout: None,
