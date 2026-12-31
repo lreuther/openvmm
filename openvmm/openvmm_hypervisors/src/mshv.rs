@@ -59,6 +59,11 @@ impl hypervisor_resources::HypervisorProbe for MshvProbe {
     fn finds_changed_memory(&self) -> bool {
         virt_mshv::is_dirty_tracking_available()
     }
+
+    fn supports_missing_pages(&self) -> bool {
+        // TODO: hard-coded for a private build. See `virt::Partition` of `virt_mshv`.
+        cfg!(guest_arch = "x86_64")
+    }
 }
 
 #[cfg(test)]

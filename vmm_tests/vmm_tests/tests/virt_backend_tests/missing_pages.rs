@@ -281,6 +281,9 @@ impl TestVm {
         missing_pages().for_each(|page| bitmap.insert(page as usize..page as usize + 1));
         missing.set_missing(Block::containing(0), &bitmap)?;
         missing.activate()?;
+        if let Some(time) = partition.supports_time_control() {
+            time.thaw_time();
+        }
         let vps = binders.into_iter().zip(registers).zip(0..);
         let vps = vps.map(|((binder, registers), index)| {
             VpThread::new(partition.clone(), VpIndex::new(index), binder, registers)

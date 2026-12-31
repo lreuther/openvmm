@@ -30,6 +30,7 @@ use hvdef::HvMessage;
 use hvdef::HvMessageType;
 use hvdef::HvPartitionPropertyCode;
 use hvdef::HvProcessorVendor;
+use hvdef::HvRegisterValue;
 use hvdef::HvX64RegisterName;
 use hvdef::HvX64RegisterPage;
 use hvdef::Vtl;
@@ -737,6 +738,84 @@ impl virt::Partition for MshvPartition {
                 }
             }
         }
+    }
+
+    fn supports_missing_pages(&self) -> bool {
+        // TODO: hard-coded for a private build. This needs movable memory
+        // (`hv_no_movbl_pgs=N`), and a driver that waits for the content of a page. The
+        // driver has no capability that reports this. With pinned memory, a VP would read
+        // the wrong content without an error.
+        //
+        // The memory of an isolated VM is not accessible for this process.
+        self.inner.isolation.snp().is_none()
+    }
+
+    fn hypervisor_accessed_pages(&self) -> Result<Vec<u64>, Error> {
+        // The first two belong to the VM.
+        let [hypercall, tsc] = self.inner.get_vp_registers(
+            VpIndex::BSP,
+            [
+                HvX64RegisterName::Hypercall,
+                HvX64RegisterName::ReferenceTsc,
+            ],
+        )?;
+        let hypercall = hvdef::hypercall::MsrHypercallContents::from(hypercall.as_u64());
+        let tsc = hvdef::HvRegisterReferenceTsc::from(tsc.as_u64());
+        let mut pages = Vec::new();
+        pages.extend(hypercall.enable().then(|| hypercall.gpn()));
+        pages.extend(tsc.enable().then(|| tsc.gpn()));
+        for vp in &self.inner.vps {
+            let [assist, messages, event_flags] = self.inner.get_vp_registers(
+                vp.vp_info.base.vp_index,
+                [
+                    HvX64RegisterName::VpAssistPage,
+                    HvX64RegisterName::Sipp,
+                    HvX64RegisterName::Sifp,
+                ],
+            )?;
+            let assist = hvdef::HvRegisterVpAssistPage::from(assist.as_u64());
+            pages.extend(assist.enabled().then(|| assist.gpa_page_number()));
+            for page in [messages, event_flags] {
+                let page = hvdef::HvSynicSimpSiefp::from(page.as_u64());
+                pages.extend(page.enabled().then(|| page.base_gpn()));
+            }
+        }
+        Ok(pages)
+    }
+}
+
+impl MshvPartitionInner {
+    /// Gets registers of any VP. Only the binder of a VP has its file, but the driver
+    /// also accepts this hypercall for the file of the partition.
+    fn get_vp_registers<const N: usize>(
+        &self,
+        vp_index: VpIndex,
+        names: [HvX64RegisterName; N],
+    ) -> Result<[HvRegisterValue; N], Error> {
+        use mshv_bindings::mshv_root_hvcall;
+
+        let header = hvdef::hypercall::GetSetVpRegisters {
+            partition_id: 0,
+            vp_index: vp_index.index(),
+            target_vtl: None.into(),
+            rsvd: [0; 3],
+        };
+        let input = [header.as_bytes(), names.as_bytes()].concat();
+        let mut values = [HvRegisterValue::new_zeroed(); N];
+        let mut args = mshv_root_hvcall {
+            code: hvdef::HypercallCode::HvCallGetVpRegisters.0,
+            reps: N as u16,
+            in_sz: input.len() as u16,
+            out_sz: size_of_val(&values) as u16,
+            in_ptr: input.as_ptr() as u64,
+            out_ptr: (&raw mut values) as u64,
+            ..Default::default()
+        };
+        self.vmfd
+            .hvcall(&mut args)
+            .map_err(|err| ErrorInner::Register(err.into()))?;
+        assert_eq!(usize::from(args.reps), N);
+        Ok(values)
     }
 }
 

@@ -46,6 +46,7 @@ enum MissingPages {
     /// the page.
     CanWait,
     /// Contains the reason.
+    #[expect(dead_code, reason = "a private build lets MSHV wait")]
     CannotWait(&'static str),
 }
 
@@ -105,7 +106,9 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("disk_handle", "movable", LockedForIo, CanWait),
     ("disk_handle", "physical_disk", Logged, CanWait),
     ("hypervisor", "kvm", LockedPermanently, CanWait),
-    ("hypervisor", "mshv", LockedPermanently, CannotWait(PINNED)),
+    // TODO: hard-coded for a private build. This needs movable memory, and a driver that
+    // waits for missing pages. The driver has no capability that reports this.
+    ("hypervisor", "mshv", LockedPermanently, CanWait),
     ("hypervisor", "whp", LockedPermanently, CanWait),
     ("ioapic_routing", "platform", NoAccess, CanWait),
     ("keyboard_input_handle", "keyboard", NoAccess, CanWait),
@@ -134,7 +137,6 @@ const BACKENDS: &[(&str, &str, MemoryAccess, MissingPages)] = &[
     ("watchdog_platform", "platform", NoAccess, CanWait),
 ];
 
-const PINNED: &str = "the driver of the hypervisor pins all guest memory";
 const GENERATION_1: &str = "a part of a VM of generation 1, whose video memory would be lost";
 const OTHER_PROCESS: &str = "another process writes the guest memory";
 const ASSIGNED: &str = "an assigned device writes the guest memory";
@@ -381,13 +383,10 @@ mod tests {
             units,
             ..Default::default()
         };
-        let expected = [
-            MigrationErrorItem::new("hypervisor:mshv", PINNED),
-            MigrationErrorItem::new(
-                "network",
-                "cannot wait for missing content of the guest memory",
-            ),
-        ];
+        let expected = [MigrationErrorItem::new(
+            "network",
+            "cannot wait for missing content of the guest memory",
+        )];
         assert_eq!(inventory.cannot_wait(), expected);
     }
 }
