@@ -287,10 +287,10 @@ impl<K: Kernel> AccessStateSource for AccessBits<K> {
     /// an earlier change: it can be off as soon as the hypervisor starts to disable the bits.
     /// The next change first completes the earlier one.
     fn enable(&self) -> Result<(), DirtyTrackingError> {
-        // TODO: Remove this after the race test has passed on such hosts.
+        // TODO: Remove this after the race test has passed on hosts that are not nested.
         tracing::warn!(
             host_support = ?self.support,
-            "the search for changed memory is not validated on MSHV yet"
+            "the search for changed memory was only tested on nested MSHV hosts"
         );
         let version = self.kernel.mapping_version();
         self.mapping_version.store(version, Ordering::Relaxed);

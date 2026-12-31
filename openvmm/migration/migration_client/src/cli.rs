@@ -9,6 +9,7 @@ use crate::api::Vmm;
 use crate::api::describe_error;
 use crate::api::random_id;
 use crate::workflow;
+use crate::workflow::DestinationOptions;
 use crate::workflow::SourceOptions;
 use anyhow::Context as _;
 use clap::Parser;
@@ -21,6 +22,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use vmservice::MigrationControlConnection;
 use vmservice::MigrationFinalizeAction;
 use vmservice::MigrationNotReadyAction;
 
@@ -67,6 +69,8 @@ enum Command {
         #[clap(flatten)]
         vm: VmOptions,
         #[clap(flatten)]
+        tcp: TcpOptions,
+        #[clap(flatten)]
         timeouts: Timeouts,
         /// Do not check that each page of the guest memory arrives
         #[clap(long)]
@@ -83,9 +87,12 @@ enum Command {
         /// The address on which the client of the destination listens
         #[clap(long, value_name = "ADDRESS:PORT")]
         connect: SocketAddr,
-        /// The number of TCP connections for the migration
-        #[clap(long, default_value = "2", value_parser = clap::value_parser!(u32).range(1..=8))]
+        /// The number of TCP connections for the migration. By default, the first one
+        /// carries only control messages if there are several
+        #[clap(long, default_value = "3", value_parser = clap::value_parser!(u32).range(1..=8))]
         connections: u32,
+        #[clap(flatten)]
+        tcp: TcpOptions,
         /// Identifies the migration. The default is random
         #[clap(long)]
         id: Option<String>,
@@ -127,6 +134,43 @@ enum Command {
         #[clap(long, value_enum)]
         action: Action,
     },
+}
+
+/// How this node uses the TCP connections. The other node can have other settings
+#[derive(Debug, Clone, clap::Args)]
+struct TcpOptions {
+    /// How this node uses the first connection for what it sends
+    #[clap(long, value_enum, default_value_t = ControlConnection::Dedicated)]
+    control_connection: ControlConnection,
+    /// Use a receive buffer with a fixed size for each connection, in MiB. By default,
+    /// Linux adapts the size
+    #[clap(long, value_name = "MIB", value_parser = clap::value_parser!(u32).range(1..=1024))]
+    receive_buffer: Option<u32>,
+}
+
+#[derive(Debug, Copy, Clone, clap::ValueEnum)]
+enum ControlConnection {
+    /// Only for control messages, if there are several connections
+    Dedicated,
+    /// Also for the content of the VM
+    Shared,
+}
+
+impl TcpOptions {
+    fn control_connection(&self) -> MigrationControlConnection {
+        match self.control_connection {
+            ControlConnection::Dedicated => MigrationControlConnection::Dedicated,
+            ControlConnection::Shared => MigrationControlConnection::Shared,
+        }
+    }
+
+    fn limits(&self) -> TcpStreamLimits {
+        let mut limits = TcpStreamLimits::default();
+        if let Some(size) = self.receive_buffer {
+            limits.receive_buffer = Some(size * 1024 * 1024);
+        }
+        limits
+    }
 }
 
 /// How the source sends the memory. The defaults are the ones of OpenVMM
@@ -330,26 +374,31 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             endpoint,
             listen,
             vm,
+            tcp,
             timeouts,
             no_verify_pages,
             allow_post_copy,
         } => {
             let vmm = Vmm::new(driver, &endpoint);
-            let limits = TcpStreamLimits::default();
+            let limits = tcp.limits();
             let listener = MigrationListener::bind(Arc::new(driver.clone()), listen, &limits)?;
             print(&format!("listening on {}", listener.local_addr()));
-            let options = vmservice::MigrationDestinationOptions {
-                verify_received_pages: no_verify_pages.then_some(false),
-                allow_post_copy,
+            let options = DestinationOptions {
+                config: vm.config()?,
+                control_connection: tcp.control_connection(),
+                timeouts,
+                options: vmservice::MigrationDestinationOptions {
+                    verify_received_pages: no_verify_pages.then_some(false),
+                    allow_post_copy,
+                },
             };
-            let config = vm.config()?;
-            workflow::run_destination(driver, &vmm, &listener, config, timeouts, options, print)
-                .await
+            workflow::run_destination(driver, &vmm, &listener, options, print).await
         }
         Command::Source {
             endpoint,
             connect,
             connections,
+            tcp,
             id,
             timeouts,
             outcome_timeout,
@@ -363,6 +412,8 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
                     None => random_id()?,
                 },
                 connections,
+                limits: tcp.limits(),
+                control_connection: tcp.control_connection(),
                 timeouts,
                 options: vmservice::MigrationSourceOptions {
                     verify_memory_checksums: verify_checksums,
@@ -471,6 +522,39 @@ mod tests {
             let connections = ["--connections", connections];
             let arguments = source.iter().chain(&connections);
             assert_eq!(Cli::try_parse_from(arguments).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn tcp_options_change_the_defaults() {
+        const MIB: u32 = 1024 * 1024;
+        use MigrationControlConnection::Dedicated;
+        use MigrationControlConnection::Shared;
+        let default = TcpStreamLimits::default().receive_buffer;
+        for (arguments, connections, control, receive_buffer) in [
+            ("", 3, Dedicated, default),
+            ("--connections 1", 1, Dedicated, default),
+            (
+                "--connections 2 --control-connection shared --receive-buffer 4",
+                2,
+                Shared,
+                Some(4 * MIB),
+            ),
+            ("--receive-buffer 1024", 3, Dedicated, Some(1024 * MIB)),
+        ] {
+            let source = ["client", "source", "--rpc", "a", "--connect", "[::1]:1"];
+            let arguments = source.into_iter().chain(arguments.split_whitespace());
+            let Command::Source {
+                connections: count,
+                tcp,
+                ..
+            } = Cli::parse_from(arguments).command
+            else {
+                unreachable!()
+            };
+            assert_eq!(count, connections);
+            assert_eq!(tcp.control_connection(), control);
+            assert_eq!(tcp.limits().receive_buffer, receive_buffer);
         }
     }
 }

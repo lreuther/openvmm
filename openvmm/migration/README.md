@@ -177,6 +177,17 @@ The source sends the memory while the VM runs. Other options of the command
 `--not-ready`. If the hypervisor of the source cannot find the memory that the VM
 changes, use `--max-passes 0`.
 
+By default, the source creates three TCP connections: one for control messages, and two
+for the content of the VM. Options of the command `source` change this:
+
+- `--connections 1` uses one connection for everything.
+- `--control-connection shared` uses all connections for the content of the VM.
+- `--receive-buffer 4` sets a fixed size of the receive buffers, in MiB. By default,
+  Linux adapts the size.
+
+The last two only affect one node. Also add them to the command `destination` if both
+nodes must use them.
+
 `--not-ready post-copy` of the source, together with `--allow-post-copy` of the
 destination, runs the VM before all of its memory has arrived. **If a node or the
 connection fails before that, the VM is lost.** The source only does this if it has an

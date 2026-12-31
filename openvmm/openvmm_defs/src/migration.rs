@@ -23,6 +23,8 @@ pub struct StartMigration {
     pub role: Role,
     /// The transport of the request, with its connections.
     pub backend: BackendHandle,
+    /// How this node uses the first connection.
+    pub control_connection: ControlConnection,
     /// How long to wait until both nodes are ready.
     pub setup_timeout: Option<Duration>,
     /// How long the other node can be silent.
@@ -44,6 +46,17 @@ pub struct StartMigration {
     pub readiness: ReadinessPolicy,
     /// Source: the number of threads that find and send changed memory.
     pub memory_walkers: u32,
+}
+
+/// How a node uses the first connection for what it sends. Has no effect if there is only one
+/// connection.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, MeshPayload)]
+pub enum ControlConnection {
+    /// It only carries control messages, so that the content of the VM does not delay them.
+    #[default]
+    Dedicated,
+    /// It also carries the content of the VM.
+    Shared,
 }
 
 /// When the source stops the VM for the rest of the transfer.

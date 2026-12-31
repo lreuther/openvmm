@@ -469,16 +469,18 @@ impl EnabledProvider for EnabledLoopback {
     async fn create(
         self: Arc<Self>,
         payload: mesh::OwnedMessage,
-        _params: BackendParams,
+        params: BackendParams,
     ) -> Result<Box<dyn Backend>, ProviderError> {
         let LoopbackHandle { id } = payload.parse().map_err(ProviderError::Decode)?;
-        let backend = PARKED
+        let mut backend = PARKED
             .lock()
             .as_mut()
             .and_then(|parked| parked.remove(&id))
             .ok_or(ProviderError::InvalidHandle(
                 "backend is not in this process",
             ))?;
+        backend.config.connection_policy = params.connection_policy;
+        backend.description.connection_policy = params.connection_policy;
         Ok(Box::new(backend))
     }
 }

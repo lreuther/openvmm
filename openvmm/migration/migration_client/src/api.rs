@@ -59,6 +59,8 @@ pub struct StartParameters {
     pub migration_id: String,
     /// The connections.
     pub connections: TcpConnectionSet,
+    /// How the node uses the first connection.
+    pub control_connection: vmservice::MigrationControlConnection,
     /// The time limits.
     pub timeouts: Timeouts,
     /// The role of the node, with its options.
@@ -264,6 +266,7 @@ impl Vmm {
         let StartParameters {
             migration_id,
             connections,
+            control_connection,
             timeouts,
             role,
         } = parameters;
@@ -291,6 +294,7 @@ impl Vmm {
                         socket_names,
                         send_backlog_bytes: connections.terms.send_backlog,
                         receive_backlog_bytes: connections.terms.receive_backlog,
+                        control_connection: control_connection as i32,
                     },
                 )),
             }),

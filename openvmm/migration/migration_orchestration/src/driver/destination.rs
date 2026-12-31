@@ -131,7 +131,12 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
         Err(reasons) => (None, PostCopySupport::NotSupported(reasons)),
     };
     let destination = DestinationIo {
-        session: Session::new(Role::Destination, Timeouts::new(&request), reports),
+        session: Session::new(
+            Role::Destination,
+            Timeouts::new(&request),
+            request.control_connection,
+            reports,
+        ),
         timeline: Timeline::default(),
         clocks: Default::default(),
         guest_memory: guest_memory.clone(),

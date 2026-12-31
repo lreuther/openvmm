@@ -126,6 +126,8 @@ async fn latency_under_load(driver: DefaultDriver) {
     let transport = TransportOptions {
         probe_interval_ms: 1,
         control_delay_limit: Some(ByteSize(16 * MIB)),
+        // Without a fixed size, the bound depends on the settings of the system.
+        receive_buffer: Some(ByteSize(4 * MIB)),
         // Every computer is faster than that.
         service_rate_mbps: Some(10),
         ..connections(2)

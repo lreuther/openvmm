@@ -115,7 +115,12 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
         events: mut owner_events,
     } = owner;
     let source = SourceIo {
-        session: Session::new(Role::Source, Timeouts::new(&request), reports),
+        session: Session::new(
+            Role::Source,
+            Timeouts::new(&request),
+            request.control_connection,
+            reports,
+        ),
         owner,
         timeline: Timeline::default(),
         description,

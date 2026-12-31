@@ -55,11 +55,12 @@ pub struct BackendParams {
 }
 
 impl BackendParams {
-    /// Returns parameters with the default settings.
+    /// Returns parameters with the default settings. If there are several
+    /// connections, connection 0 is only for control frames.
     pub fn new(role: Role) -> Self {
         Self {
             role,
-            connection_policy: ConnectionPolicy::Shared,
+            connection_policy: ConnectionPolicy::DedicatedControl,
         }
     }
 

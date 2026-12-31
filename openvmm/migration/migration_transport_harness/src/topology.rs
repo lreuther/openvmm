@@ -76,7 +76,7 @@ pub struct TransportOptions {
     pub dedicated_control: bool,
 
     /// The size of the receive buffer of each socket, or 0 to let the system
-    /// decide
+    /// decide. By default, only Linux decides
     #[clap(long)]
     pub receive_buffer: Option<ByteSize>,
 

@@ -346,10 +346,20 @@ pub(crate) fn describe_missing_memory(memory: &vmservice::MigrationPostCopyStatu
 pub(crate) struct SourceOptions {
     pub migration_id: String,
     pub connections: u32,
+    pub limits: TcpStreamLimits,
+    pub control_connection: vmservice::MigrationControlConnection,
     pub timeouts: Timeouts,
     pub options: vmservice::MigrationSourceOptions,
     /// How long to wait for the outcome on the destination after the transfer.
     pub outcome_timeout: Duration,
+}
+
+/// The options of the destination.
+pub(crate) struct DestinationOptions {
+    pub config: vmservice::VmConfig,
+    pub control_connection: vmservice::MigrationControlConnection,
+    pub timeouts: Timeouts,
+    pub options: vmservice::MigrationDestinationOptions,
 }
 
 /// Moves the VM of a node to the node whose client listens on `address`.
@@ -362,7 +372,7 @@ pub(crate) async fn run_source(
 ) -> anyhow::Result<Verdict> {
     let id = options.migration_id.as_str();
     node.check_support().await?;
-    let mut link = Link::connect(driver, address, &TcpStreamLimits::default()).await?;
+    let mut link = Link::connect(driver, address, &options.limits).await?;
     print(&format!("migration ID: {id}"));
     if let Err(error) = start_source(driver, node, address, &options, &mut link).await {
         // The other client must not wait for a source that never starts. It does
@@ -499,13 +509,13 @@ async fn start_source(
     })
     .await?;
     expect(link, Message::Ready).await?;
-    let limits = TcpStreamLimits::default();
-    let connect = connect_instance(driver, address, token, options.connections, &limits);
+    let connect = connect_instance(driver, address, token, options.connections, &options.limits);
     let connections = in_time(connect).await?;
     expect(link, Message::Started).await?;
     let start = node.start_migration(StartParameters {
         migration_id: options.migration_id.clone(),
         connections,
+        control_connection: options.control_connection,
         timeouts: options.timeouts,
         role: Role::Source(options.options.clone()),
     });
@@ -572,14 +582,12 @@ pub(crate) async fn run_destination(
     driver: &(impl ?Sized + Driver),
     node: &impl Node,
     listener: &MigrationListener,
-    config: vmservice::VmConfig,
-    timeouts: Timeouts,
-    options: vmservice::MigrationDestinationOptions,
+    options: DestinationOptions,
     print: Print<'_>,
 ) -> anyhow::Result<Verdict> {
     node.check_support().await?;
     let mut link = Link::accept(driver, listener).await?;
-    let started = start_destination(node, listener, config, timeouts, options, &mut link);
+    let started = start_destination(node, listener, options, &mut link);
     let id = match started.await {
         Ok(id) => id,
         Err(error) => {
@@ -628,9 +636,7 @@ pub(crate) async fn run_destination(
 async fn start_destination(
     node: &impl Node,
     listener: &MigrationListener,
-    config: vmservice::VmConfig,
-    timeouts: Timeouts,
-    options: vmservice::MigrationDestinationOptions,
+    options: DestinationOptions,
     link: &mut Link,
 ) -> anyhow::Result<String> {
     let (migration_id, token, connections, disks) = match link.receive().await? {
@@ -651,7 +657,7 @@ async fn start_destination(
         .map(|disk| prost::Message::decode(disk.as_slice()));
     let disks = disks.collect::<Result<_, _>>();
     let disks = disks.context("the other client sent an invalid disk")?;
-    let create = node.create_destination(config, disks).await;
+    let create = node.create_destination(options.config, disks).await;
     create.context("OpenVMM on the destination did not create the VM")?;
     let started = async {
         link.send(&Message::Ready).await?;
@@ -668,8 +674,9 @@ async fn start_destination(
         let start = node.start_migration(StartParameters {
             migration_id: migration_id.clone(),
             connections,
-            timeouts,
-            role: Role::Destination(options),
+            control_connection: options.control_connection,
+            timeouts: options.timeouts,
+            role: Role::Destination(options.options),
         });
         start
             .await
@@ -1040,6 +1047,8 @@ mod tests {
         SourceOptions {
             migration_id: "m".into(),
             connections: 3,
+            limits: TcpStreamLimits::default(),
+            control_connection: Default::default(),
             timeouts: Timeouts::default(),
             options: Default::default(),
             outcome_timeout: Duration::from_secs(5),
@@ -1057,19 +1066,14 @@ mod tests {
         destination: &FakeNode,
     ) -> [anyhow::Result<Verdict>; 2] {
         let listener = listen(driver);
-        let config = vmservice::VmConfig::default();
-        let timeouts = Timeouts::default();
         let source = run_source(driver, source, listener.local_addr(), options(), &print);
-        let options = Default::default();
-        let destination = run_destination(
-            driver,
-            destination,
-            &listener,
-            config,
-            timeouts,
-            options,
-            &print,
-        );
+        let options = DestinationOptions {
+            config: Default::default(),
+            control_connection: Default::default(),
+            timeouts: Timeouts::default(),
+            options: Default::default(),
+        };
+        let destination = run_destination(driver, destination, &listener, options, &print);
         futures::future::join(source, destination).await.into()
     }
 

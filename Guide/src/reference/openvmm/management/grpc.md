@@ -171,6 +171,15 @@ short, but a failure during the transfer can lose the VM.
 request, and then takes the sockets out of the registry. If the request itself is
 invalid, the sockets stay there, and you can use them again.
 
+You can use one to eight connections. If there are several, each node uses the first
+one only for control messages, so that the content of the VM does not delay them. To
+also send the content of the VM on it, set `control_connection` to
+`MIGRATION_CONTROL_CONNECTION_SHARED`. Three connections are a good start.
+
+On Linux, do not set the size of the receive buffers (`SO_RCVBUF`). With a fixed size,
+Linux can drop packets if the receiver is briefly too slow. This can make the blackout
+200 ms longer, or more.
+
 Afterwards, the VM worker checks the VM. If it rejects the VM, the sockets are
 closed, although the attempt did not start. Establish new connections after one of
 these errors, and register them with new names:
