@@ -135,6 +135,7 @@ pub async fn run_destination(params: StartMigrationParams, vm: Vm, owner: Owner)
             Role::Destination,
             Timeouts::new(&request),
             request.control_connection,
+            request.compression,
             reports,
         ),
         timeline: Timeline::default(),

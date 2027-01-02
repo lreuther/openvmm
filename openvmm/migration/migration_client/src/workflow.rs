@@ -348,6 +348,7 @@ pub(crate) struct SourceOptions {
     pub connections: u32,
     pub limits: TcpStreamLimits,
     pub control_connection: vmservice::MigrationControlConnection,
+    pub compression: Option<vmservice::MigrationCompression>,
     pub timeouts: Timeouts,
     pub options: vmservice::MigrationSourceOptions,
     /// How long to wait for the outcome on the destination after the transfer.
@@ -358,6 +359,7 @@ pub(crate) struct SourceOptions {
 pub(crate) struct DestinationOptions {
     pub config: vmservice::VmConfig,
     pub control_connection: vmservice::MigrationControlConnection,
+    pub compression: Option<vmservice::MigrationCompression>,
     pub timeouts: Timeouts,
     pub options: vmservice::MigrationDestinationOptions,
 }
@@ -516,6 +518,7 @@ async fn start_source(
         migration_id: options.migration_id.clone(),
         connections,
         control_connection: options.control_connection,
+        compression: options.compression.clone(),
         timeouts: options.timeouts,
         role: Role::Source(options.options.clone()),
     });
@@ -675,6 +678,7 @@ async fn start_destination(
             migration_id: migration_id.clone(),
             connections,
             control_connection: options.control_connection,
+            compression: options.compression,
             timeouts: options.timeouts,
             role: Role::Destination(options.options),
         });
@@ -1049,6 +1053,7 @@ mod tests {
             connections: 3,
             limits: TcpStreamLimits::default(),
             control_connection: Default::default(),
+            compression: None,
             timeouts: Timeouts::default(),
             options: Default::default(),
             outcome_timeout: Duration::from_secs(5),
@@ -1070,6 +1075,7 @@ mod tests {
         let options = DestinationOptions {
             config: Default::default(),
             control_connection: Default::default(),
+            compression: None,
             timeouts: Timeouts::default(),
             options: Default::default(),
         };

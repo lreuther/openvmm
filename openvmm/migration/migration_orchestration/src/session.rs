@@ -33,6 +33,7 @@ use migration_transport::ChannelKey;
 use migration_transport::ChannelOpenError;
 use migration_transport::ChannelReceiver;
 use migration_transport::ChannelSender;
+use migration_transport::CompressionPolicy;
 use migration_transport::ConnectionPolicy;
 use migration_transport::FailureDetection;
 use migration_transport::FatalError;
@@ -52,6 +53,7 @@ use migration_transport::registry::BackendParams;
 use migration_transport::registry::BackendRegistry;
 use migration_transport_defs::BackendHandle;
 use migration_transport_defs::ProviderPolicy;
+use openvmm_defs::migration::Compression;
 use openvmm_defs::migration::ControlConnection;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
@@ -119,6 +121,7 @@ pub struct Session {
     role: Role,
     timeouts: Timeouts,
     control_connection: ControlConnection,
+    compression: Compression,
     /// Not set until the nodes are connected.
     instance: OnceLock<TransportInstance>,
     reporter: Arc<Reporter>,
@@ -219,12 +222,14 @@ impl Session {
         role: Role,
         timeouts: Timeouts,
         control_connection: ControlConnection,
+        compression: Compression,
         reports: mesh::Sender<MigrationReport>,
     ) -> Self {
         Self {
             role,
             timeouts,
             control_connection,
+            compression,
             instance: OnceLock::new(),
             reporter: Arc::new(Reporter {
                 reports: Mutex::new(Some(reports)),
@@ -493,6 +498,14 @@ impl Session {
             })?;
         let mut config = InstanceConfig::new(self.role, id);
         config.guest_memory = Some(guest_memory);
+        if let Compression::Lz4 { threads } = self.compression {
+            // A node that does not compress cannot decompress either, so the setup fails then.
+            config.compression = CompressionPolicy::Lz4 {
+                block_size: migration_transport::BlockSize::DEFAULT,
+                required: true,
+            };
+            config.codec_threads = threads as usize;
+        }
         config.timeouts.negotiation = self.timeouts.setup;
         config.timeouts.failure_detection = failure_detection(self.timeouts.peer);
         config.timeouts.abort = CLOSE_TIMEOUT;
@@ -830,8 +843,15 @@ mod tests {
     async fn abort_is_more_exact_than_the_lost_connection(driver: DefaultDriver) {
         let (source, destination) = LoopbackBackend::pair(&LoopbackConfig::default());
         let faults = source.faults();
-        let nodes = [Role::Source, Role::Destination]
-            .map(|role| Session::new(role, TIMEOUTS, Default::default(), mesh::channel().0));
+        let nodes = [Role::Source, Role::Destination].map(|role| {
+            Session::new(
+                role,
+                TIMEOUTS,
+                Default::default(),
+                Default::default(),
+                mesh::channel().0,
+            )
+        });
         let [source_node, destination_node] = &nodes;
         let memory = || GuestMemory::allocate(4096);
         let (channels, _peer) = futures::future::try_join(
@@ -872,9 +892,20 @@ mod tests {
                 ..Default::default()
             };
             let backends = LoopbackBackend::pair(&config);
-            let source = Session::new(Role::Source, TIMEOUTS, source, mesh::channel().0);
-            let destination =
-                Session::new(Role::Destination, TIMEOUTS, destination, mesh::channel().0);
+            let source = Session::new(
+                Role::Source,
+                TIMEOUTS,
+                source,
+                Compression::None,
+                mesh::channel().0,
+            );
+            let destination = Session::new(
+                Role::Destination,
+                TIMEOUTS,
+                destination,
+                Compression::None,
+                mesh::channel().0,
+            );
             let memory = || GuestMemory::allocate(4096);
             let _channels = futures::future::try_join(
                 source.establish("test", backends.0.into_handle(), memory()),
@@ -885,6 +916,55 @@ mod tests {
             let bounds = source.instance.get().unwrap().control_delay_bounds();
             assert_eq!(bounds.outbound.bulk_shares_connection, source_shares);
             assert_eq!(bounds.inbound.bulk_shares_connection, destination_shares);
+        }
+    }
+
+    /// Both nodes must use the same algorithm, but each one selects its threads.
+    #[async_test]
+    async fn nodes_agree_on_the_compression() {
+        let lz4 = |threads| Compression::Lz4 { threads };
+        for (source, destination, compressed) in [
+            (Compression::None, Compression::None, Some(false)),
+            (lz4(1), lz4(3), Some(true)),
+            (lz4(2), Compression::None, None),
+            (Compression::None, lz4(2), None),
+        ] {
+            let backends = LoopbackBackend::pair(&LoopbackConfig::default());
+            let session = |role, compression| {
+                Session::new(
+                    role,
+                    TIMEOUTS,
+                    Default::default(),
+                    compression,
+                    mesh::channel().0,
+                )
+            };
+            let source = session(Role::Source, source);
+            let destination = session(Role::Destination, destination);
+            let memory = || GuestMemory::allocate(4096);
+            let results = futures::future::join(
+                source.establish("test", backends.0.into_handle(), memory()),
+                destination.establish("test", backends.1.into_handle(), memory()),
+            )
+            .await;
+            match compressed {
+                Some(compressed) => {
+                    results.0.unwrap();
+                    results.1.unwrap();
+                    for node in [&source, &destination] {
+                        let negotiated = node.instance.get().unwrap().negotiated().compression;
+                        assert_eq!(negotiated.is_some(), compressed);
+                    }
+                }
+                None => {
+                    for result in [results.0, results.1] {
+                        let Err(error) = result else {
+                            panic!("the setup succeeded")
+                        };
+                        assert_eq!(error.reason, Reason::Incompatible, "{error:?}");
+                    }
+                }
+            }
         }
     }
 }

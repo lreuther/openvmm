@@ -119,6 +119,7 @@ pub async fn run_source(params: StartMigrationParams, vm: Vm, owner: Owner) {
             Role::Source,
             Timeouts::new(&request),
             request.control_connection,
+            request.compression,
             reports,
         ),
         owner,
