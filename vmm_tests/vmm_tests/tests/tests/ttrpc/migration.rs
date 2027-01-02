@@ -686,6 +686,8 @@ struct Lab {
     client_options: &'static [&'static str],
     /// The options of the destination for the client.
     destination_client_options: &'static [&'static str],
+    /// The bytes that the relay of the client commands forwards before it stalls.
+    stall_after: u64,
     /// The guest can run on the destination before all of its memory has arrived.
     allow_post_copy: bool,
     devices: Devices,
@@ -778,6 +780,7 @@ impl Lab {
             options: stop_first(),
             client_options: &["--max-passes", "0"],
             destination_client_options: &[],
+            stall_after: STALL_AFTER,
             allow_post_copy: false,
             devices,
             dir,
@@ -1191,7 +1194,7 @@ impl Lab {
         let address_send = Mutex::new(Some(address_send));
         let destination = self.destination_command(&address_send);
         let source = async {
-            let relay = Relay::new(address.await?)?;
+            let relay = Relay::with_budget(address.await?, self.stall_after)?;
             let mut arguments = vec!["--connect".into(), relay.address.to_string()];
             arguments.extend(self.client_options.iter().map(|&s| s.into()));
             relay_send.send(relay);
@@ -1454,6 +1457,8 @@ lab_test!(migration_client_compresses, Protocol::Grpc, &[]);
 async fn migration_client_compresses(mut lab: Lab) -> anyhow::Result<()> {
     lab.client_options = &["--max-passes", "0", "--compress", "--codec-threads", "1"];
     lab.destination_client_options = &["--compress", "--codec-threads", "3"];
+    // The compressed memory is smaller than the default budget.
+    lab.stall_after = STALL_EARLY_AFTER;
     move_and_return(lab).await
 }
 
