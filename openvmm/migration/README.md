@@ -168,6 +168,11 @@ Add `--disk path/to/disk.img` to `VM` for a VM with a SCSI disk. Both nodes must
 open the file. The client of the source reads the properties of the disks, and passes them to
 the other client.
 
+On Linux, add `--tap <NAME>` to `VM` for a VMBus network adapter with a TAP device. The
+device must exist on both nodes, for example in a bridge with the network adapter of the
+host. Each `--tap` adds an adapter. Its ID and MAC address depend only on its position, so
+they are equal on both nodes.
+
 Both clients print how long the VM did not run. With the option
 `--verify-checksums` of the command `source`, the nodes compare the complete guest
 memory before the VM runs on the destination.

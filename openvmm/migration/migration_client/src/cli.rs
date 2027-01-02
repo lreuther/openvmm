@@ -274,6 +274,10 @@ struct VmOptions {
     /// The file of a SCSI disk, which both nodes must be able to open. Can be used several times
     #[clap(long, value_name = "FILE")]
     disk: Vec<PathBuf>,
+    /// A Linux TAP device for a VMBus network adapter. It must exist on both nodes. Can be
+    /// used several times
+    #[clap(long, value_name = "NAME")]
+    tap: Vec<String>,
 }
 
 impl VmOptions {
@@ -294,6 +298,22 @@ impl VmOptions {
             })
         });
         let scsi_disks = disks.collect::<anyhow::Result<_>>()?;
+        anyhow::ensure!(self.tap.len() <= 255, "too many network adapters");
+        // The ID and the MAC address of an adapter depend only on its position, so that they
+        // are equal on both nodes.
+        let nic_config = self
+            .tap
+            .iter()
+            .zip(1u8..=255)
+            .map(|(name, index)| vmservice::NicConfig {
+                nic_id: format!("00000001-0000-0000-0000-{index:012x}"),
+                mac_address: format!("00-15-5D-00-00-{index:02X}"),
+                backend: Some(vmservice::nic_config::Backend::Tap(vmservice::TapBackend {
+                    source: Some(vmservice::tap_backend::Source::Name(name.clone())),
+                })),
+                frontend: vmservice::NicFrontend::Vmbus as i32,
+                ..Default::default()
+            });
         Ok(vmservice::VmConfig {
             memory_config: Some(vmservice::MemoryConfig {
                 memory_mb: self.memory,
@@ -319,6 +339,7 @@ impl VmOptions {
             }),
             devices_config: Some(vmservice::DevicesConfig {
                 scsi_disks,
+                nic_config: nic_config.collect(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -555,6 +576,54 @@ mod tests {
             assert_eq!(count, connections);
             assert_eq!(tcp.control_connection(), control);
             assert_eq!(tcp.limits().receive_buffer, receive_buffer);
+        }
+    }
+
+    #[test]
+    fn each_tap_adds_a_vmbus_adapter() {
+        let nics = |taps: &[&str]| {
+            let vm = [
+                "client",
+                "create-vm",
+                "--rpc",
+                "a",
+                "--kernel",
+                "k",
+                "--initrd",
+                "i",
+            ];
+            let taps = taps.iter().flat_map(|name| ["--tap", name]);
+            let Command::CreateVm { vm, .. } = Cli::parse_from(vm.into_iter().chain(taps)).command
+            else {
+                unreachable!()
+            };
+            vm.config().unwrap().devices_config.unwrap().nic_config
+        };
+        assert!(nics(&[]).is_empty());
+        let nics = nics(&["tap-a", "tap-b"]);
+        let tap = |name: &str| {
+            Some(vmservice::nic_config::Backend::Tap(vmservice::TapBackend {
+                source: Some(vmservice::tap_backend::Source::Name(name.into())),
+            }))
+        };
+        let expected = [
+            (
+                "00000001-0000-0000-0000-000000000001",
+                "00-15-5D-00-00-01",
+                "tap-a",
+            ),
+            (
+                "00000001-0000-0000-0000-000000000002",
+                "00-15-5D-00-00-02",
+                "tap-b",
+            ),
+        ];
+        assert_eq!(nics.len(), expected.len());
+        for (nic, (id, mac, name)) in nics.iter().zip(expected) {
+            assert_eq!(nic.nic_id, id);
+            assert_eq!(nic.mac_address, mac);
+            assert_eq!(nic.backend, tap(name));
+            assert_eq!(nic.frontend(), vmservice::NicFrontend::Vmbus);
         }
     }
 }
