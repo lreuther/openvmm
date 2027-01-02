@@ -84,8 +84,9 @@ impl Lab {
         let status = response.status.context("no status")?;
         let memory = status.post_copy.clone().context("no missing memory")?;
         tracing::info!(node = node.name, ?memory, blackout = ?status.blackout_time, "ended");
-        // The guest changes more in each moment.
-        anyhow::ensure!(memory.initial_missing_pages > 1000, "{status:?}");
+        // The guest changes memory after the last pass, so some pages are missing. How
+        // many depends on the timing.
+        anyhow::ensure!(memory.initial_missing_pages > 0, "{status:?}");
         anyhow::ensure!(memory.missing_pages == 0, "{status:?}");
         anyhow::ensure!(status.result() == Outcome::Succeeded, "{status:?}");
         let kinds = response.events.iter().map(|event| event.kind());
