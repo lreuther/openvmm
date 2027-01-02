@@ -25,6 +25,8 @@ pub struct StartMigration {
     pub backend: BackendHandle,
     /// How this node uses the first connection.
     pub control_connection: ControlConnection,
+    /// How this node compresses what it sends and receives.
+    pub compression: Compression,
     /// How long to wait until both nodes are ready.
     pub setup_timeout: Option<Duration>,
     /// How long the other node can be silent.
@@ -57,6 +59,20 @@ pub enum ControlConnection {
     Dedicated,
     /// It also carries the content of the VM.
     Shared,
+}
+
+/// Whether a node compresses what it sends. Both nodes must use the same algorithm.
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, MeshPayload)]
+pub enum Compression {
+    /// No compression.
+    #[default]
+    None,
+    /// LZ4.
+    Lz4 {
+        /// The threads of this node that compress and decompress. 1 or more. The other node
+        /// can use another number.
+        threads: u32,
+    },
 }
 
 /// When the source stops the VM for the rest of the transfer.
@@ -99,6 +115,9 @@ impl Default for ReadinessPolicy {
 
 /// The number of threads that send the memory, if the client does not set it.
 pub const DEFAULT_MEMORY_WALKERS: u32 = 4;
+
+/// The number of threads that compress and decompress, if the client does not set it.
+pub const DEFAULT_COMPRESSION_THREADS: u32 = 2;
 
 /// What happens if a VM changes its memory so fast that the target is not reached.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, MeshPayload)]

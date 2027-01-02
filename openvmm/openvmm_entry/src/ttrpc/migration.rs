@@ -16,7 +16,9 @@ use migration_transport_defs::BackendHandle;
 use migration_transport_defs::Role;
 use migration_transport_defs::tcp;
 use openvmm_defs::migration::BlackoutTime;
+use openvmm_defs::migration::Compression;
 use openvmm_defs::migration::ControlConnection;
+use openvmm_defs::migration::DEFAULT_COMPRESSION_THREADS;
 use openvmm_defs::migration::DEFAULT_MEMORY_WALKERS;
 use openvmm_defs::migration::MigrationError;
 use openvmm_defs::migration::MigrationErrorItem as Item;
@@ -51,6 +53,7 @@ const MAX_ID_LEN: usize = 128;
 const MAX_CONNECTIONS: usize = 8;
 const MAX_WAITERS: usize = 16;
 const MAX_MEMORY_WALKERS: u32 = 64;
+const MAX_COMPRESSION_THREADS: u32 = 64;
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 /// An error of a call. The details of the RPC status contain it completely.
@@ -522,6 +525,7 @@ pub(super) fn parse_start(
     let (source, destination) = options(&request);
     let Some(vmservice::MigrationTransport {
         backend: Some(vmservice::migration_transport::Backend::Tcp(connections)),
+        compression,
     }) = request.transport
     else {
         return Err(missing("transport.backend"));
@@ -565,6 +569,7 @@ pub(super) fn parse_start(
     let policy = source.readiness.clone().unwrap_or_default();
     let readiness = readiness(&policy, &mut error)?;
     let control_connection = control_connection(connections.control_connection)?;
+    let compression = self::compression(&compression.unwrap_or_default(), &mut error)?;
     if readiness.not_ready_action == NotReadyAction::PostCopy {
         // The checksums need the complete memory in the blackout, and only memory that the
         // destination had before can be missing.
@@ -606,6 +611,7 @@ pub(super) fn parse_start(
         role,
         backend: tcp_backend(connections, token, role, registry)?,
         control_connection,
+        compression,
         setup_timeout,
         peer_timeout,
         step_timeout,
@@ -631,6 +637,37 @@ fn control_connection(value: i32) -> Result<ControlConnection, CallError> {
             Err(rejected(Reason::NotSupported, message).with(item).into())
         }
     }
+}
+
+/// Returns the compression of a request. Adds the invalid values to `error`.
+fn compression(
+    compression: &vmservice::MigrationCompression,
+    error: &mut MigrationError,
+) -> Result<Compression, CallError> {
+    use vmservice::MigrationCompressionAlgorithm as Algorithm;
+    let lz4 = match Algorithm::from_i32(compression.algorithm) {
+        Some(Algorithm::Unspecified | Algorithm::None) => false,
+        Some(Algorithm::Lz4) => true,
+        None => {
+            let field = "transport.compression.algorithm";
+            let message = "the compression algorithm is not supported";
+            let item = Item::new(field, "not known to this version");
+            return Err(rejected(Reason::NotSupported, message).with(item).into());
+        }
+    };
+    let field = "transport.compression.threads";
+    if !lz4 {
+        if let Some(threads) = compression.threads {
+            let expected = "no value without an algorithm";
+            error.items.push(invalid(field, expected, threads));
+        }
+        return Ok(Compression::None);
+    }
+    let threads = compression.threads.unwrap_or(DEFAULT_COMPRESSION_THREADS);
+    if !(1..=MAX_COMPRESSION_THREADS).contains(&threads) {
+        error.items.push(invalid(field, "1 to 64", threads));
+    }
+    Ok(Compression::Lz4 { threads })
 }
 
 /// Returns the policy of a request. Adds the invalid values to `error`.
@@ -2995,6 +3032,7 @@ pub(super) mod tests {
                             ..Default::default()
                         },
                     )),
+                    compression: None,
                 }),
                 timeouts: None,
             }
@@ -3618,6 +3656,55 @@ pub(super) mod tests {
         }
     }
 
+    /// Each node selects its own number of threads.
+    #[async_test]
+    async fn compression_is_off_by_default(driver: DefaultDriver) {
+        use vmservice::MigrationCompressionAlgorithm as Algorithm;
+        for (role, algorithm, threads, expected) in [
+            (Role::Source, None, None, Compression::None),
+            (
+                Role::Source,
+                Some(Algorithm::Unspecified),
+                None,
+                Compression::None,
+            ),
+            (
+                Role::Destination,
+                Some(Algorithm::None),
+                None,
+                Compression::None,
+            ),
+            (
+                Role::Source,
+                Some(Algorithm::Lz4),
+                None,
+                Compression::Lz4 { threads: 2 },
+            ),
+            (
+                Role::Destination,
+                Some(Algorithm::Lz4),
+                Some(1),
+                Compression::Lz4 { threads: 1 },
+            ),
+            (
+                Role::Source,
+                Some(Algorithm::Lz4),
+                Some(64),
+                Compression::Lz4 { threads: 64 },
+            ),
+        ] {
+            let mut server = Server::new(&driver, role == Role::Destination);
+            let mut request = server.request(role);
+            request.transport.as_mut().unwrap().compression =
+                algorithm.map(|algorithm| vmservice::MigrationCompression {
+                    algorithm: algorithm as i32,
+                    threads,
+                });
+            let (request, _peer) = server.start_accepted(request, role).await;
+            assert_eq!(request.compression, expected);
+        }
+    }
+
     /// The policy of the source has a default for each field.
     #[async_test]
     async fn source_uses_the_policy_of_the_client(driver: DefaultDriver) {
@@ -3709,8 +3796,39 @@ pub(super) mod tests {
                 _ => unreachable!(),
             }
         }
+        fn compression(
+            request: &mut vmservice::StartMigrationRequest,
+            algorithm: vmservice::MigrationCompressionAlgorithm,
+            threads: u32,
+        ) {
+            request.transport.as_mut().unwrap().compression =
+                Some(vmservice::MigrationCompression {
+                    algorithm: algorithm as i32,
+                    threads: Some(threads),
+                });
+        }
+        use vmservice::MigrationCompressionAlgorithm as Algorithm;
         let cases: &[(Change, Api, &[&str])] = &[
             (|r| r.role = None, Api::MissingField, &["role"]),
+            (
+                |r| {
+                    compression(r, Algorithm::Lz4, 0);
+                    source(r).memory_walkers = Some(0);
+                },
+                Api::InvalidValue,
+                &["transport.compression.threads", "source.memory_walkers"],
+            ),
+            (
+                |r| compression(r, Algorithm::Lz4, 65),
+                Api::InvalidValue,
+                &["transport.compression.threads"],
+            ),
+            (
+                // Threads need an algorithm.
+                |r| compression(r, Algorithm::Unspecified, 2),
+                Api::InvalidValue,
+                &["transport.compression.threads"],
+            ),
             (
                 |r| {
                     source(r).memory_walkers = Some(0);
@@ -3817,6 +3935,17 @@ pub(super) mod tests {
             Code::Unimplemented,
             Api::NotSupported,
             &["source.readiness.not_ready_action"],
+        );
+        let mut newer = server.request(Role::Source);
+        newer.transport.as_mut().unwrap().compression = Some(vmservice::MigrationCompression {
+            algorithm: 1000,
+            threads: None,
+        });
+        check_failed(
+            server.start(newer).await,
+            Code::Unimplemented,
+            Api::NotSupported,
+            &["transport.compression.algorithm"],
         );
         let mut newer = server.request(Role::Source);
         tcp(&mut newer).control_connection = 1000;

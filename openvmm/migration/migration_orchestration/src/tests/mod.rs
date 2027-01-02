@@ -144,6 +144,7 @@ fn params(role: Role, backend: LoopbackBackend) -> Params {
             role,
             backend: backend.into_handle(),
             control_connection: Default::default(),
+            compression: Default::default(),
             setup_timeout: Some(Duration::from_secs(5)),
             peer_timeout: None,
             step_timeout: Some(Duration::from_secs(5)),
@@ -356,9 +357,16 @@ impl Peer {
             role,
             backend,
             control_connection,
+            compression,
             ..
         } = params.request;
-        let session = Session::new(role, timeouts, control_connection, mesh::channel().0);
+        let session = Session::new(
+            role,
+            timeouts,
+            control_connection,
+            compression,
+            mesh::channel().0,
+        );
         let channels = session.establish("test", backend, memory).await.unwrap();
         Self { session, channels }
     }

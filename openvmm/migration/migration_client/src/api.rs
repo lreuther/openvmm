@@ -61,6 +61,8 @@ pub struct StartParameters {
     pub connections: TcpConnectionSet,
     /// How the node uses the first connection.
     pub control_connection: vmservice::MigrationControlConnection,
+    /// How the node compresses what it sends and receives. `None`: no compression.
+    pub compression: Option<vmservice::MigrationCompression>,
     /// The time limits.
     pub timeouts: Timeouts,
     /// The role of the node, with its options.
@@ -267,6 +269,7 @@ impl Vmm {
             migration_id,
             connections,
             control_connection,
+            compression,
             timeouts,
             role,
         } = parameters;
@@ -297,6 +300,7 @@ impl Vmm {
                         control_connection: control_connection as i32,
                     },
                 )),
+                compression,
             }),
             timeouts: Some(vmservice::MigrationTimeouts {
                 setup_ms: timeouts.setup_ms,

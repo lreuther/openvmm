@@ -71,6 +71,8 @@ enum Command {
         #[clap(flatten)]
         tcp: TcpOptions,
         #[clap(flatten)]
+        compression: CompressionOptions,
+        #[clap(flatten)]
         timeouts: Timeouts,
         /// Do not check that each page of the guest memory arrives
         #[clap(long)]
@@ -93,6 +95,8 @@ enum Command {
         connections: u32,
         #[clap(flatten)]
         tcp: TcpOptions,
+        #[clap(flatten)]
+        compression: CompressionOptions,
         /// Identifies the migration. The default is random
         #[clap(long)]
         id: Option<String>,
@@ -170,6 +174,32 @@ impl TcpOptions {
             limits.receive_buffer = Some(size * 1024 * 1024);
         }
         limits
+    }
+}
+
+/// Compression of what the nodes send. Both nodes must use the same algorithm
+#[derive(Debug, Clone, clap::Args)]
+struct CompressionOptions {
+    /// Compress with LZ4. Both nodes must use this option
+    #[clap(long)]
+    compress: bool,
+    /// The threads of this node that compress and decompress. The default is the one of
+    /// OpenVMM
+    #[clap(
+        long,
+        value_name = "COUNT",
+        requires = "compress",
+        value_parser = clap::value_parser!(u32).range(1..=64)
+    )]
+    codec_threads: Option<u32>,
+}
+
+impl CompressionOptions {
+    fn compression(&self) -> Option<vmservice::MigrationCompression> {
+        self.compress.then_some(vmservice::MigrationCompression {
+            algorithm: vmservice::MigrationCompressionAlgorithm::Lz4 as i32,
+            threads: self.codec_threads,
+        })
     }
 }
 
@@ -396,6 +426,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             listen,
             vm,
             tcp,
+            compression,
             timeouts,
             no_verify_pages,
             allow_post_copy,
@@ -407,6 +438,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             let options = DestinationOptions {
                 config: vm.config()?,
                 control_connection: tcp.control_connection(),
+                compression: compression.compression(),
                 timeouts,
                 options: vmservice::MigrationDestinationOptions {
                     verify_received_pages: no_verify_pages.then_some(false),
@@ -420,6 +452,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
             connect,
             connections,
             tcp,
+            compression,
             id,
             timeouts,
             outcome_timeout,
@@ -435,6 +468,7 @@ pub async fn run(driver: &DefaultDriver, cli: Cli, print: Print<'_>) -> anyhow::
                 connections,
                 limits: tcp.limits(),
                 control_connection: tcp.control_connection(),
+                compression: compression.compression(),
                 timeouts,
                 options: vmservice::MigrationSourceOptions {
                     verify_memory_checksums: verify_checksums,
@@ -576,6 +610,50 @@ mod tests {
             assert_eq!(count, connections);
             assert_eq!(tcp.control_connection(), control);
             assert_eq!(tcp.limits().receive_buffer, receive_buffer);
+        }
+    }
+
+    #[test]
+    fn both_nodes_can_compress() {
+        use vmservice::MigrationCompression;
+        use vmservice::MigrationCompressionAlgorithm::Lz4;
+        let source = ["client", "source", "--rpc", "a", "--connect", "[::1]:1"];
+        let destination = [
+            "client",
+            "destination",
+            "--rpc",
+            "a",
+            "--listen",
+            "[::1]:1",
+            "--kernel",
+            "k",
+            "--initrd",
+            "i",
+        ];
+        let lz4 = |threads| {
+            Some(MigrationCompression {
+                algorithm: Lz4 as i32,
+                threads,
+            })
+        };
+        for (arguments, expected) in [
+            ("", Some(None)),
+            ("--compress", Some(lz4(None))),
+            ("--compress --codec-threads 1", Some(lz4(Some(1)))),
+            ("--compress --codec-threads 64", Some(lz4(Some(64)))),
+            ("--codec-threads 4", None),
+            ("--compress --codec-threads 0", None),
+            ("--compress --codec-threads 65", None),
+        ] {
+            for command in [&source[..], &destination[..]] {
+                let all = command.iter().copied().chain(arguments.split_whitespace());
+                let compression = Cli::try_parse_from(all).ok().map(|cli| match cli.command {
+                    Command::Source { compression, .. }
+                    | Command::Destination { compression, .. } => compression.compression(),
+                    _ => unreachable!(),
+                });
+                assert_eq!(compression, expected, "{arguments:?}");
+            }
         }
     }
 

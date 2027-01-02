@@ -193,6 +193,11 @@ for the content of the VM. Options of the command `source` change this:
 The last two only affect one node. Also add them to the command `destination` if both
 nodes must use them.
 
+`--compress` compresses what the nodes send with LZ4. Add it to both commands, `source`
+and `destination`, or the migration fails. `--codec-threads` sets the threads of one node
+that compress and decompress. Compression helps if the network is slower than these
+threads.
+
 `--not-ready post-copy` of the source, together with `--allow-post-copy` of the
 destination, runs the VM before all of its memory has arrived. **If a node or the
 connection fails before that, the VM is lost.** The source only does this if it has an

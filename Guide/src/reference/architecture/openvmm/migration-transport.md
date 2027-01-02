@@ -116,6 +116,10 @@ sent as it is, and a block of zeros needs almost no space.
 Compression helps if the network is slower than the codec. On a fast network, it
 can reduce the rate. A channel or a message can override the setting.
 
+A live migration uses compression if the client requests it on both nodes, see
+[gRPC / ttrpc](../../openvmm/management/grpc.md#live-migration). The block size is then 64 KiB, and
+setup fails if only one node requests it.
+
 ## Connections and security
 
 A management process establishes the TCP connections and passes the sockets to

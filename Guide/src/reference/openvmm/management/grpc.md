@@ -176,6 +176,12 @@ one only for control messages, so that the content of the VM does not delay them
 also send the content of the VM on it, set `control_connection` to
 `MIGRATION_CONTROL_CONNECTION_SHARED`. Three connections are a good start.
 
+To compress what the nodes send, set `compression.algorithm` of the transport to
+`MIGRATION_COMPRESSION_ALGORITHM_LZ4` on both nodes. If only one node does this, the
+attempt fails with `INCOMPATIBLE`. `compression.threads` sets the threads that compress
+and decompress on this node. The other node can use another number. Compression helps
+if the network is slower than these threads, and can make a fast network slower.
+
 On Linux, do not set the size of the receive buffers (`SO_RCVBUF`). With a fixed size,
 Linux can drop packets if the receiver is briefly too slow. This can make the blackout
 200 ms longer, or more.

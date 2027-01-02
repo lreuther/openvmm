@@ -684,6 +684,10 @@ struct Lab {
     options: vmservice::MigrationSourceOptions,
     /// The options of the source for the client.
     client_options: &'static [&'static str],
+    /// The options of the destination for the client.
+    destination_client_options: &'static [&'static str],
+    /// The bytes that the relay of the client commands forwards before it stalls.
+    stall_after: u64,
     /// The guest can run on the destination before all of its memory has arrived.
     allow_post_copy: bool,
     devices: Devices,
@@ -775,6 +779,8 @@ impl Lab {
             guest,
             options: stop_first(),
             client_options: &["--max-passes", "0"],
+            destination_client_options: &[],
+            stall_after: STALL_AFTER,
             allow_post_copy: false,
             devices,
             dir,
@@ -1119,6 +1125,7 @@ impl Lab {
             migration_id: id.into(),
             connections,
             control_connection: Default::default(),
+            compression: None,
             timeouts,
             role,
         };
@@ -1187,7 +1194,7 @@ impl Lab {
         let address_send = Mutex::new(Some(address_send));
         let destination = self.destination_command(&address_send);
         let source = async {
-            let relay = Relay::new(address.await?)?;
+            let relay = Relay::with_budget(address.await?, self.stall_after)?;
             let mut arguments = vec!["--connect".into(), relay.address.to_string()];
             arguments.extend(self.client_options.iter().map(|&s| s.into()));
             relay_send.send(relay);
@@ -1215,6 +1222,7 @@ impl Lab {
         if self.allow_post_copy {
             arguments.push("--allow-post-copy".into());
         }
+        arguments.extend(self.destination_client_options.iter().map(|&s| s.into()));
         let print = |text: &str| {
             if let Some(text) = text.strip_prefix("listening on ")
                 && let Some(address) = address.lock().take()
@@ -1444,6 +1452,16 @@ async fn migration_client_uses_one_connection(mut lab: Lab) -> anyhow::Result<()
     move_and_return(lab).await
 }
 
+lab_test!(migration_client_compresses, Protocol::Grpc, &[]);
+/// Each node uses its own number of threads.
+async fn migration_client_compresses(mut lab: Lab) -> anyhow::Result<()> {
+    lab.client_options = &["--max-passes", "0", "--compress", "--codec-threads", "1"];
+    lab.destination_client_options = &["--compress", "--codec-threads", "3"];
+    // The compressed memory is smaller than the default budget.
+    lab.stall_after = STALL_EARLY_AFTER;
+    move_and_return(lab).await
+}
+
 lab_test!(migration_client_cancels, Protocol::Grpc, MULTI_PROCESS);
 /// An operator cancels the transfer.
 async fn migration_client_cancels(lab: Lab) -> anyhow::Result<()> {
@@ -1583,6 +1601,7 @@ async fn migration_compares_memory(lab: Lab) -> anyhow::Result<()> {
         migration_id: ID.into(),
         connections: connections.source,
         control_connection: Default::default(),
+        compression: None,
         timeouts,
         role: Role::Source(vmservice::MigrationSourceOptions {
             verify_memory_checksums: true,
@@ -1953,6 +1972,7 @@ async fn migration_guest_shuts_down(lab: Lab) -> anyhow::Result<()> {
         migration_id: "next".into(),
         connections: lab.connect(false).await?.source,
         control_connection: Default::default(),
+        compression: None,
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };
@@ -2028,6 +2048,7 @@ async fn migration_failure_keeps_vm_paused(lab: Lab) -> anyhow::Result<()> {
         migration_id: "early".into(),
         connections: connections.source,
         control_connection: Default::default(),
+        compression: None,
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };
@@ -2127,6 +2148,7 @@ async fn migration_vm_is_removed(lab: Lab) -> anyhow::Result<()> {
         migration_id: "next".into(),
         connections: connections.destination,
         control_connection: Default::default(),
+        compression: None,
         timeouts: Timeouts::default(),
         role: Role::Destination(Default::default()),
     };
@@ -2241,6 +2263,7 @@ async fn migration_of_restored_vm(lab: Lab) -> anyhow::Result<()> {
         migration_id: ID.into(),
         connections: connections.source,
         control_connection: Default::default(),
+        compression: None,
         timeouts: Timeouts::default(),
         role: Role::Source(stop_first()),
     };

@@ -1610,6 +1610,26 @@ message MigrationTransport {
     oneof backend {
         TcpMigrationConnections tcp = 1;
     }
+    // Compression of what the nodes send. If this is not set, they do not compress.
+    MigrationCompression compression = 2;
+}
+
+// Both nodes must use the same algorithm. Otherwise, the attempt fails with INCOMPATIBLE.
+// Compression helps if the network is slower than the threads that compress.
+message MigrationCompression {
+    MigrationCompressionAlgorithm algorithm = 1;
+    // The threads of this node that compress and decompress. 1 to 64. Each node can have its
+    // own value. The default is 2. Only valid with an algorithm.
+    optional uint32 threads = 2;
+}
+
+enum MigrationCompressionAlgorithm {
+    // Same as MIGRATION_COMPRESSION_ALGORITHM_NONE.
+    MIGRATION_COMPRESSION_ALGORITHM_UNSPECIFIED = 0;
+    // No compression.
+    MIGRATION_COMPRESSION_ALGORITHM_NONE = 1;
+    // LZ4, in blocks of 64 KiB.
+    MIGRATION_COMPRESSION_ALGORITHM_LZ4 = 2;
 }
 
 // How a node uses the first connection for what it sends.
